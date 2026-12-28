@@ -113,34 +113,62 @@ locked_init() {
   local dag_container
   dag_container=$(build_dag_container_json "$concert_id" "$roadmap" "$source_kind" "$receipt" "$dag_raw" "$exec_repo" "$admission_json")
 
-  # Validate --boarded selectors before creating any branches or worktrees.
+  # Validate --adopt-train branch existence before validating --boarded merge SHAs.
+  if [[ -n $adopt_train ]]; then
+    if ! git show-ref --verify --quiet "refs/heads/${adopt_train}"; then
+      die "init: --adopt-train branch does not exist locally: ${adopt_train}" 1
+    fi
+  fi
+
+  # Validate --boarded selectors (optionally <issue>=<merge_sha>) before creating branches or worktrees.
   local now merged_json="[]" train_issues_list="[]"
   now=$(symphony_now_iso)
   if [[ -n $boarded_csv ]]; then
     local -a raw_items=()
     IFS=',' read -r -a raw_items <<<"$boarded_csv"
-    local tok="" trimmed="" canonical="" inum=""
+    local tok="" trimmed="" sel_part="" sha_part="" full_boarded_sha="" canonical="" inum=""
     for tok in "${raw_items[@]}"; do
       trimmed=${tok#"${tok%%[![:space:]]*}"}
       trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
       [[ -n $trimmed ]] || continue
-      canonical=$(resolve_issue_selector_or_die "$dag_container" '{}' '[]' "$trimmed")
+      sel_part=$trimmed
+      sha_part=""
+      full_boarded_sha=""
+      if [[ $trimmed == *"="* ]]; then
+        sel_part=${trimmed%%=*}
+        sha_part=${trimmed#*=}
+        [[ -n $sel_part && -n $sha_part ]] || die_usage "init: invalid --boarded entry '${trimmed}' (expected <issue> or <issue>=<merge_sha>)"
+        [[ -n $adopt_train ]] || die_usage "init: --boarded <issue>=<merge_sha> requires --adopt-train"
+        if ! full_boarded_sha=$(git rev-parse --verify "${sha_part}^{commit}" 2>/dev/null); then
+          die "init: --boarded merge SHA '${sha_part}' for '${sel_part}' is not a valid commit" 1
+        fi
+        if ! git rev-parse --verify "${full_boarded_sha}^2" >/dev/null 2>&1; then
+          die "init: --boarded commit '${sha_part}' for '${sel_part}' is not a merge commit" 1
+        fi
+        if ! git merge-base --is-ancestor "$full_boarded_sha" "refs/heads/${adopt_train}"; then
+          die "init: --boarded merge SHA '${sha_part}' for '${sel_part}' is not an ancestor of ${adopt_train}" 1
+        fi
+        local dup_sha
+        dup_sha=$(jq -r --arg sha "$full_boarded_sha" 'any((.merge_sha // "") == $sha)' <<<"$train_issues_list")
+        if [[ $dup_sha == "true" ]]; then
+          die "init: duplicate --boarded merge SHA '${full_boarded_sha:0:10}' across multiple issues" 1
+        fi
+      fi
+      canonical=$(resolve_issue_selector_or_die "$dag_container" '{}' '[]' "$sel_part")
       inum=$(extract_issue_num "$canonical")
       merged_json=$(jq --arg id "$canonical" 'if index($id) == null then . + [$id] else . end' <<<"$merged_json")
       train_issues_list=$(jq \
         --arg id "$canonical" \
         --argjson num "$inum" \
+        --arg msha "$full_boarded_sha" \
         --arg merged_at "$now" \
-        'if (map(.issue) | index($id)) == null then . + [{issue: $id, issue_num: $num, branch: null, merge_sha: null, adopted: true, merged_at: $merged_at}] else . end' \
+        'if (map(.issue) | index($id)) == null then . + [{issue: $id, issue_num: $num, branch: null, merge_sha: (if ($msha | length) > 0 then $msha else null end), adopted: true, merged_at: $merged_at}] else . end' \
         <<<"$train_issues_list")
     done
   fi
 
   local train_branch="" train_wt="" adopted_flag="false"
   if [[ -n $adopt_train ]]; then
-    if ! git show-ref --verify --quiet "refs/heads/${adopt_train}"; then
-      die "init: --adopt-train branch does not exist locally: ${adopt_train}" 1
-    fi
     adopted_flag="true"
     train_branch=$adopt_train
     if [[ -z $train_slug ]]; then
@@ -1032,6 +1060,16 @@ locked_cleanup() {
       ref_delete_cas "$r" "$roid"
     fi
   done
+
+  local pending_refs="" pref="" poid=""
+  pending_refs=$(git for-each-ref --format='%(refname)' "refs/symphony/concerts/${concert_id}/pending-merges/")
+  while IFS= read -r pref; do
+    [[ -n $pref ]] || continue
+    poid=$(ref_oid "$pref")
+    if [[ $poid != "$SYMPHONY_ZERO_OID" ]]; then
+      ref_delete_cas "$pref" "$poid"
+    fi
+  done <<<"$pending_refs"
 
   if [[ -d $managed_root ]]; then
     validate_safe_managed_path "$managed_root" "$wt_dir"

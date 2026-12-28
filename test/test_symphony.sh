@@ -926,6 +926,97 @@ test_issue5_eject_valid_pair_and_duplicate_retry() {
   )
 }
 
+test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
+  local tmp repo1 wt1 repo2 wt2 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # 1. Interrupted merge-to-train recovery: Git merge landed after intent ref was written,
+  #    process crashed before state_ref was written -> retry verifies exact merge and completes!
+  setup_repo "$repo1"
+  (
+    cd -- "$repo1"
+    "$SYMPHONY_BIN" init --concert rec1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" >/dev/null
+    local c1 w1 b1
+    c1=$("$SYMPHONY_BIN" claim-next --concert rec1 --holder w1 --json)
+    w1=$(jq -r '.worktree' <<<"$c1")
+    b1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$w1" "rec1.txt" "interrupted work" "implement #1"
+
+    local train_wt="${wt1}/rec1/train-a"
+    local before_sha tip_sha msg landed_sha
+    before_sha=$(git -C "$train_wt" rev-parse HEAD)
+    tip_sha=$(git rev-parse "refs/heads/${b1}")
+    msg="symphony(rec1): board example/demo#1 (${b1})"
+
+    # Simulate exact crash state: pending-merge intent written + merge landed, state_ref untouched, claim still active.
+    local intent_json blob tree commit
+    intent_json=$(jq -n \
+      --arg b "$b1" \
+      --arg bef "$before_sha" \
+      --arg tip "$tip_sha" \
+      --arg msg "$msg" \
+      '{schema_version:1,concert_id:"rec1",train:"a",train_branch:"train/rec1/a",issue:"example/demo#1",branch:$b,before_train_sha:$bef,task_tip_sha:$tip,merge_msg:$msg,created_at:"2026-12-28T00:00:00Z"}')
+    blob=$(printf '%s\n' "$intent_json" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    commit=$(git commit-tree "$tree" -m "pending merge intent")
+    git update-ref "refs/symphony/concerts/rec1/pending-merges/q/example/demo/1" "$commit"
+
+    git -C "$train_wt" merge --no-ff --no-edit -m "$msg" "$b1" >/dev/null
+    landed_sha=$(git -C "$train_wt" rev-parse HEAD)
+
+    # Retry merge-to-train recovers the exact verified merge commit without creating a second merge!
+    local m_rec rec_sha head_after
+    m_rec=$("$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json)
+    rec_sha=$(jq -r '.merge_sha' <<<"$m_rec")
+    head_after=$(git -C "$train_wt" rev-parse HEAD)
+    assert_eq "$landed_sha" "$rec_sha" "recovered exact previously landed merge SHA"
+    assert_eq "$landed_sha" "$head_after" "no duplicate merge commit created"
+    assert_jq_eq "$m_rec" '.newly_unlocked | map(.id) | join(",")' "example/demo#2" "downstream #2 unlocked on recovery"
+    assert_ref_exists "refs/symphony/concerts/rec1/pending-merges/q/example/demo/1" "false" "pending-merge intent cleaned up"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/1" "false" "claim released after recovery"
+
+    # A second retry still refuses with exit 1 and zero duplication.
+    local rc_again=0
+    if "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json >/dev/null 2>&1; then
+      rc_again=0
+    else
+      rc_again=$?
+    fi
+    assert_eq "1" "$rc_again" "post-recovery retry exits 1"
+  )
+
+  # 2. Adopted train with verified --boarded <issue>=<merge_sha> supports coordinated eject!
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    git checkout -q -b train/adopt-ver
+    git checkout -q -b feat/ad-1
+    printf 'adopted verified #1\n' >ad1.txt
+    git add ad1.txt
+    git commit -qm "adopted #1"
+    git checkout -q train/adopt-ver
+    git merge --no-ff --no-edit -m "board adopted #1" feat/ad-1 >/dev/null
+    local ad_sha
+    ad_sha=$(git rev-parse HEAD)
+    git checkout -q main
+
+    "$SYMPHONY_BIN" init --concert adver --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/adopt-ver --boarded "1=${ad_sha}" >/dev/null
+
+    local ej_ad
+    ej_ad=$("$SYMPHONY_BIN" eject --concert adver --train adopt-ver --issue 1 --merge-sha "$ad_sha" --reason "adopted regression" --json)
+    assert_jq_eq "$ej_ad" '.merge_sha' "$ad_sha" "verified adopted entry ejected cleanly"
+    assert_file_exists "${wt2}/adver/train-adopt-ver/ad1.txt" "false" "adopted file reverted"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -947,5 +1038,6 @@ run_test test_issue4_genuine_merge_parents_and_retry_no_duplicate
 run_test test_issue5_eject_swapped_pair_refused_in_both_directions
 run_test test_issue5_eject_invalid_identities_inherited_stale_and_adopted
 run_test test_issue5_eject_valid_pair_and_duplicate_retry
+run_test test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject
 
 finish_suite "test_symphony.sh"
