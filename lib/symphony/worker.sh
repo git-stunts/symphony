@@ -351,6 +351,23 @@ locked_merge_to_train() {
     die "merge-to-train: active train worktree ${train_wt} is not clean" 1
   fi
 
+  local before_train_sha task_tip_sha
+  before_train_sha=$(git -C "$train_wt" rev-parse --verify HEAD)
+  task_tip_sha=$(git rev-parse --verify "refs/heads/${branch}^{commit}")
+
+  if git -C "$train_wt" merge-base --is-ancestor "$task_tip_sha" "$before_train_sha"; then
+    if [[ $task_tip_sha == "$before_train_sha" ]]; then
+      printf 'git-symphony: refusing no-op merge-to-train for %s: branch %s (%s) is already at train %s HEAD (%s) with no new commits\n' \
+        "$canonical_issue" "$branch" "${task_tip_sha:0:10}" "$train_branch" "${before_train_sha:0:10}" >&2 || :
+    else
+      printf 'git-symphony: refusing no-op merge-to-train for %s: branch %s (%s) is already an ancestor of train %s (%s) with no unboarded commits\n' \
+        "$canonical_issue" "$branch" "${task_tip_sha:0:10}" "$train_branch" "${before_train_sha:0:10}" >&2 || :
+    fi
+    printf '  Your claim, branch (%s), and worktree (%s) have been preserved (including any uncommitted edits).\n' "$branch" "$task_wt" >&2 || :
+    printf '  Recovery: commit your changes on %s (or if re-boarding an ejected task, restore its patch in a new commit) and retry merge-to-train.\n' "$branch" >&2 || :
+    exit 1
+  fi
+
   local frontier_before
   frontier_before=$(compute_frontier_json "$dag_container" "$state_json" "$before_claims" "$other_merged")
 
@@ -363,8 +380,18 @@ locked_merge_to_train() {
     exit 1
   fi
 
-  local merge_sha now new_state new_epoch
-  merge_sha=$(git -C "$train_wt" rev-parse HEAD)
+  local merge_sha parent1_sha parent2_sha parent3_sha
+  merge_sha=$(git -C "$train_wt" rev-parse --verify HEAD)
+  parent1_sha=$(git -C "$train_wt" rev-parse --verify "${merge_sha}^1" 2>/dev/null || true)
+  parent2_sha=$(git -C "$train_wt" rev-parse --verify "${merge_sha}^2" 2>/dev/null || true)
+  parent3_sha=$(git -C "$train_wt" rev-parse --verify "${merge_sha}^3" 2>/dev/null || true)
+  if [[ $merge_sha == "$before_train_sha" || $parent1_sha != "$before_train_sha" || $parent2_sha != "$task_tip_sha" || -n $parent3_sha ]]; then
+    git -C "$train_wt" update-ref HEAD "$before_train_sha" >/dev/null 2>&1 || true
+    git -C "$train_wt" read-tree --reset -u HEAD >/dev/null 2>&1 || true
+    die "merge-to-train refused for ${canonical_issue}: merge did not produce a two-parent commit (${before_train_sha:0:10}, ${task_tip_sha:0:10}); got ${merge_sha:0:10}" 1
+  fi
+
+  local now new_state new_epoch
   now=$(symphony_now_iso)
 
   new_state=$(jq \
@@ -375,9 +402,18 @@ locked_merge_to_train() {
     --arg sha "$merge_sha" \
     --arg now "$now" \
     '
-    .epoch += 1
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | .epoch += 1
     | .updated_at = $now
-    | .merged_tasks = (if (.merged_tasks | index($id)) == null then .merged_tasks + [$id] else .merged_tasks end)
+    | .merged_tasks = (if ((.merged_tasks // []) | any(norm_id(.) == $nid)) then .merged_tasks else (.merged_tasks // []) + [$id] end)
     | .train_issues[$slug] = ((.train_issues[$slug] // []) + [{issue: $id, issue_num: $num, branch: $br, merge_sha: $sha, merged_at: $now}])
     ' <<<"$state_json")
 

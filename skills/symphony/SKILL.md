@@ -162,7 +162,7 @@ git symphony eject --concert "$CONCERT_ID" --train "$TRAIN_SLUG" --issue "$ISSUE
   --merge-sha "$MERGE_SHA" --reason "$EJECT_REASON" --json
 ```
 
-_Listing 9. Illustrative ejection of a broken boarded merge. `eject` runs `git revert -m 1`, parks the issue, and files a discovery ticket._
+_Listing 9. Illustrative ejection of a broken boarded merge. `eject` validates that `(concert, train, issue, merge_sha)` match exactly one current boarding on that train before running `git revert -m 1`, parking the issue, and filing a discovery ticket._
 
 3. Push the departing train branch and open one PR targeting `main` listing `Closes owner/repo#N` for every boarded issue in `train_issues[slug]`. Run required review gates, wait for CI and bot checks with event-driven waits (`gh-wait` or `gh event listen`) without polling, fix any review findings RED to GREEN on the departing train branch, verify `taskalisk gate` and human merge authorization, and merge to `main` with `--merge`.
 
