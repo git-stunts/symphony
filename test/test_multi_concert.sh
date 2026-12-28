@@ -12,18 +12,20 @@ export TEST_SCRIPT_PATH
 source "${TEST_DIR}/lib/harness.sh"
 
 test_two_concurrent_concerts_never_double_claim_and_trains_never_collide() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert concert-1 --dag-file "$dag" --worktrees "$wt" >/dev/null
-    "$SYMPHONY_BIN" init --concert concert-2 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert concert-1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert concert-2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
 
     assert_ref_exists "refs/heads/train/concert-1/a" "true" "concert-1 train ref exists"
     assert_ref_exists "refs/heads/train/concert-2/a" "true" "concert-2 train ref exists"
@@ -71,7 +73,7 @@ test_two_concurrent_concerts_never_double_claim_and_trains_never_collide() {
 }
 
 test_remote_sync_and_cross_clone_cas_prevent_double_claim() {
-  local tmp bare clone_a clone_b wt_a wt_b dag
+  local tmp bare clone_a clone_b wt_a wt_b dag plan
   tmp=$(make_temp_dir)
   bare="${tmp}/origin.git"
   clone_a="${tmp}/clone-a"
@@ -79,6 +81,7 @@ test_remote_sync_and_cross_clone_cas_prevent_double_claim() {
   wt_a="${tmp}/wt-a"
   wt_b="${tmp}/wt-b"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
 
   git init -q --bare "$bare"
   setup_repo "$clone_a"
@@ -88,10 +91,11 @@ test_remote_sync_and_cross_clone_cas_prevent_double_claim() {
   git -C "$clone_b" config user.name "symphony-b"
   git -C "$clone_b" config user.email "symphony-b@example.invalid"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$clone_a"
-    "$SYMPHONY_BIN" init --concert shared1 --dag-file "$dag" --worktrees "$wt_a" --remote origin >/dev/null
+    "$SYMPHONY_BIN" init --concert shared1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt_a" --remote origin >/dev/null
     local push_out
     push_out=$("$SYMPHONY_BIN" sync --concert shared1 --remote origin --direction push --json)
     assert_jq_eq "$push_out" '.pushed | length' "3" "pushed dag, discoveries, state refs"
@@ -102,7 +106,7 @@ test_remote_sync_and_cross_clone_cas_prevent_double_claim() {
     local pull_out
     pull_out=$("$SYMPHONY_BIN" sync --concert shared1 --remote origin --direction pull --json)
     assert_jq_eq "$pull_out" '.pulled | length' "3" "clone-b pulled 3 concert refs"
-    "$SYMPHONY_BIN" init --concert shared2 --dag-file "$dag" --worktrees "$wt_b" --remote origin >/dev/null
+    "$SYMPHONY_BIN" init --concert shared2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt_b" --remote origin >/dev/null
   )
 
   local claim_a
@@ -110,8 +114,8 @@ test_remote_sync_and_cross_clone_cas_prevent_double_claim() {
   assert_jq_eq "$claim_a" '.issue' "example/demo#1" "clone-a claimed #1"
 
   local remote_claim
-  remote_claim=$(git -C "$bare" show-ref --verify --hash refs/symphony/claims/1)
-  [[ -n $remote_claim ]] || fail_assert "bare remote missing refs/symphony/claims/1"
+  remote_claim=$(git -C "$bare" show-ref --verify --hash refs/symphony/claims/example/demo/1)
+  [[ -n $remote_claim ]] || fail_assert "bare remote missing refs/symphony/claims/example/demo/1"
 
   local claim_b
   claim_b=$(cd -- "$clone_b" && "$SYMPHONY_BIN" claim-next --concert shared2 --holder clone-b --remote origin --json)
@@ -127,7 +131,7 @@ test_remote_sync_and_cross_clone_cas_prevent_double_claim() {
     "$SYMPHONY_BIN" sync --concert shared1 --remote origin --direction push >/dev/null
   )
   local remote_has_claim="false"
-  if git -C "$bare" show-ref --verify --quiet refs/symphony/claims/1; then
+  if git -C "$bare" show-ref --verify --quiet refs/symphony/claims/example/demo/1; then
     remote_has_claim="true"
   fi
   assert_eq "false" "$remote_has_claim" "remote claim #1 removed after merge-to-train"

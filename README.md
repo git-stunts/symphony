@@ -3,7 +3,7 @@ title: git-symphony
 summary: Reference and quick-start guide for running git-locks-guarded rolling-frontier merge trains over Taskalisk issue-dag/2 DAGs.
 type: reference
 created: 2026-12-28T00:00:00-08:00
-updated: 2026-12-28T05:55:00-08:00
+updated: 2026-12-28T07:40:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -55,9 +55,9 @@ Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKIL
 ```mermaid
 flowchart LR
     W["Workers (Execution)"] -->|"claim-next / merge-to-train / park"| L["git-locks (GIT_LOCKS_STORE=self)"]
-    C["Train Conductor (Release)"] -->|"flip-train / mark-landed / eject"| L
+    C["Train Conductor (Release)"] -->|"flip-train / mark-landed / eject / reconcile"| L
     D["DAG Dispatcher (Control)"] -->|"discoveries / refresh-dag / unpark"| L
-    L -->|"atomic CAS git update-ref"| CL["refs/symphony/claims/<N>"]
+    L -->|"atomic CAS git update-ref"| CL["refs/symphony/claims/<owner>/<repo>/<N>"]
     L -->|"atomic CAS git update-ref"| CS["refs/symphony/concerts/<id>/{dag,state,discoveries}"]
 ```
 
@@ -67,45 +67,62 @@ Table 2 maps each storage layer to the concurrency invariant it enforces.
 
 | Layer | Ref or branch pattern | Invariant enforced |
 | --- | --- | --- |
-| Repo-wide claims | `refs/symphony/claims/<issue_num>` | Prevents concurrent concerts (and separate clones via `--remote` `--force-with-lease` CAS) from double-claiming an issue. |
-| Concert state | `refs/symphony/concerts/<concert_id>/{dag,state,discoveries}` | Isolates independent concerts running on disjoint subgraphs inside one repository. |
-| Concert branches | `train/<concert_id>/<slug>` and `symphony/<concert_id>/issue-<num>` | Keeps train and task branches collision-free across concurrent concerts. |
+| Repo-wide qualified claims | `refs/symphony/claims/<owner>/<repo>/<issue_num>` (with upgrade support for legacy `refs/symphony/claims/<issue_num>`) | Prevents concurrent concerts and separate clones from double-claiming a qualified issue while avoiding collisions between distinct repositories sharing an issue number; each claim also stores its active `.holds` and `.meters` reservations. |
+| Concert state | `refs/symphony/concerts/<concert_id>/{dag,state,discoveries}` | Isolates independent concerts and persists `execution_repo`, `sem_capacities`, `ejection_holds`, and Taskalisk admission metadata across `resume` and `sync`. |
+| Concert branches and worktrees | `train/<concert_id>/<slug>`, `symphony/<concert_id>/<owner>/<repo>/issue-<num>`, `<wt>/<concert_id>/<owner>--<repo>--issue-<num>` | Keeps train and task branches and worktrees collision-free across concurrent concerts and multi-repository DAGs. |
 | Audit trail | Commit-backed `payload.json` blobs | Preserves `git log` history for every state transition and transports cleanly with standard `git push` and `git fetch`. |
 
-_Table 2. Git ref and branch isolation guarantees. Splitting claims from concert namespaces prevents cross-concert collisions while allowing shared claim locks._
+_Table 2. Git ref and branch isolation guarantees. Qualified claim keys, execution scope enforcement, and stored resource reservations keep concurrent workers isolated without external databases._
 
 Keeping all coordination state in Git refs avoids external databases and allows full recovery after restarts.
 
+### Execution scope, admission evidence, and ejection holds
+
+Three admission invariants govern every `claim-next` and `merge-to-train` transition so workers never execute foreign tasks, violate Taskalisk resource limits, or board work built on ejected prerequisites.
+
+| Invariant | Enforcement rule | Required inputs |
+| --- | --- | --- |
+| Single-repository execution scope | `init` and `refresh-dag` bind the concert to one `execution_repo` (from `--repo`, `dag.source.repository`, or a single inferred repository); foreign-repository nodes remain valid graph prerequisites but never enter the local claimable frontier, and multi-repo DAGs with no declared scope fail closed. Ambiguous bare numeric `--issue` selectors fail closed before mutation; pass `owner/repo#N`. | `--repo <owner/repo>` when a saved DAG spans multiple repositories without `source.repository`. |
+| Taskalisk dispatch holds and resource admission | Live `init` and `refresh-dag` ingest `taskalisk.frontier_node`, `taskalisk.node`, `taskalisk.batch`, and `taskalisk.lifecycle_finding` from `taskalisk plan` NDJSON; `claim-next` withholds tasks with `status: blocked` or `withhold_dispatch: true`, enforces exact and subtree-prefix `.holds` conflicts (global for `host/*`, repo-local otherwise) and `.meters` capacities (defaulting unknown semaphores to `1`), and re-evaluates dynamically whenever claims are released. | Automatic on live `--roadmap`; for saved `--dag-file`, pass `--plan-file <plan.jsonl\|receipt.jsonl>` (and repeatable `--sem-capacity <name>=<n>`), or explicitly opt out with `--allow-unadmitted-dag`. |
+| Ejection holds and transitive satisfaction | `eject` records durable `ejection_holds` for all impacted merged and claimed descendants, blocking downstream unlocks through stale boarded intermediates and refusing `merge-to-train` on held claims while preserving their branch and worktree across `resume`. | Run `git symphony reconcile --concert <id> --issue <owner/repo#N>` (or eject and re-board impacted work) once prerequisites are restored. |
+
+_Table 3. Admission and safety invariants enforced by `git-symphony`. Missing admission evidence or ambiguous selectors fail closed before creating claims or mutating branches._
+
+Pass `--plan-file` alongside `--dag-file` whenever initializing from saved Taskalisk artifacts because `taskalisk.dag` (`dag.json`) alone omits `.holds`, `.meters`, and `taskalisk.lifecycle_finding` dispatch holds.
+
 ## Quick start
 
-Run the illustrative sequence in Listing 2 inside a Git repository that already has a compiled Taskalisk `dag.json`. Set `DAG_FILE` to your compiled DAG path and `WT_DIR` to a scratch directory outside the checkout before executing.
+Run the illustrative sequence in Listing 2 inside a Git repository with a compiled Taskalisk `dag.json` and its matching `plan.jsonl` (or Parley receipt `.jsonl`). Set `DAG_FILE`, `PLAN_FILE`, and `WT_DIR` before executing.
 
 ```bash
 CONCERT_ID="example-concert"
 DAG_FILE="${DAG_FILE:?set DAG_FILE to a compiled dag.json path}"
+PLAN_FILE="${PLAN_FILE:?set PLAN_FILE to the matching taskalisk plan NDJSON or receipt path}"
 WT_DIR="${WT_DIR:?set WT_DIR to a writable worktree parent directory}"
 
-git symphony init --concert "$CONCERT_ID" --dag-file "$DAG_FILE" --worktrees "$WT_DIR"
+git symphony init --concert "$CONCERT_ID" --dag-file "$DAG_FILE" --plan-file "$PLAN_FILE" --worktrees "$WT_DIR"
 git symphony frontier --concert "$CONCERT_ID"
 git symphony claim-next --concert "$CONCERT_ID" --holder worker-1 --json
 ```
 
-_Listing 2. Illustrative concert initialization and task claim. The fail-loud variable guards ensure `init` never runs with empty paths._
+_Listing 2. Illustrative concert initialization and task claim from saved Taskalisk outputs. Passing `--plan-file` supplies `.holds`, `.meters`, and dispatch-hold admission metadata verified against `dag.json`'s `artifact_hash`._
 
 After committing verified work inside the returned task worktree, board the branch onto the active train and advance the train lifecycle as shown in the illustrative commands in Listing 3.
 
 ```bash
 CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"
+ISSUE_ID="${ISSUE_ID:?set ISSUE_ID to owner/repo#N}"
+TASK_BRANCH="${TASK_BRANCH:?set TASK_BRANCH to the branch returned by claim-next}"
 
-git symphony merge-to-train --concert "$CONCERT_ID" --issue 1 --branch "symphony/${CONCERT_ID}/issue-1" --json
+git symphony merge-to-train --concert "$CONCERT_ID" --issue "$ISSUE_ID" --branch "$TASK_BRANCH" --json
 git symphony flip-train --concert "$CONCERT_ID" --json
 git symphony mark-landed --concert "$CONCERT_ID" --train a --json
 git symphony status --concert "$CONCERT_ID" --json
 ```
 
-_Listing 3. Illustrative boarding, stacking, and landing sequence. Boarding immediately unlocks downstream tasks on the active train while the prior train rides through CI._
+_Listing 3. Illustrative boarding, stacking, and landing sequence. Boarding releases the claim's resource reservations and immediately re-evaluates the rolling frontier._
 
-Run `git symphony status --concert "$CONCERT_ID" --json` after each transition to inspect active trains, claims, and open discoveries.
+Run `git symphony status --concert "$CONCERT_ID" --json` after each transition to inspect active trains, claims, ejection holds, withheld tasks, and open discoveries.
 
 ### Adopt an in-progress train branch
 
@@ -113,8 +130,9 @@ Start a concert on top of an existing train branch without resetting it by passi
 
 ```bash
 DAG_FILE="${DAG_FILE:?set DAG_FILE to a compiled dag.json path}"
+PLAN_FILE="${PLAN_FILE:?set PLAN_FILE to the matching taskalisk plan NDJSON or receipt path}"
 
-git symphony init --concert example-adopt --dag-file "$DAG_FILE" \
+git symphony init --concert example-adopt --dag-file "$DAG_FILE" --plan-file "$PLAN_FILE" \
   --adopt-train train/b --boarded 39,40,41,42,43,44,51,52,53 --json
 ```
 
@@ -149,27 +167,28 @@ Combining `resume` and `reclaim` restores a concert cleanly after context compac
 
 ## Commands
 
-Every `git symphony` subcommand maps to one role and operates atomically under `git-locks`, as summarized in Table 3.
+Every `git symphony` subcommand maps to one role and operates atomically under `git-locks`, as summarized in Table 4.
 
 | Command | Role | Purpose |
 | --- | --- | --- |
-| `init` | Setup | Initialize concert refs and initial train (`--adopt-train`, `--boarded`, `--dag-file`, `--roadmap`, `--remote`). |
-| `status` | All | Inspect concert state, active/in-flight/landed trains, claims, discoveries, and frontier. |
-| `frontier` | All | Compute the ranked rolling frontier across active concerts. |
-| `resume` | All | Reconcile missing train worktrees, audit orphaned claims, and display the ready frontier. |
-| `claim-next` | Worker | Atomically claim the top frontier task under `git-locks` and create or resume its task worktree. |
-| `merge-to-train` | Worker | Merge `--no-ff` onto the active train (running `git merge --abort` cleanly on conflict) and unlock downstream tasks. |
-| `park` / `unpark` | Worker / Dispatcher | Park a blocked task while keeping its branch and filing a discovery ticket; unpark once resolved. |
-| `reclaim` | Recovery | Release an orphaned claim while preserving its task branch (alias: `unclaim`). |
+| `init` | Setup | Initialize concert refs and initial train (`--roadmap`, `--dag-file`, `--plan-file`, `--repo`, `--sem-capacity`, `--allow-unadmitted-dag`, `--adopt-train`, `--boarded`, `--remote`). |
+| `status` | All | Inspect concert state, execution scope, active/in-flight/landed trains, claims, ejection holds, withheld ready tasks, discoveries, and admissible frontier. |
+| `frontier` | All | Compute the ranked admissible rolling frontier honoring transitive prerequisites, ejection holds, dispatch holds, and active resource reservations. |
+| `resume` | All | Reconcile missing train worktrees, audit orphaned and ejection-held claims, and display the admissible frontier. |
+| `claim-next` | Worker | Atomically claim the top admissible frontier task under `git-locks`, reserve its `.holds`/`.meters` in the qualified claim ref, and create or resume its task worktree. |
+| `merge-to-train` | Worker | Refuse held or prerequisite-invalidated claims without losing work; otherwise merge `--no-ff` onto the active train, release reservations, and re-evaluate the frontier dynamically. |
+| `park` / `unpark` | Worker / Dispatcher | Park a blocked task while keeping its branch, releasing its claim/resources, and filing a discovery ticket; unpark once resolved. |
+| `reclaim` | Recovery | Release an orphaned claim and its resource reservations while preserving its task branch (alias: `unclaim`). |
 | `flip-train` | Conductor | Stack the next train off the active train and move the departing train to `in_flight_trains`. |
 | `mark-landed` | Conductor | Record a train merged to `main`. |
-| `eject` | Conductor | Revert `-m 1` a boarded merge, park the issue, file a discovery, and list impacted downstream tasks. |
+| `eject` | Conductor | Revert `-m 1` a boarded merge, park the issue, file a discovery, and place durable `ejection_holds` on all impacted merged and claimed descendants. |
+| `reconcile` | Conductor | Clear an ejection hold on an impacted task once every prerequisite is transitively satisfied and hold-free. |
 | `discoveries` / `discovery-add` / `discovery-resolve` | Dispatcher | Read, append, and resolve durable FIFO discovery tickets (alias: `discovery-ack`). |
-| `refresh-dag` | Dispatcher | Atomically swap the `dag` ref and bump `epoch`. |
-| `sync` | Multi-clone | Atomically pull and push `refs/symphony/*` with `--force-with-lease` CAS. |
+| `refresh-dag` | Dispatcher | Atomically swap the `dag` ref, validate `execution_repo` and plan admission metadata, and bump `epoch`. |
+| `sync` | Multi-clone | Atomically pull and push `refs/symphony/*` (including qualified and legacy claim refs) with `--force-with-lease` CAS. |
 | `cleanup` | Teardown | Remove managed worktrees, concert-owned branches, and concert refs. |
 
-_Table 3. Complete `git symphony` subcommand reference. Mutating subcommands serialize through `git-locks` and emit machine-readable JSON when passed `--json`._
+_Table 4. Complete `git symphony` subcommand reference. Mutating subcommands serialize through `git-locks` and emit machine-readable JSON when passed `--json`._
 
 Pass `--help` to any subcommand to inspect its exact flags and defaults.
 
@@ -193,15 +212,15 @@ After cleanup finishes, `git worktree list` and `git for-each-ref "refs/symphony
 
 ### Exit codes
 
-`git symphony` distinguishes domain refusals from usage or environment failures using the three exit codes in Table 4.
+`git symphony` distinguishes domain refusals from usage or environment failures using the three exit codes in Table 5.
 
 | Exit code | Meaning | Typical causes |
 | --- | --- | --- |
 | `0` | Success | Command completed and updated refs cleanly. |
-| `1` | Domain refusal | Empty frontier, merge conflict aborted cleanly, active claims blocking `cleanup`, CAS rejection, or missing concert. |
-| `2` | Usage or environment error | Invalid flags, missing dependency (`git`, `jq`, `git-locks`, `taskalisk`), or unsupported Bash version. |
+| `1` | Domain refusal | Empty or resource-withheld frontier, missing admission evidence, ejection hold blocking `merge-to-train` or `reconcile`, merge conflict aborted cleanly, active claims blocking `cleanup`, CAS rejection, or missing concert. |
+| `2` | Usage or environment error | Invalid flags, ambiguous numeric `--issue` selector, ambiguous multi-repo execution scope, missing dependency (`git`, `jq`, `git-locks`, `taskalisk`), or unsupported Bash version. |
 
-_Table 4. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups (`2`)._
+_Table 5. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups or ambiguous selectors (`2`)._
 
 Check exit status before parsing stdout in automated worker loops.
 

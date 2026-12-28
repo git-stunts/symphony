@@ -16,7 +16,59 @@ concert_discoveries_ref() {
 }
 
 claim_ref() {
+  local key=$1
+  local is_qual
+  is_qual=$(is_qualified_issue_id "$key")
+  if [[ $is_qual == "1" ]]; then
+    local ckey
+    ckey=$(issue_claim_key "$key")
+    printf 'refs/symphony/claims/%s\n' "$ckey"
+    return 0
+  fi
+  printf 'refs/symphony/claims/%s\n' "$key"
+}
+
+legacy_claim_ref() {
   printf 'refs/symphony/claims/%s\n' "$1"
+}
+
+# Locates the active local claim ref for a canonical qualified issue ID,
+# checking the qualified ref first and falling back to a legacy numeric claim ref
+# only when that legacy claim belongs to the same qualified issue (or is unqualified).
+find_claim_ref_for_issue() {
+  local canonical=$1
+  local qref
+  qref=$(claim_ref "$canonical")
+  if git show-ref --verify --quiet "$qref"; then
+    printf '%s\n' "$qref"
+    return 0
+  fi
+
+  local inum lref
+  inum=$(extract_issue_num "$canonical")
+  lref=$(legacy_claim_ref "$inum")
+  if git show-ref --verify --quiet "$lref"; then
+    local payload="" c_issue="" target_norm="" c_norm=""
+    if payload=$(git show "${lref}:payload.json" 2>/dev/null); then
+      c_issue=$(jq -r '.issue // empty' <<<"$payload")
+      local is_qual="0"
+      if [[ -n $c_issue ]]; then
+        is_qual=$(is_qualified_issue_id "$c_issue")
+      fi
+      if [[ -z $c_issue || $is_qual != "1" ]]; then
+        printf '%s\n' "$lref"
+        return 0
+      fi
+      target_norm=$(normalize_issue_key "$canonical")
+      c_norm=$(normalize_issue_key "$c_issue")
+      if [[ $c_norm == "$target_norm" ]]; then
+        printf '%s\n' "$lref"
+        return 0
+      fi
+    fi
+  fi
+  printf '\n'
+  return 0
 }
 
 ref_oid() {
@@ -107,11 +159,12 @@ list_all_claims_json() {
 
   local refs_out
   refs_out=$(git for-each-ref --format='%(refname)' "${ref_patterns[@]}")
-  local items="" ref="" payload=""
+  local items="" ref="" payload="" enriched=""
   while IFS= read -r ref; do
     [[ -n $ref ]] || continue
     if payload=$(git show "${ref}:payload.json" 2>/dev/null); then
-      items+="${payload}"$'\n'
+      enriched=$(jq -c --arg r "$ref" '. + {claim_ref: $r}' <<<"$payload")
+      items+="${enriched}"$'\n'
     fi
   done <<<"$refs_out"
 
@@ -119,17 +172,32 @@ list_all_claims_json() {
     printf '[]\n'
     return 0
   fi
-  jq -s 'unique_by(.issue_num)' <<<"$items"
+  jq -s '
+    def norm_key:
+      if ((.issue // "") | length) > 0 then
+        (.issue | tostring) as $s
+        | if ($s | contains("#")) then
+            ($s | split("#")) as $p
+            | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+          else
+            ($s | ascii_downcase)
+          end
+      else
+        (.claim_ref // (.issue_num | tostring))
+      end;
+    unique_by(norm_key)
+  ' <<<"$items"
 }
 
 list_local_claims_json() {
   local refs_out
   refs_out=$(git for-each-ref --format='%(refname)' "refs/symphony/claims/")
-  local items="" ref="" payload=""
+  local items="" ref="" payload="" enriched=""
   while IFS= read -r ref; do
     [[ -n $ref ]] || continue
     if payload=$(git show "${ref}:payload.json" 2>/dev/null); then
-      items+="${payload}"$'\n'
+      enriched=$(jq -c --arg r "$ref" '. + {claim_ref: $r}' <<<"$payload")
+      items+="${enriched}"$'\n'
     fi
   done <<<"$refs_out"
 

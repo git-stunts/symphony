@@ -1,7 +1,7 @@
 SHELL := /usr/bin/env bash
 PREFIX ?= $(HOME)/.local
-ALL_SCRIPTS := bin/git-symphony bin/symphony lib/symphony/common.sh lib/symphony/refs.sh lib/symphony/graph.sh lib/symphony/concert.sh lib/symphony/worker.sh lib/symphony/conductor.sh scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh
-ENTRY_SCRIPTS := bin/git-symphony bin/symphony scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh
+ALL_SCRIPTS := bin/git-symphony bin/symphony lib/symphony/common.sh lib/symphony/refs.sh lib/symphony/graph.sh lib/symphony/concert.sh lib/symphony/worker.sh lib/symphony/conductor.sh scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh
+ENTRY_SCRIPTS := bin/git-symphony bin/symphony scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh
 
 .PHONY: lint lint-container test test-container test-docker test-repeat install uninstall
 
@@ -21,6 +21,9 @@ test-container:
 	python3 test/docker-boundary.py
 	bash test/test_symphony.sh
 	bash test/test_multi_concert.sh
+	bash test/test_ejection_holds.sh
+	bash test/test_repo_scope_and_claims.sh
+	bash test/test_resource_admission.sh
 
 test-repeat:
 	python3 scripts/docker-run.py bash -ec 'for i in 1 2 3; do printf "=== Repeat %d/3 ===\n" "$$i"; make test-container; done'

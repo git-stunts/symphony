@@ -39,6 +39,14 @@ locked_claim_next() {
   state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
   dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
 
+  # Fail closed when saved DAG lacks required Taskalisk admission evidence (holds/meters/dispatch holds).
+  local adm_complete adm_reason
+  adm_complete=$(jq -r 'if has("admission") then (.admission.complete // false) else true end' <<<"$dag_container")
+  if [[ $adm_complete != "true" ]]; then
+    adm_reason=$(jq -r '.admission.reason // "missing Taskalisk plan admission metadata"' <<<"$dag_container")
+    die "claim-next refused for concert '${concert_id}': ${adm_reason}" 1
+  fi
+
   local remote=$remote_arg
   if [[ -z $remote ]]; then
     remote=$(jq -r '.remote // empty' <<<"$state_json")
@@ -50,14 +58,23 @@ locked_claim_next() {
     remote_fetch_claims "$remote"
   fi
 
-  local all_claims other_merged frontier_json
+  local all_claims other_merged details_json frontier_json withheld_json
   all_claims=$(list_all_claims_json "$remote")
   other_merged=$(list_other_concerts_merged_json "$concert_id")
-  frontier_json=$(compute_frontier_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
+  details_json=$(compute_frontier_details_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
+  frontier_json=$(jq -c '.eligible' <<<"$details_json")
+  withheld_json=$(jq -c '.withheld' <<<"$details_json")
 
   local count
   count=$(jq 'length' <<<"$frontier_json")
   if ((count == 0)); then
+    local withheld_count
+    withheld_count=$(jq 'length' <<<"$withheld_json")
+    if ((withheld_count > 0)); then
+      local withheld_summary
+      withheld_summary=$(jq -r 'map("\(.id) (\(.reasons | join("; ")))") | join(", ")' <<<"$withheld_json")
+      die "no claimable tasks on frontier for concert '${concert_id}'; withheld ready tasks: ${withheld_summary}" 1
+    fi
     die "no claimable tasks on frontier for concert '${concert_id}'" 1
   fi
 
@@ -68,18 +85,24 @@ locked_claim_next() {
 
   local idx=0 claimed_json=""
   for ((idx = 0; idx < count; idx++)); do
-    local cand_id cand_num cand_title
+    local cand_id cand_num cand_title cand_holds cand_meters
     cand_id=$(jq -r --argjson i "$idx" '.[$i].id' <<<"$frontier_json")
     cand_num=$(jq -r --argjson i "$idx" '.[$i].issue_num' <<<"$frontier_json")
     cand_title=$(jq -r --argjson i "$idx" '.[$i].title' <<<"$frontier_json")
+    cand_holds=$(jq -c --argjson i "$idx" '.[$i].holds // []' <<<"$frontier_json")
+    cand_meters=$(jq -c --argjson i "$idx" '.[$i].meters // []' <<<"$frontier_json")
 
-    local cref="refs/symphony/claims/${cand_num}"
-    if git show-ref --verify --quiet "$cref"; then
+    # Guard against both qualified claim refs and legacy numeric claim refs during upgrade.
+    local existing_cref=""
+    existing_cref=$(find_claim_ref_for_issue "$cand_id")
+    if [[ -n $existing_cref ]]; then
       continue
     fi
 
-    local branch="symphony/${concert_id}/issue-${cand_num}"
-    local worktree="${wt_dir}/${concert_id}/issue-${cand_num}"
+    local cref branch worktree
+    cref=$(claim_ref "$cand_id")
+    branch=$(issue_branch_name "$concert_id" "$cand_id")
+    worktree=$(issue_worktree_path "$wt_dir" "$concert_id" "$cand_id")
 
     local payload
     payload=$(jq -n \
@@ -88,19 +111,25 @@ locked_claim_next() {
       --arg title "$cand_title" \
       --arg concert_id "$concert_id" \
       --arg holder "$holder" \
+      --arg claim_ref "$cref" \
       --arg branch "$branch" \
       --arg worktree "$worktree" \
       --arg claimed_at "$now" \
       --arg base_train "$active_branch" \
+      --argjson holds "$cand_holds" \
+      --argjson meters "$cand_meters" \
       '{
-        schema_version: 1,
+        schema_version: 2,
         issue: $issue,
         issue_num: $issue_num,
         title: $title,
         concert_id: $concert_id,
         holder: $holder,
+        claim_ref: $claim_ref,
         branch: $branch,
         worktree: $worktree,
+        holds: $holds,
+        meters: $meters,
         claimed_at: $claimed_at,
         base_train: $base_train
       }')
@@ -178,7 +207,7 @@ cmd_merge_to_train() {
       --train-max) require_value "$1" "$#"; train_max=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony merge-to-train --concert <id> --issue <N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]\n'
+        printf 'usage: git symphony merge-to-train --concert <id> --issue <owner/repo#N|N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]\n'
         return 0
         ;;
       *) die_usage "merge-to-train: unknown option: $1" ;;
@@ -188,53 +217,85 @@ cmd_merge_to_train() {
   [[ -n $issue_raw ]] || die_usage "merge-to-train: --issue is required"
   validate_concert_id "$concert_id"
   validate_positive_int "--train-max" "$train_max"
+  extract_issue_num "$issue_raw" >/dev/null
 
-  local issue_num
-  issue_num=$(extract_issue_num "$issue_raw")
-
-  symphony_with_lock "merge-to-train ${concert_id}#${issue_num}" \
+  symphony_with_lock "merge-to-train ${concert_id} ${issue_raw}" \
     .git/ \
-    "symphony/claims/${issue_num}" \
+    "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
-    -- merge-to-train "$concert_id" "$issue_raw" "$issue_num" "$branch" "$remote" "$train_max" "$json_out"
+    -- merge-to-train "$concert_id" "$issue_raw" "$branch" "$remote" "$train_max" "$json_out"
 }
 
 locked_merge_to_train() {
-  local concert_id=$1 issue_raw=$2 issue_num=$3 branch_arg=$4 remote_arg=$5 train_max=$6 json_out=$7
+  local concert_id=$1 issue_raw=$2 branch_arg=$3 remote_arg=$4 train_max=$5 json_out=$6
 
-  local state_ref dag_ref cref state_oid claim_oid
+  local state_ref dag_ref state_oid
   state_ref=$(concert_state_ref "$concert_id")
   dag_ref=$(concert_dag_ref "$concert_id")
-  cref=$(claim_ref "$issue_num")
   state_oid=$(ref_oid "$state_ref")
-  claim_oid=$(ref_oid "$cref")
 
-  local state_json dag_container claim_json
+  local state_json dag_container
   state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
   dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
-  claim_json=$(ref_read_json_or_die "$cref" "issue #${issue_num} is not currently claimed")
+
+  local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
+  local before_claims other_merged
+  before_claims=$(list_all_claims_json "$remote")
+  other_merged=$(list_other_concerts_merged_json "$concert_id")
+
+  local canonical_issue issue_num
+  canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$before_claims" "$issue_raw")
+  issue_num=$(extract_issue_num "$canonical_issue")
+
+  local cref claim_oid claim_json
+  cref=$(find_claim_ref_for_issue "$canonical_issue")
+  if [[ -z $cref ]]; then
+    die "issue '${canonical_issue}' is not currently claimed" 1
+  fi
+  claim_oid=$(ref_oid "$cref")
+  claim_json=$(ref_read_json_or_die "$cref" "issue '${canonical_issue}' is not currently claimed")
 
   local claim_concert
   claim_concert=$(jq -r '.concert_id' <<<"$claim_json")
   if [[ $claim_concert != "$concert_id" ]]; then
-    die "issue #${issue_num} is claimed by concert '${claim_concert}', not '${concert_id}'" 1
+    die "issue '${canonical_issue}' is claimed by concert '${claim_concert}', not '${concert_id}'" 1
   fi
 
-  local canonical_issue branch task_wt
-  canonical_issue=$(jq -r '.issue' <<<"$claim_json")
+  local branch task_wt
   branch=${branch_arg:-$(jq -r '.branch' <<<"$claim_json")}
   task_wt=$(jq -r '.worktree // empty' <<<"$claim_json")
+
+  # Refuse boarding stale downstream work while an ejection hold or unsatisfied prerequisite exists.
+  # Preserve the worker's claim, branch, and worktree untouched.
+  local hold_reason
+  hold_reason=$(jq -r --arg id "$canonical_issue" '(.ejection_holds // {})[$id].reason // empty' <<<"$state_json")
+  if [[ -n $hold_reason ]]; then
+    printf 'git-symphony: refusing to board %s: active ejection hold (%s)\n' "$canonical_issue" "$hold_reason" >&2 || :
+    printf '  Your claim, branch (%s), and worktree (%s) have been preserved.\n' "$branch" "$task_wt" >&2 || :
+    printf '  Recovery: once prerequisites are restored and your branch is revalidated, run: git symphony reconcile --concert %s --issue %s (or park / reclaim).\n' "$concert_id" "$canonical_issue" >&2 || :
+    exit 1
+  fi
+
+  local prereq_check prereq_ok
+  prereq_check=$(check_prereqs_satisfied_json "$dag_container" "$state_json" "$canonical_issue")
+  prereq_ok=$(jq -r '.ok' <<<"$prereq_check")
+  if [[ $prereq_ok != "true" ]]; then
+    local unsat_csv
+    unsat_csv=$(jq -r '.unsatisfied | join(", ")' <<<"$prereq_check")
+    printf 'git-symphony: refusing to board %s: unsatisfied or held prerequisite(s): %s\n' "$canonical_issue" "$unsat_csv" >&2 || :
+    printf '  Your claim, branch (%s), and worktree (%s) have been preserved.\n' "$branch" "$task_wt" >&2 || :
+    exit 1
+  fi
 
   if ! git show-ref --verify --quiet "refs/heads/${branch}"; then
     die "merge-to-train: branch does not exist: ${branch}" 1
   fi
 
-  local train_slug train_branch train_wt wt_dir remote
+  local train_slug train_branch train_wt wt_dir
   train_slug=$(jq -r '.active_train.slug' <<<"$state_json")
   train_branch=$(jq -r '.active_train.branch' <<<"$state_json")
   train_wt=$(jq -r '.active_train.worktree' <<<"$state_json")
   wt_dir=$(jq -r '.worktrees_dir' <<<"$state_json")
-  remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
 
   if [[ ! -d $train_wt ]]; then
     die "merge-to-train: active train worktree missing at ${train_wt} (run 'symphony resume --concert ${concert_id}')" 1
@@ -246,9 +307,7 @@ locked_merge_to_train() {
     die "merge-to-train: active train worktree ${train_wt} is not clean" 1
   fi
 
-  local before_claims other_merged frontier_before
-  before_claims=$(list_all_claims_json "$remote")
-  other_merged=$(list_other_concerts_merged_json "$concert_id")
+  local frontier_before
   frontier_before=$(compute_frontier_json "$dag_container" "$state_json" "$before_claims" "$other_merged")
 
   local merge_msg="symphony(${concert_id}): board ${canonical_issue} (${branch})"
@@ -297,9 +356,11 @@ locked_merge_to_train() {
     fi
   fi
 
-  local after_claims frontier_after
+  local after_claims details_after frontier_after withheld_after
   after_claims=$(list_all_claims_json "$remote")
-  frontier_after=$(compute_frontier_json "$dag_container" "$new_state" "$after_claims" "$other_merged")
+  details_after=$(compute_frontier_details_json "$dag_container" "$new_state" "$after_claims" "$other_merged")
+  frontier_after=$(jq -c '.eligible' <<<"$details_after")
+  withheld_after=$(jq -c '.withheld' <<<"$details_after")
 
   local result_json
   result_json=$(jq -n \
@@ -312,6 +373,7 @@ locked_merge_to_train() {
     --argjson epoch "$new_epoch" \
     --argjson before "$frontier_before" \
     --argjson after "$frontier_after" \
+    --argjson withheld "$withheld_after" \
     --argjson state "$new_state" \
     --argjson claims "$after_claims" \
     --argjson train_max "$train_max" \
@@ -332,6 +394,7 @@ locked_merge_to_train() {
         epoch: $epoch,
         newly_unlocked: $unlocked,
         frontier_remaining: ($after | length),
+        withheld_count: ($withheld | length),
         train_issue_count: $boarded_count,
         train_ready_to_depart: $ready
       }
@@ -344,7 +407,7 @@ locked_merge_to_train() {
       "Boarded \(.issue) onto \(.train_branch) at \(.merge_sha[0:10]) (epoch \(.epoch))",
       "  train_issue_count:     \(.train_issue_count)",
       "  newly_unlocked:        \(.newly_unlocked | map(.id) | join(", ") | if . == "" then "none" else . end)",
-      "  frontier_remaining:    \(.frontier_remaining)",
+      "  frontier_remaining:    \(.frontier_remaining) (withheld: \(.withheld_count))",
       "  train_ready_to_depart: \(.train_ready_to_depart)"
     ' <<<"$result_json"
   fi
@@ -362,7 +425,7 @@ cmd_park() {
       --remote) require_value "$1" "$#"; remote=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony park --concert <id> --issue <N> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--evidence <file>] [--remote <name>] [--json]\n'
+        printf 'usage: git symphony park --concert <id> --issue <owner/repo#N|N> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--evidence <file>] [--remote <name>] [--json]\n'
         return 0
         ;;
       *) die_usage "park: unknown option: $1" ;;
@@ -374,51 +437,54 @@ cmd_park() {
   [[ -n $reason ]] || die_usage "park: --reason is required"
   validate_concert_id "$concert_id"
   validate_discovery_kind "$kind"
+  extract_issue_num "$issue_raw" >/dev/null
   if [[ -n $evidence_file && ! -r $evidence_file ]]; then
     die_usage "park: evidence file not readable: ${evidence_file}"
   fi
 
-  local issue_num
-  issue_num=$(extract_issue_num "$issue_raw")
-
-  symphony_with_lock "park ${concert_id}#${issue_num}" \
+  symphony_with_lock "park ${concert_id} ${issue_raw}" \
     .git/ \
-    "symphony/claims/${issue_num}" \
+    "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
     "symphony/concerts/${concert_id}/discoveries" \
-    -- park "$concert_id" "$issue_raw" "$issue_num" "$kind" "$reason" "$evidence_file" "$remote" "$json_out"
+    -- park "$concert_id" "$issue_raw" "$kind" "$reason" "$evidence_file" "$remote" "$json_out"
 }
 
 locked_park() {
-  local concert_id=$1 issue_raw=$2 issue_num=$3 kind=$4 reason=$5 evidence_file=$6 remote_arg=$7 json_out=$8
+  local concert_id=$1 issue_raw=$2 kind=$3 reason=$4 evidence_file=$5 remote_arg=$6 json_out=$7
 
-  local state_ref dag_ref disc_ref cref
+  local state_ref dag_ref disc_ref
   state_ref=$(concert_state_ref "$concert_id")
   dag_ref=$(concert_dag_ref "$concert_id")
   disc_ref=$(concert_discoveries_ref "$concert_id")
-  cref=$(claim_ref "$issue_num")
 
-  local state_oid disc_oid claim_oid
+  local state_oid disc_oid
   state_oid=$(ref_oid "$state_ref")
   disc_oid=$(ref_oid "$disc_ref")
-  claim_oid=$(ref_oid "$cref")
 
   local state_json dag_container disc_json
   state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
   dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
   disc_json=$(ref_read_json_or_die "$disc_ref" "discoveries ref missing for concert '${concert_id}'")
 
-  local canonical_issue branch="" worktree="" has_claim=0
-  canonical_issue=$(resolve_issue_in_dag "$dag_container" "$issue_raw")
+  local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
+  local all_claims
+  all_claims=$(list_all_claims_json "$remote")
 
-  if [[ $claim_oid != "$SYMPHONY_ZERO_OID" ]]; then
+  local canonical_issue issue_num
+  canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+  issue_num=$(extract_issue_num "$canonical_issue")
+
+  local cref="" claim_oid="$SYMPHONY_ZERO_OID" branch="" worktree="" has_claim=0
+  cref=$(find_claim_ref_for_issue "$canonical_issue")
+  if [[ -n $cref ]]; then
+    claim_oid=$(ref_oid "$cref")
     local claim_json claim_concert
-    claim_json=$(ref_read_json_or_die "$cref" "claim ref missing for #${issue_num}")
+    claim_json=$(ref_read_json_or_die "$cref" "claim ref missing for ${canonical_issue}")
     claim_concert=$(jq -r '.concert_id' <<<"$claim_json")
     if [[ $claim_concert != "$concert_id" ]]; then
-      die "park: issue #${issue_num} is claimed by concert '${claim_concert}', not '${concert_id}'" 1
+      die "park: issue '${canonical_issue}' is claimed by concert '${claim_concert}', not '${concert_id}'" 1
     fi
-    canonical_issue=$(jq -r '.issue' <<<"$claim_json")
     branch=$(jq -r '.branch // empty' <<<"$claim_json")
     worktree=$(jq -r '.worktree // empty' <<<"$claim_json")
     has_claim=1
@@ -472,6 +538,7 @@ locked_park() {
     '
     .epoch += 1
     | .updated_at = $now
+    | .ejection_holds = ((.ejection_holds // {}) | if (.[$id].status // "") == "claimed" then del(.[$id]) else . end)
     | .parked_tasks[$id] = {
         issue: $id,
         issue_num: $num,
@@ -491,7 +558,6 @@ locked_park() {
 
   if ((has_claim)); then
     ref_delete_cas "$cref" "$claim_oid"
-    local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
     if [[ -n $remote ]]; then
       remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
     fi
@@ -518,7 +584,7 @@ cmd_unpark() {
       --reason) require_value "$1" "$#"; reason=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony unpark --concert <id> --issue <N> [--reason <text>] [--json]\n'
+        printf 'usage: git symphony unpark --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n'
         return 0
         ;;
       *) die_usage "unpark: unknown option: $1" ;;
@@ -527,6 +593,7 @@ cmd_unpark() {
   [[ -n $concert_id ]] || die_usage "unpark: --concert is required"
   [[ -n $issue_raw ]] || die_usage "unpark: --issue is required"
   validate_concert_id "$concert_id"
+  extract_issue_num "$issue_raw" >/dev/null
 
   symphony_with_lock "unpark ${concert_id} ${issue_raw}" \
     "symphony/concerts/${concert_id}/state" \
@@ -545,8 +612,10 @@ locked_unpark() {
   state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
   dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
 
+  local all_claims
+  all_claims=$(list_all_claims_json "")
   local canonical_issue
-  canonical_issue=$(resolve_issue_in_dag "$dag_container" "$issue_raw")
+  canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
 
   if ! jq -e --arg id "$canonical_issue" '.parked_tasks | has($id)' >/dev/null <<<"$state_json"; then
     die "unpark: issue '${canonical_issue}' is not parked in concert '${concert_id}'" 1
@@ -586,7 +655,7 @@ cmd_reclaim() {
       --force) force=1; shift ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony reclaim --concert <id> --issue <N> [--reason <text>] [--remote <name>] [--force] [--json]\n'
+        printf 'usage: git symphony reclaim --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--remote <name>] [--force] [--json]\n'
         return 0
         ;;
       *) die_usage "reclaim: unknown option: $1" ;;
@@ -595,34 +664,46 @@ cmd_reclaim() {
   [[ -n $concert_id ]] || die_usage "reclaim: --concert is required"
   [[ -n $issue_raw ]] || die_usage "reclaim: --issue is required"
   validate_concert_id "$concert_id"
+  extract_issue_num "$issue_raw" >/dev/null
 
-  local issue_num
-  issue_num=$(extract_issue_num "$issue_raw")
-
-  symphony_with_lock "reclaim ${concert_id}#${issue_num}" \
+  symphony_with_lock "reclaim ${concert_id} ${issue_raw}" \
     .git/ \
-    "symphony/claims/${issue_num}" \
+    "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
-    -- reclaim "$concert_id" "$issue_num" "$reason" "$remote" "$force" "$json_out"
+    -- reclaim "$concert_id" "$issue_raw" "$reason" "$remote" "$force" "$json_out"
 }
 
 locked_reclaim() {
-  local concert_id=$1 issue_num=$2 reason=$3 remote_arg=$4 force=$5 json_out=$6
+  local concert_id=$1 issue_raw=$2 reason=$3 remote_arg=$4 force=$5 json_out=$6
 
-  local state_ref cref state_oid claim_oid
+  local state_ref dag_ref state_oid
   state_ref=$(concert_state_ref "$concert_id")
-  cref=$(claim_ref "$issue_num")
+  dag_ref=$(concert_dag_ref "$concert_id")
   state_oid=$(ref_oid "$state_ref")
-  claim_oid=$(ref_oid "$cref")
 
-  local state_json claim_json
+  local state_json dag_container
   state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
-  claim_json=$(ref_read_json_or_die "$cref" "reclaim: issue #${issue_num} is not claimed")
+  dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
+
+  local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
+  local all_claims
+  all_claims=$(list_all_claims_json "$remote")
+
+  local canonical_issue
+  canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+
+  local cref claim_oid claim_json
+  cref=$(find_claim_ref_for_issue "$canonical_issue")
+  if [[ -z $cref ]]; then
+    die "reclaim: issue '${canonical_issue}' is not claimed" 1
+  fi
+  claim_oid=$(ref_oid "$cref")
+  claim_json=$(ref_read_json_or_die "$cref" "reclaim: issue '${canonical_issue}' is not claimed")
 
   local claim_concert
   claim_concert=$(jq -r '.concert_id' <<<"$claim_json")
   if [[ $claim_concert != "$concert_id" ]]; then
-    die "reclaim: issue #${issue_num} belongs to concert '${claim_concert}', not '${concert_id}'" 1
+    die "reclaim: issue '${canonical_issue}' belongs to concert '${claim_concert}', not '${concert_id}'" 1
   fi
 
   local issue_id branch wt wt_dir managed_root
@@ -651,13 +732,16 @@ locked_reclaim() {
 
   local now new_state new_epoch
   now=$(symphony_now_iso)
-  new_state=$(jq --arg now "$now" '.epoch += 1 | .updated_at = $now' <<<"$state_json")
+  new_state=$(jq --arg id "$issue_id" --arg now "$now" '
+    .epoch += 1
+    | .updated_at = $now
+    | .ejection_holds = ((.ejection_holds // {}) | if (.[$id].status // "") == "claimed" then del(.[$id]) else . end)
+  ' <<<"$state_json")
   new_epoch=$(jq -r '.epoch' <<<"$new_state")
 
   ref_delete_cas "$cref" "$claim_oid"
   ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): reclaim ${issue_id} epoch=${new_epoch}" >/dev/null
 
-  local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
   if [[ -n $remote ]]; then
     remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
   fi

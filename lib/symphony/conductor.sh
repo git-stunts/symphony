@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Train Conductor & DAG Dispatcher commands:
-# flip-train, mark-landed, eject, discoveries, discovery-add, discovery-resolve.
+# flip-train, mark-landed, eject, reconcile, discoveries, discovery-add, discovery-resolve.
 
 cmd_flip_train() {
   local concert_id="" next_slug="" json_out=0
@@ -203,7 +203,7 @@ cmd_eject() {
       --reason) require_value "$1" "$#"; reason=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony eject --concert <id> --train <slug> --issue <N> --merge-sha <sha> --reason <text> [--json]\n'
+        printf 'usage: git symphony eject --concert <id> --train <slug> --issue <owner/repo#N|N> --merge-sha <sha> --reason <text> [--json]\n'
         return 0
         ;;
       *) die_usage "eject: unknown option: $1" ;;
@@ -215,20 +215,21 @@ cmd_eject() {
   [[ -n $merge_sha ]] || die_usage "eject: --merge-sha is required"
   [[ -n $reason ]] || die_usage "eject: --reason is required"
   validate_concert_id "$concert_id"
+  extract_issue_num "$issue_raw" >/dev/null
 
-  local train_slug issue_num
+  local train_slug
   train_slug=$(normalize_train_slug "$concert_id" "$train_raw")
-  issue_num=$(extract_issue_num "$issue_raw")
 
-  symphony_with_lock "eject ${concert_id}#${issue_num} from ${train_slug}" \
+  symphony_with_lock "eject ${concert_id} ${issue_raw} from ${train_slug}" \
     .git/ \
+    "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
     "symphony/concerts/${concert_id}/discoveries" \
-    -- eject "$concert_id" "$train_slug" "$issue_raw" "$issue_num" "$merge_sha" "$reason" "$json_out"
+    -- eject "$concert_id" "$train_slug" "$issue_raw" "$merge_sha" "$reason" "$json_out"
 }
 
 locked_eject() {
-  local concert_id=$1 train_slug=$2 issue_raw=$3 issue_num=$4 merge_sha=$5 reason=$6 json_out=$7
+  local concert_id=$1 train_slug=$2 issue_raw=$3 merge_sha=$4 reason=$5 json_out=$6
 
   local state_ref dag_ref disc_ref state_oid disc_oid
   state_ref=$(concert_state_ref "$concert_id")
@@ -242,8 +243,13 @@ locked_eject() {
   dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
   disc_json=$(ref_read_json_or_die "$disc_ref" "discoveries ref missing for concert '${concert_id}'")
 
-  local canonical_issue
-  canonical_issue=$(resolve_issue_in_dag "$dag_container" "$issue_raw")
+  local remote all_claims
+  remote=$(jq -r '.remote // empty' <<<"$state_json")
+  all_claims=$(list_all_claims_json "$remote")
+
+  local canonical_issue issue_num
+  canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+  issue_num=$(extract_issue_num "$canonical_issue")
 
   local train_wt train_branch
   train_wt=$(jq -r --arg s "$train_slug" '
@@ -279,9 +285,7 @@ locked_eject() {
   revert_sha=$(git -C "$train_wt" rev-parse HEAD)
   now=$(symphony_now_iso)
 
-  local remote all_claims impact_json
-  remote=$(jq -r '.remote // empty' <<<"$state_json")
-  all_claims=$(list_all_claims_json "$remote")
+  local impact_json
   impact_json=$(compute_impacted_downstream_json "$dag_container" "$state_json" "$all_claims" "$canonical_issue")
 
   local seq ticket_id
@@ -311,6 +315,8 @@ locked_eject() {
       evidence: null,
       branch: (if ($branch | length) > 0 then $branch else null end),
       impacted_downstream: $impact.impacted,
+      impacted_merged: $impact.impacted_merged,
+      impacted_claimed: $impact.impacted_claimed,
       status: "open",
       created_at: $now,
       resolved_at: null,
@@ -319,6 +325,9 @@ locked_eject() {
 
   new_disc=$(jq --argjson t "$ticket_json" '.next_seq = ((.next_seq // 1) + 1) | .tickets += [$t]' <<<"$disc_json")
 
+  # Record durable ejection_holds for all impacted merged and claimed descendants
+  # so stale boarded intermediates cannot unlock downstream tasks and held claims cannot board
+  # without explicit reconciliation after prerequisites are restored.
   new_state=$(jq \
     --arg id "$canonical_issue" \
     --argjson num "$issue_num" \
@@ -335,6 +344,30 @@ locked_eject() {
     | .updated_at = $now
     | .merged_tasks = [.merged_tasks[] | select(. != $id)]
     | .train_issues[$slug] = [(.train_issues[$slug] // [])[] | select(.issue != $id)]
+    | .ejection_holds = (
+        (.ejection_holds // {})
+        | del(.[$id])
+        | reduce ($impact.impacted_merged[]) as $d (.;
+            .[$d] = {
+              issue: $d,
+              status: "merged",
+              ejected_prerequisites: (((.[$d].ejected_prerequisites // []) + [$id]) | unique),
+              reason: "prerequisite \($id) was ejected (ticket \($tid)): \($reason)",
+              ticket_id: $tid,
+              held_at: $now
+            }
+          )
+        | reduce ($impact.impacted_claimed[]) as $d (.;
+            .[$d] = {
+              issue: $d,
+              status: "claimed",
+              ejected_prerequisites: (((.[$d].ejected_prerequisites // []) + [$id]) | unique),
+              reason: "prerequisite \($id) was ejected (ticket \($tid)): \($reason)",
+              ticket_id: $tid,
+              held_at: $now
+            }
+          )
+      )
     | .parked_tasks[$id] = {
         issue: $id,
         issue_num: $num,
@@ -352,7 +385,9 @@ locked_eject() {
         revert_sha: $rsha,
         reason: $reason,
         ejected_at: $now,
-        impacted_downstream: $impact.impacted
+        impacted_downstream: $impact.impacted,
+        impacted_merged: $impact.impacted_merged,
+        impacted_claimed: $impact.impacted_claimed
       }]
     ' <<<"$state_json")
 
@@ -361,7 +396,8 @@ locked_eject() {
   ref_write_json_cas "$disc_ref" "$new_disc" "$disc_oid" "symphony(${concert_id}): eject discovery ${ticket_id} for ${canonical_issue}" >/dev/null
   ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): eject ${canonical_issue} from ${train_slug} epoch=${new_epoch}" >/dev/null
 
-  local result_json
+  local holds_json result_json
+  holds_json=$(jq -c '.ejection_holds // {}' <<<"$new_state")
   result_json=$(jq -n \
     --arg cid "$concert_id" \
     --arg train "$train_slug" \
@@ -372,6 +408,7 @@ locked_eject() {
     --arg tid "$ticket_id" \
     --argjson epoch "$new_epoch" \
     --argjson impact "$impact_json" \
+    --argjson holds "$holds_json" \
     '{
       event: "eject",
       concert_id: $cid,
@@ -384,7 +421,8 @@ locked_eject() {
       epoch: $epoch,
       impacted_downstream: $impact.impacted,
       impacted_merged: $impact.impacted_merged,
-      impacted_claimed: $impact.impacted_claimed
+      impacted_claimed: $impact.impacted_claimed,
+      ejection_holds: $holds
     }')
 
   if ((json_out)); then
@@ -393,7 +431,129 @@ locked_eject() {
     jq -r '
       "Ejected \(.issue) from \(.train_branch) (revert \(.revert_sha[0:10]), ticket \(.ticket_id), epoch \(.epoch))",
       "  impacted_merged:  \(.impacted_merged | join(", ") | if . == "" then "none" else . end)",
-      "  impacted_claimed: \(.impacted_claimed | join(", ") | if . == "" then "none" else . end)"
+      "  impacted_claimed: \(.impacted_claimed | join(", ") | if . == "" then "none" else . end)",
+      "  ejection_holds:   \(.ejection_holds | keys | join(", ") | if . == "" then "none" else . end)"
+    ' <<<"$result_json"
+  fi
+}
+
+cmd_reconcile() {
+  local concert_id="" issue_raw="" reason="" json_out=0
+  while (($#)); do
+    case "$1" in
+      --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --issue) require_value "$1" "$#"; issue_raw=$2; shift 2 ;;
+      --reason) require_value "$1" "$#"; reason=$2; shift 2 ;;
+      --json) json_out=1; shift ;;
+      --help | -h)
+        printf 'usage: git symphony reconcile --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n'
+        return 0
+        ;;
+      *) die_usage "reconcile: unknown option: $1" ;;
+    esac
+  done
+  [[ -n $concert_id ]] || die_usage "reconcile: --concert is required"
+  [[ -n $issue_raw ]] || die_usage "reconcile: --issue is required"
+  validate_concert_id "$concert_id"
+  extract_issue_num "$issue_raw" >/dev/null
+
+  symphony_with_lock "reconcile ${concert_id} ${issue_raw}" \
+    "symphony/concerts/${concert_id}/state" \
+    -- reconcile "$concert_id" "$issue_raw" "$reason" "$json_out"
+}
+
+locked_reconcile() {
+  local concert_id=$1 issue_raw=$2 reason=$3 json_out=$4
+
+  local state_ref dag_ref state_oid
+  state_ref=$(concert_state_ref "$concert_id")
+  dag_ref=$(concert_dag_ref "$concert_id")
+  state_oid=$(ref_oid "$state_ref")
+
+  local state_json dag_container
+  state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
+  dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
+
+  local remote all_claims other_merged
+  remote=$(jq -r '.remote // empty' <<<"$state_json")
+  all_claims=$(list_all_claims_json "$remote")
+  other_merged=$(list_other_concerts_merged_json "$concert_id")
+
+  local canonical_issue
+  canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+
+  if ! jq -e --arg id "$canonical_issue" '(.ejection_holds // {}) | has($id)' >/dev/null <<<"$state_json"; then
+    die "reconcile: issue '${canonical_issue}' does not have an active ejection hold in concert '${concert_id}'" 1
+  fi
+
+  # Verify every prerequisite is now transitively satisfied and hold-free before clearing this hold.
+  local prereq_check prereq_ok
+  prereq_check=$(check_prereqs_satisfied_json "$dag_container" "$state_json" "$canonical_issue")
+  prereq_ok=$(jq -r '.ok' <<<"$prereq_check")
+  if [[ $prereq_ok != "true" ]]; then
+    local unsat_csv
+    unsat_csv=$(jq -r '.unsatisfied | join(", ")' <<<"$prereq_check")
+    die "reconcile refused for '${canonical_issue}': prerequisite(s) still unsatisfied or held: ${unsat_csv}" 1
+  fi
+
+  local frontier_before
+  frontier_before=$(compute_frontier_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
+
+  local now new_state new_epoch
+  now=$(symphony_now_iso)
+  new_state=$(jq \
+    --arg id "$canonical_issue" \
+    --arg reason "$reason" \
+    --arg now "$now" \
+    '
+    .epoch += 1
+    | .updated_at = $now
+    | .ejection_holds = ((.ejection_holds // {}) | del(.[$id]))
+    | .reconciled_tasks = ((.reconciled_tasks // []) + [{
+        issue: $id,
+        reason: (if ($reason | length) > 0 then $reason else null end),
+        reconciled_at: $now
+      }])
+    ' <<<"$state_json")
+  new_epoch=$(jq -r '.epoch' <<<"$new_state")
+
+  ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): reconcile ${canonical_issue} epoch=${new_epoch}" >/dev/null
+
+  local frontier_after
+  frontier_after=$(compute_frontier_json "$dag_container" "$new_state" "$all_claims" "$other_merged")
+
+  local holds_json result_json
+  holds_json=$(jq -c '.ejection_holds // {}' <<<"$new_state")
+  result_json=$(jq -n \
+    --arg cid "$concert_id" \
+    --arg issue "$canonical_issue" \
+    --arg reason "$reason" \
+    --argjson epoch "$new_epoch" \
+    --argjson before "$frontier_before" \
+    --argjson after "$frontier_after" \
+    --argjson holds "$holds_json" \
+    '
+    ($before | map(.id)) as $before_ids
+    | [$after[] | select(.id as $x | ($before_ids | index($x)) == null)] as $unlocked
+    | {
+        event: "reconcile",
+        concert_id: $cid,
+        issue: $issue,
+        reason: (if ($reason | length) > 0 then $reason else null end),
+        epoch: $epoch,
+        newly_unlocked: $unlocked,
+        frontier_remaining: ($after | length),
+        remaining_ejection_holds: ($holds | keys)
+      }
+    ')
+
+  if ((json_out)); then
+    printf '%s\n' "$result_json"
+  else
+    jq -r '
+      "Reconciled \(.issue) in concert \(.concert_id) (epoch \(.epoch))",
+      "  newly_unlocked:           \(.newly_unlocked | map(.id) | join(", ") | if . == "" then "none" else . end)",
+      "  remaining_ejection_holds: \(.remaining_ejection_holds | join(", ") | if . == "" then "none" else . end)"
     ' <<<"$result_json"
   fi
 }
@@ -454,7 +614,7 @@ cmd_discovery_add() {
       --evidence) require_value "$1" "$#"; evidence_file=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony discovery-add --concert <id> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--issue <N>] [--evidence <file>] [--json]\n'
+        printf 'usage: git symphony discovery-add --concert <id> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--issue <owner/repo#N|N>] [--evidence <file>] [--json]\n'
         return 0
         ;;
       *) die_usage "discovery-add: unknown option: $1" ;;
@@ -465,6 +625,9 @@ cmd_discovery_add() {
   [[ -n $reason ]] || die_usage "discovery-add: --reason is required"
   validate_concert_id "$concert_id"
   validate_discovery_kind "$kind"
+  if [[ -n $issue_raw ]]; then
+    extract_issue_num "$issue_raw" >/dev/null
+  fi
   if [[ -n $evidence_file && ! -r $evidence_file ]]; then
     die_usage "discovery-add: evidence file not readable: ${evidence_file}"
   fi
@@ -492,10 +655,10 @@ locked_discovery_add() {
 
   local canonical_issue="" issue_num_json="null"
   if [[ -n $issue_raw ]]; then
-    local inum
-    inum=$(extract_issue_num "$issue_raw")
-    canonical_issue=$(resolve_issue_in_dag "$dag_container" "$issue_raw")
-    issue_num_json=$inum
+    local all_claims
+    all_claims=$(list_all_claims_json "")
+    canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+    issue_num_json=$(extract_issue_num "$canonical_issue")
   fi
 
   local evidence_text=""
