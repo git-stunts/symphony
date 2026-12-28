@@ -41,7 +41,7 @@ locked_claim_next() {
 
   # Fail closed when saved DAG lacks required Taskalisk admission evidence (holds/meters/dispatch holds).
   local adm_complete adm_reason
-  adm_complete=$(jq -r 'if has("admission") then (.admission.complete // false) else true end' <<<"$dag_container")
+  adm_complete=$(jq -r 'if (.admission.complete == true) then "true" else "false" end' <<<"$dag_container")
   if [[ $adm_complete != "true" ]]; then
     adm_reason=$(jq -r '.admission.reason // "missing Taskalisk plan admission metadata"' <<<"$dag_container")
     die "claim-next refused for concert '${concert_id}': ${adm_reason}" 1
@@ -55,27 +55,6 @@ locked_claim_next() {
     if ! git remote get-url "$remote" >/dev/null 2>&1; then
       die "claim-next: git remote not found: ${remote}" 1
     fi
-    remote_fetch_claims "$remote"
-  fi
-
-  local all_claims other_merged details_json frontier_json withheld_json
-  all_claims=$(list_all_claims_json "$remote")
-  other_merged=$(list_other_concerts_merged_json "$concert_id")
-  details_json=$(compute_frontier_details_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
-  frontier_json=$(jq -c '.eligible' <<<"$details_json")
-  withheld_json=$(jq -c '.withheld' <<<"$details_json")
-
-  local count
-  count=$(jq 'length' <<<"$frontier_json")
-  if ((count == 0)); then
-    local withheld_count
-    withheld_count=$(jq 'length' <<<"$withheld_json")
-    if ((withheld_count > 0)); then
-      local withheld_summary
-      withheld_summary=$(jq -r 'map("\(.id) (\(.reasons | join("; ")))") | join(", ")' <<<"$withheld_json")
-      die "no claimable tasks on frontier for concert '${concert_id}'; withheld ready tasks: ${withheld_summary}" 1
-    fi
-    die "no claimable tasks on frontier for concert '${concert_id}'" 1
   fi
 
   local wt_dir active_branch now
@@ -83,100 +62,151 @@ locked_claim_next() {
   active_branch=$(jq -r '.active_train.branch' <<<"$state_json")
   now=$(symphony_now_iso)
 
-  local idx=0 claimed_json=""
-  for ((idx = 0; idx < count; idx++)); do
-    local cand_id cand_num cand_title cand_holds cand_meters
-    cand_id=$(jq -r --argjson i "$idx" '.[$i].id' <<<"$frontier_json")
-    cand_num=$(jq -r --argjson i "$idx" '.[$i].issue_num' <<<"$frontier_json")
-    cand_title=$(jq -r --argjson i "$idx" '.[$i].title' <<<"$frontier_json")
-    cand_holds=$(jq -c --argjson i "$idx" '.[$i].holds // []' <<<"$frontier_json")
-    cand_meters=$(jq -c --argjson i "$idx" '.[$i].meters // []' <<<"$frontier_json")
+  local other_merged
+  other_merged=$(list_other_concerts_merged_json "$concert_id")
 
-    # Guard against both qualified claim refs and legacy numeric claim refs during upgrade.
-    local existing_cref=""
-    existing_cref=$(find_claim_ref_for_issue "$cand_id")
-    if [[ -n $existing_cref ]]; then
-      continue
-    fi
+  local max_attempts=1
+  if [[ -n $remote ]]; then
+    max_attempts=10
+  fi
 
-    local cref branch worktree
-    cref=$(claim_ref "$cand_id")
-    branch=$(issue_branch_name "$concert_id" "$cand_id")
-    worktree=$(issue_worktree_path "$wt_dir" "$concert_id" "$cand_id")
-
-    local payload
-    payload=$(jq -n \
-      --arg issue "$cand_id" \
-      --argjson issue_num "$cand_num" \
-      --arg title "$cand_title" \
-      --arg concert_id "$concert_id" \
-      --arg holder "$holder" \
-      --arg claim_ref "$cref" \
-      --arg branch "$branch" \
-      --arg worktree "$worktree" \
-      --arg claimed_at "$now" \
-      --arg base_train "$active_branch" \
-      --argjson holds "$cand_holds" \
-      --argjson meters "$cand_meters" \
-      '{
-        schema_version: 2,
-        issue: $issue,
-        issue_num: $issue_num,
-        title: $title,
-        concert_id: $concert_id,
-        holder: $holder,
-        claim_ref: $claim_ref,
-        branch: $branch,
-        worktree: $worktree,
-        holds: $holds,
-        meters: $meters,
-        claimed_at: $claimed_at,
-        base_train: $base_train
-      }')
-
-    local claim_oid=""
-    claim_oid=$(ref_try_create_json_cas "$cref" "$payload" "symphony(${concert_id}): claim ${cand_id} by ${holder}")
-    if [[ -z $claim_oid ]]; then
-      continue
-    fi
-
+  local attempt=0 claimed_json=""
+  for ((attempt = 0; attempt < max_attempts; attempt++)); do
+    local rem_adm_oid="$SYMPHONY_ZERO_OID"
     if [[ -n $remote ]]; then
-      local push_res
-      push_res=$(remote_try_push_claim_cas "$remote" "$cref")
-      if [[ $push_res != "ok" ]]; then
-        git update-ref -d "$cref" "$claim_oid" >/dev/null 2>&1 || true
+      # Fetch remote admission ledger BEFORE fetching claims so any claim published
+      # prior to this admission OID is guaranteed to be visible in remote claims.
+      rem_adm_oid=$(remote_fetch_admission "$remote")
+      remote_fetch_claims "$remote"
+    fi
+
+    local all_claims details_json frontier_json withheld_json
+    all_claims=$(list_all_claims_json "$remote")
+    details_json=$(compute_frontier_details_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
+    frontier_json=$(jq -c '.eligible' <<<"$details_json")
+    withheld_json=$(jq -c '.withheld' <<<"$details_json")
+
+    local count
+    count=$(jq 'length' <<<"$frontier_json")
+    if ((count == 0)); then
+      local withheld_count
+      withheld_count=$(jq 'length' <<<"$withheld_json")
+      if ((withheld_count > 0)); then
+        local withheld_summary
+        withheld_summary=$(jq -r 'map("\(.id) (\(.reasons | join("; ")))") | join(", ")' <<<"$withheld_json")
+        die "no claimable tasks on frontier for concert '${concert_id}'; withheld ready tasks: ${withheld_summary}" 1
+      fi
+      die "no claimable tasks on frontier for concert '${concert_id}'" 1
+    fi
+
+    local idx=0 remote_conflict=0
+    for ((idx = 0; idx < count; idx++)); do
+      local cand_id cand_num cand_title cand_holds cand_meters
+      cand_id=$(jq -r --argjson i "$idx" '.[$i].id' <<<"$frontier_json")
+      cand_num=$(jq -r --argjson i "$idx" '.[$i].issue_num' <<<"$frontier_json")
+      cand_title=$(jq -r --argjson i "$idx" '.[$i].title' <<<"$frontier_json")
+      cand_holds=$(jq -c --argjson i "$idx" '.[$i].holds // []' <<<"$frontier_json")
+      cand_meters=$(jq -c --argjson i "$idx" '.[$i].meters // []' <<<"$frontier_json")
+
+      # Guard against both qualified claim refs and legacy numeric claim refs during upgrade.
+      local existing_cref=""
+      existing_cref=$(find_claim_ref_for_issue "$cand_id")
+      if [[ -n $existing_cref ]]; then
         continue
       fi
-    fi
 
-    mkdir -p -- "${wt_dir}/${concert_id}"
-    git worktree prune 2>/dev/null || true
-    local resumed_branch="false"
-    if git show-ref --verify --quiet "refs/heads/${branch}"; then
-      resumed_branch="true"
-      local existing_wt=""
-      existing_wt=$(find_worktree_for_branch "$branch")
-      if [[ -n $existing_wt ]]; then
-        worktree=$existing_wt
-      else
-        git worktree add --quiet "$worktree" "$branch"
+      local cref branch worktree
+      cref=$(claim_ref "$cand_id")
+      branch=$(issue_branch_name "$concert_id" "$cand_id")
+      worktree=$(issue_worktree_path "$wt_dir" "$concert_id" "$cand_id")
+
+      local payload
+      payload=$(jq -n \
+        --arg issue "$cand_id" \
+        --argjson issue_num "$cand_num" \
+        --arg title "$cand_title" \
+        --arg concert_id "$concert_id" \
+        --arg holder "$holder" \
+        --arg claim_ref "$cref" \
+        --arg branch "$branch" \
+        --arg worktree "$worktree" \
+        --arg claimed_at "$now" \
+        --arg base_train "$active_branch" \
+        --argjson holds "$cand_holds" \
+        --argjson meters "$cand_meters" \
+        '{
+          schema_version: 2,
+          issue: $issue,
+          issue_num: $issue_num,
+          title: $title,
+          concert_id: $concert_id,
+          holder: $holder,
+          claim_ref: $claim_ref,
+          branch: $branch,
+          worktree: $worktree,
+          holds: $holds,
+          meters: $meters,
+          claimed_at: $claimed_at,
+          base_train: $base_train
+        }')
+
+      local claim_oid=""
+      claim_oid=$(ref_try_create_json_cas "$cref" "$payload" "symphony(${concert_id}): claim ${cand_id} by ${holder}")
+      if [[ -z $claim_oid ]]; then
+        continue
       fi
-    else
-      git worktree add --quiet -b "$branch" "$worktree" "$active_branch"
+
+      if [[ -n $remote ]]; then
+        local push_res
+        push_res=$(remote_try_push_claim_with_admission_cas \
+          "$remote" \
+          "$cref" \
+          "$payload" \
+          "$rem_adm_oid" \
+          "symphony(${concert_id}): admit ${cand_id} by ${holder}")
+        if [[ $push_res != "ok" ]]; then
+          git update-ref -d "$cref" "$claim_oid" >/dev/null 2>&1 || true
+          remote_conflict=1
+          break
+        fi
+      fi
+
+      mkdir -p -- "${wt_dir}/${concert_id}"
+      git worktree prune 2>/dev/null || true
+      local resumed_branch="false"
+      if git show-ref --verify --quiet "refs/heads/${branch}"; then
+        resumed_branch="true"
+        local existing_wt=""
+        existing_wt=$(find_worktree_for_branch "$branch")
+        if [[ -n $existing_wt ]]; then
+          worktree=$existing_wt
+        else
+          git worktree add --quiet "$worktree" "$branch"
+        fi
+      else
+        git worktree add --quiet -b "$branch" "$worktree" "$active_branch"
+      fi
+
+      local new_state new_epoch
+      new_state=$(jq --arg now "$now" '.epoch += 1 | .updated_at = $now' <<<"$state_json")
+      new_epoch=$(jq -r '.epoch' <<<"$new_state")
+      ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): claimed ${cand_id} epoch=${new_epoch}" >/dev/null
+
+      claimed_json=$(jq \
+        --argjson epoch "$new_epoch" \
+        --argjson resumed "$resumed_branch" \
+        --arg worktree "$worktree" \
+        '. + {event: "claim-next", epoch: $epoch, resumed_branch: $resumed, worktree: $worktree}' \
+        <<<"$payload")
+      break
+    done
+
+    if [[ -n $claimed_json ]]; then
+      break
     fi
-
-    local new_state new_epoch
-    new_state=$(jq --arg now "$now" '.epoch += 1 | .updated_at = $now' <<<"$state_json")
-    new_epoch=$(jq -r '.epoch' <<<"$new_state")
-    ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): claimed ${cand_id} epoch=${new_epoch}" >/dev/null
-
-    claimed_json=$(jq \
-      --argjson epoch "$new_epoch" \
-      --argjson resumed "$resumed_branch" \
-      --arg worktree "$worktree" \
-      '. + {event: "claim-next", epoch: $epoch, resumed_branch: $resumed, worktree: $worktree}' \
-      <<<"$payload")
-    break
+    if ((remote_conflict == 0)); then
+      break
+    fi
   done
 
   if [[ -z $claimed_json ]]; then
@@ -268,7 +298,21 @@ locked_merge_to_train() {
   # Refuse boarding stale downstream work while an ejection hold or unsatisfied prerequisite exists.
   # Preserve the worker's claim, branch, and worktree untouched.
   local hold_reason
-  hold_reason=$(jq -r --arg id "$canonical_issue" '(.ejection_holds // {})[$id].reason // empty' <<<"$state_json")
+  hold_reason=$(jq -r --arg id "$canonical_issue" '
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | (.ejection_holds // {})
+    | to_entries
+    | map(select(norm_id(.key) == $nid))
+    | .[0].value.reason // empty
+  ' <<<"$state_json")
   if [[ -n $hold_reason ]]; then
     printf 'git-symphony: refusing to board %s: active ejection hold (%s)\n' "$canonical_issue" "$hold_reason" >&2 || :
     printf '  Your claim, branch (%s), and worktree (%s) have been preserved.\n' "$branch" "$task_wt" >&2 || :
@@ -342,7 +386,7 @@ locked_merge_to_train() {
   ref_delete_cas "$cref" "$claim_oid"
 
   if [[ -n $remote ]]; then
-    remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
+    remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid" "$canonical_issue"
   fi
 
   # Tidy managed task worktree if clean, keeping branch ref for history/debugging until cleanup.
@@ -536,9 +580,21 @@ locked_park() {
     --arg tid "$ticket_id" \
     --arg now "$now" \
     '
-    .epoch += 1
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | .epoch += 1
     | .updated_at = $now
-    | .ejection_holds = ((.ejection_holds // {}) | if (.[$id].status // "") == "claimed" then del(.[$id]) else . end)
+    | .ejection_holds = (
+        (.ejection_holds // {})
+        | with_entries(select((norm_id(.key) == $nid and (.value.status // "") == "claimed") | not))
+      )
     | .parked_tasks[$id] = {
         issue: $id,
         issue_num: $num,
@@ -559,7 +615,7 @@ locked_park() {
   if ((has_claim)); then
     ref_delete_cas "$cref" "$claim_oid"
     if [[ -n $remote ]]; then
-      remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
+      remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid" "$canonical_issue"
     fi
   fi
 
@@ -617,16 +673,36 @@ locked_unpark() {
   local canonical_issue
   canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
 
-  if ! jq -e --arg id "$canonical_issue" '.parked_tasks | has($id)' >/dev/null <<<"$state_json"; then
+  if ! jq -e --arg id "$canonical_issue" '
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | (.parked_tasks // {}) | keys | any(norm_id(.) == $nid)
+  ' >/dev/null <<<"$state_json"; then
     die "unpark: issue '${canonical_issue}' is not parked in concert '${concert_id}'" 1
   fi
 
   local now new_state new_epoch
   now=$(symphony_now_iso)
   new_state=$(jq --arg id "$canonical_issue" --arg now "$now" '
-    .epoch += 1
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | .epoch += 1
     | .updated_at = $now
-    | del(.parked_tasks[$id])
+    | .parked_tasks = ((.parked_tasks // {}) | with_entries(select(norm_id(.key) != $nid)))
   ' <<<"$state_json")
   new_epoch=$(jq -r '.epoch' <<<"$new_state")
 
@@ -733,9 +809,21 @@ locked_reclaim() {
   local now new_state new_epoch
   now=$(symphony_now_iso)
   new_state=$(jq --arg id "$issue_id" --arg now "$now" '
-    .epoch += 1
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | .epoch += 1
     | .updated_at = $now
-    | .ejection_holds = ((.ejection_holds // {}) | if (.[$id].status // "") == "claimed" then del(.[$id]) else . end)
+    | .ejection_holds = (
+        (.ejection_holds // {})
+        | with_entries(select((norm_id(.key) == $nid and (.value.status // "") == "claimed") | not))
+      )
   ' <<<"$state_json")
   new_epoch=$(jq -r '.epoch' <<<"$new_state")
 
@@ -743,7 +831,7 @@ locked_reclaim() {
   ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): reclaim ${issue_id} epoch=${new_epoch}" >/dev/null
 
   if [[ -n $remote ]]; then
-    remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
+    remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid" "$issue_id"
   fi
 
   local branch_preserved="false"

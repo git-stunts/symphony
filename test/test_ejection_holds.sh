@@ -240,7 +240,7 @@ test_issue1_held_downstream_claim_cannot_board_and_survives_resume() {
     err_text=$(cat -- "$err_file")
     assert_contains "$err_text" "ejection hold" "refusal names ejection hold"
     assert_contains "$err_text" "example/chain#1" "refusal names ejected prerequisite A"
-    assert_ref_exists "refs/symphony/claims/example/chain/3" "true" "claim for C preserved"
+    assert_ref_exists "refs/symphony/claims/q/example/chain/3" "true" "claim for C preserved"
     assert_file_exists "${wtc}/c.txt" "true" "worker commit/worktree for C preserved"
     assert_file_exists "${wt}/ejh1/train-a/c.txt" "false" "stale C not merged onto train"
 
@@ -376,6 +376,109 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
   )
 }
 
+test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_local_hold() {
+  local tmp repo wt dag plan dag_upper plan_upper
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  dag_upper="${tmp}/dag-upper.json"
+  plan_upper="${tmp}/plan-upper.jsonl"
+  setup_repo "$repo"
+  write_chain_with_unrelated "$dag" "$plan"
+
+  # Same graph with upper-cased repo slug (EXAMPLE/CHAIN#...) to verify case-insensitive ejection_holds!
+  sed 's/example\/chain/EXAMPLE\/CHAIN/g' "$dag" >"$dag_upper"
+  sed 's/example\/chain/EXAMPLE\/CHAIN/g' "$plan" >"$plan_upper"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert ejcase --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    # Board A (#1), U (#9), B (#2), then claim C (#3).
+    local ca wta bra ma shaa
+    ca=$("$SYMPHONY_BIN" claim-next --concert ejcase --holder w1 --json)
+    wta=$(jq -r '.worktree' <<<"$ca")
+    bra=$(jq -r '.branch' <<<"$ca")
+    commit_file_in_wt "$wta" "a.txt" "A" "A"
+    ma=$("$SYMPHONY_BIN" merge-to-train --concert ejcase --issue example/chain#1 --branch "$bra" --json)
+    shaa=$(jq -r '.merge_sha' <<<"$ma")
+
+    local cu wtu bru
+    cu=$("$SYMPHONY_BIN" claim-next --concert ejcase --holder w2 --json)
+    wtu=$(jq -r '.worktree' <<<"$cu")
+    bru=$(jq -r '.branch' <<<"$cu")
+    commit_file_in_wt "$wtu" "u.txt" "U" "U"
+    "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue example/chain#9 --branch "$bru" >/dev/null
+
+    local cb wtb brb
+    cb=$("$SYMPHONY_BIN" claim-next --concert ejcase --holder w1 --json)
+    wtb=$(jq -r '.worktree' <<<"$cb")
+    brb=$(jq -r '.branch' <<<"$cb")
+    commit_file_in_wt "$wtb" "b.txt" "B" "B"
+    "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue example/chain#2 --branch "$brb" >/dev/null
+
+    local cc wtc brc
+    cc=$("$SYMPHONY_BIN" claim-next --concert ejcase --holder w3 --json)
+    wtc=$(jq -r '.worktree' <<<"$cc")
+    brc=$(jq -r '.branch' <<<"$cc")
+    commit_file_in_wt "$wtc" "c.txt" "C" "C"
+
+    # Eject A (#1) -> creates ejection_holds for lowercase example/chain#2 and example/chain#3.
+    "$SYMPHONY_BIN" eject --concert ejcase --train a --issue example/chain#1 --merge-sha "$shaa" --reason "A bad" >/dev/null
+
+    # Refresh DAG with uppercase repo casing EXAMPLE/CHAIN -> hold MUST still block C in merge-to-train!
+    "$SYMPHONY_BIN" refresh-dag --concert ejcase --dag-file "$dag_upper" --plan-file "$plan_upper" >/dev/null
+
+    local rc_hold=0
+    if "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue "EXAMPLE/CHAIN#3" --branch "$brc" >/dev/null 2>&1; then rc_hold=0; else rc_hold=$?; fi
+    assert_eq "1" "$rc_hold" "case-changed refresh MUST NOT bypass ejection_holds in merge-to-train"
+
+    # Restore A, then reconcile B and C using uppercase canonical IDs -> old lowercase hold keys MUST be cleared!
+    "$SYMPHONY_BIN" unpark --concert ejcase --issue "EXAMPLE/CHAIN#1" >/dev/null
+    local ca2 wta2 bra2
+    ca2=$("$SYMPHONY_BIN" claim-next --concert ejcase --holder w1 --json)
+    wta2=$(jq -r '.worktree' <<<"$ca2")
+    bra2=$(jq -r '.branch' <<<"$ca2")
+    commit_file_in_wt "$wta2" "a2.txt" "A fixed" "fix A"
+    "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue "EXAMPLE/CHAIN#1" --branch "$bra2" >/dev/null
+
+    "$SYMPHONY_BIN" reconcile --concert ejcase --issue "EXAMPLE/CHAIN#2" --reason "B ok" >/dev/null
+    "$SYMPHONY_BIN" reconcile --concert ejcase --issue "EXAMPLE/CHAIN#3" --reason "C ok" >/dev/null
+    local st_after
+    st_after=$("$SYMPHONY_BIN" status --concert ejcase --json)
+    assert_jq_eq "$st_after" '.ejection_holds | length' "0" "normalized reconcile cleared lowercase ejection hold keys"
+
+    # Foreign-concert claim on impacted task must be reported separately, not stored in local ejection_holds!
+  )
+  local repo2="${tmp}/repo2" wt2="${tmp}/wt2"
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    "$SYMPHONY_BIN" init --concert ejfor --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" >/dev/null
+    local fa wfa bfa mfa shafa
+    fa=$("$SYMPHONY_BIN" claim-next --concert ejfor --holder w1 --json)
+    wfa=$(jq -r '.worktree' <<<"$fa")
+    bfa=$(jq -r '.branch' <<<"$fa")
+    commit_file_in_wt "$wfa" "fa.txt" "A" "A"
+    mfa=$("$SYMPHONY_BIN" merge-to-train --concert ejfor --issue example/chain#1 --branch "$bfa" --json)
+    shafa=$(jq -r '.merge_sha' <<<"$mfa")
+
+    # Seed a claim on example/chain#2 belonging to a DIFFERENT concert ("other-concert").
+    local fblob ftree fcommit
+    fblob=$(printf '{"issue":"example/chain#2","issue_num":2,"concert_id":"other-concert","holder":"ext"}\n' | git hash-object -w --stdin)
+    ftree=$(printf '100644 blob %s\tpayload.json\n' "$fblob" | git mktree)
+    fcommit=$(git commit-tree "$ftree" -m "foreign claim")
+    git update-ref "refs/symphony/claims/q/example/chain/2" "$fcommit"
+
+    local ejf
+    ejf=$("$SYMPHONY_BIN" eject --concert ejfor --train a --issue example/chain#1 --merge-sha "$shafa" --reason "bad A" --json)
+    assert_jq_eq "$ejf" '.impacted_foreign_claimed | join(",")' "example/chain#2" "foreign claim reported in impacted_foreign_claimed"
+    assert_jq_eq "$ejf" '.ejection_holds | has("example/chain#2")' "false" "foreign claim not written into local ejection_holds"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -385,5 +488,6 @@ run_test test_issue1_three_node_regression_probe
 run_test test_issue1_board_ab_eject_a_blocks_c_while_unrelated_proceeds
 run_test test_issue1_held_downstream_claim_cannot_board_and_survives_resume
 run_test test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims
+run_test test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_local_hold
 
 finish_suite "test_ejection_holds.sh"

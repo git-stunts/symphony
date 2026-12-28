@@ -129,7 +129,9 @@ extract_plan_admission_json() {
           end
         else empty
         end
-      ];
+      ]
+      | reduce .[] as $m ({}; .[$m.name] = ((.[$m.name] // 0) + $m.slots))
+      | to_entries | map({name: .key, slots: .value}) | sort_by(.name);
     def is_static_batch_hold($reason):
       ($reason | ascii_downcase) as $r
       | (($r | test("blocked|lifecycle|withhold|deferred|dispatch_hold|dispatch hold"))
@@ -140,7 +142,9 @@ extract_plan_admission_json() {
         {error: "plan stream is missing a taskalisk.plan record"}
       elif ($plan.ok != true) then
         {error: "taskalisk.plan is not ok (ok=\($plan.ok), errors=\(($plan.error_codes // []) | join(",")))"}
-      elif (($dag.artifact_hash // "") != "" and ($plan.artifact_hash // "") != "" and $dag.artifact_hash != $plan.artifact_hash) then
+      elif (($dag.artifact_hash // "") == "" or ($plan.artifact_hash // "") == "") then
+        {error: "both dag.json and plan stream must provide a non-empty artifact_hash for admission parity"}
+      elif ($dag.artifact_hash != $plan.artifact_hash) then
         {error: "plan artifact_hash (\($plan.artifact_hash)) does not match dag.json artifact_hash (\($dag.artifact_hash))"}
       else
         (map(select((._schema.id // "") == "taskalisk.frontier_node" or (._schema.id // "") == "taskalisk.node"))) as $pnodes
@@ -192,7 +196,7 @@ extract_plan_admission_json() {
                 complete: true,
                 source: "taskalisk-plan",
                 artifact_hash: ($plan.artifact_hash // $dag.artifact_hash // null),
-                sem_capacities: $sem_caps,
+                sem_capacities: ((reduce (($batch.semaphores_with_unknown_capacity_treated_as_1 // [])[]) as $u ({}; .[$u] = 1)) + $sem_caps),
                 unknown_semaphores: ($batch.semaphores_with_unknown_capacity_treated_as_1 // []),
                 nodes: $nodes_final
               }
@@ -245,7 +249,9 @@ build_admission_from_dag_only() {
           end
         else empty
         end
-      ];
+      ]
+      | reduce .[] as $m ({}; .[$m.name] = ((.[$m.name] // 0) + $m.slots))
+      | to_entries | map({name: .key, slots: .value}) | sort_by(.name);
     def inline_holds_for($n):
       (if ($n.status // "") == "blocked" then ["status_blocked"] else [] end)
       + (if ($n.dispatch_hold // null) != null and ($n.dispatch_hold != false) then
@@ -442,7 +448,9 @@ compute_frontier_details_json() {
           end
         else empty
         end
-      ];
+      ]
+      | reduce .[] as $m ({}; .[$m.name] = ((.[$m.name] // 0) + $m.slots))
+      | to_entries | map({name: .key, slots: .value}) | sort_by(.name);
     def trim_slash($k): ($k | sub("/+$"; ""));
     def is_host_key($k): ($k | startswith("host/"));
     def hold_conflicts($repoA; $kA; $repoB; $kB):
@@ -515,17 +523,23 @@ compute_frontier_details_json() {
         ) | unique;
 
     # Active resource reservations across all live claims (both local and fetched remote).
+    # Conservatively retain both the claim snapshot AND any refreshed node requirements:
+    # union of holds, and per-meter max(snapshot_slots, refreshed_slots).
     ([
         $claims[] as $c
         | (norm_id($c.issue)) as $cid
         | (repo_of($c.issue)) as $crepo
-        | (($c.holds // node_holds($cid))[]) as $hk
+        | (((($c.holds // []) + node_holds($cid)) | unique)[]) as $hk
         | {issue: $c.issue, repo: $crepo, key: $hk}
       ]) as $active_holds
     | (reduce $claims[] as $c ({};
         (norm_id($c.issue)) as $cid
-        | reduce (norm_meters($c.meters // node_meters($cid)))[] as $m (.;
-            .[$m.name] = ((.[$m.name] // 0) + $m.slots)
+        | (reduce (norm_meters($c.meters // []))[] as $m ({}; .[$m.name] = $m.slots)) as $snap_m
+        | (reduce (node_meters($cid))[] as $m ({}; .[$m.name] = $m.slots)) as $curr_m
+        | ((($snap_m | keys) + ($curr_m | keys)) | unique) as $mnames
+        | reduce $mnames[] as $mn (.;
+            (($snap_m[$mn] // 0) as $s | ($curr_m[$mn] // 0) as $r | if $s > $r then $s else $r end) as $eff
+            | .[$mn] = ((.[$mn] // 0) + $eff)
           )
       )) as $active_meters
 

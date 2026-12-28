@@ -140,7 +140,7 @@ EOF
     local c_out c_wt c_br
     c_out=$("$SYMPHONY_BIN" claim-next --concert sc1 --holder w1 --json)
     assert_jq_eq "$c_out" '.issue' "x/one#42" "claimed x/one#42"
-    assert_jq_eq "$c_out" '.claim_ref' "refs/symphony/claims/x/one/42" "qualified claim ref"
+    assert_jq_eq "$c_out" '.claim_ref' "refs/symphony/claims/q/x/one/42" "qualified claim ref"
     c_wt=$(jq -r '.worktree' <<<"$c_out")
     c_br=$(jq -r '.branch' <<<"$c_out")
     commit_file_in_wt "$c_wt" "local42.txt" "ok" "implement x/one#42"
@@ -156,13 +156,13 @@ EOF
     local amb_txt
     amb_txt=$(cat -- "$amb_err")
     assert_contains "$amb_txt" "ambiguous numeric issue selector" "error explains ambiguity"
-    assert_ref_exists "refs/symphony/claims/x/one/42" "true" "claim untouched after ambiguous refusal"
+    assert_ref_exists "refs/symphony/claims/q/x/one/42" "true" "claim untouched after ambiguous refusal"
 
     # Qualified --issue x/one#42 succeeds cleanly!
     local m_out
     m_out=$("$SYMPHONY_BIN" merge-to-train --concert sc1 --issue "x/one#42" --branch "$c_br" --json)
     assert_jq_eq "$m_out" '.issue' "x/one#42" "qualified merge-to-train succeeded"
-    assert_ref_exists "refs/symphony/claims/x/one/42" "false" "qualified claim ref released"
+    assert_ref_exists "refs/symphony/claims/q/x/one/42" "false" "qualified claim ref released"
   )
 }
 
@@ -255,18 +255,18 @@ EOF
     local c_two wt_two br_two
     c_two=$("$SYMPHONY_BIN" claim-next --concert c-two --holder w-two --json)
     assert_jq_eq "$c_two" '.issue' "x/two#42" "x/two#42 not hidden by legacy claim on x/one#42"
-    assert_jq_eq "$c_two" '.claim_ref' "refs/symphony/claims/x/two/42" "distinct qualified claim ref"
+    assert_jq_eq "$c_two" '.claim_ref' "refs/symphony/claims/q/x/two/42" "distinct qualified claim ref"
     wt_two=$(jq -r '.worktree' <<<"$c_two")
     br_two=$(jq -r '.branch' <<<"$c_two")
     if [[ $wt_two == "$legacy_wt" || $br_two == "$legacy_br" ]]; then
       fail_assert "x/two#42 collided with x/one#42 branch or worktree"
     fi
-    assert_ref_exists "refs/symphony/claims/x/two/42" "true" "qualified ref created alongside legacy ref"
+    assert_ref_exists "refs/symphony/claims/q/x/two/42" "true" "qualified ref created alongside legacy ref"
 
     # 3. Boarding legacy claim x/one#42 cleanly deletes refs/symphony/claims/42 without touching x/two#42!
     "$SYMPHONY_BIN" merge-to-train --concert c-one --issue "x/one#42" --branch "$legacy_br" >/dev/null
     assert_ref_exists "refs/symphony/claims/42" "false" "legacy numeric claim ref deleted on merge-to-train"
-    assert_ref_exists "refs/symphony/claims/x/two/42" "true" "x/two#42 claim preserved"
+    assert_ref_exists "refs/symphony/claims/q/x/two/42" "true" "x/two#42 claim preserved"
 
     # 4. Concurrent workers racing for the same qualified task cannot double-claim it.
     "$SYMPHONY_BIN" reclaim --concert c-two --issue "x/two#42" --reason "reset for race" >/dev/null
@@ -282,6 +282,87 @@ EOF
   )
 }
 
+test_issue2_ref_encoding_dot_lock_and_numeric_owner_namespace_safety() {
+  local tmp repo wt dag_lock plan_lock dag_num plan_num
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag_lock="${tmp}/lock.json"
+  plan_lock="${tmp}/lock.jsonl"
+  dag_num="${tmp}/num.json"
+  plan_num="${tmp}/num.jsonl"
+  setup_repo "$repo"
+
+  cat >"$dag_lock" <<'EOF'
+{
+  "_schema": { "id": "taskalisk.dag", "version": "1.0.0" },
+  "artifact_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "source": { "repository": "x/y.lock", "roots": [] },
+  "nodes": [
+    { "id": "x/y.lock#7", "title": "Dot-lock repo task", "url": null, "state": "open", "status": "open", "wave": 0, "rank": 1, "milestone": null, "opaque": false, "untrusted": false }
+  ],
+  "edges": { "declared": [], "reduced": [], "redundant": [], "completed": [] },
+  "waves": [],
+  "frontier": ["x/y.lock#7"],
+  "critical_path": ["x/y.lock#7"]
+}
+EOF
+  cat >"$plan_lock" <<'EOF'
+{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"event":"plan","t":1798470000000,"seq":1,"run":"01LOCK00000000000000000001","mode":"github","outcome":"compiled","ok":true,"error_codes":[],"artifact_hash":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}
+{"_schema":{"id":"taskalisk.frontier_node","version":"1.1.0"},"event":"frontier_node","t":1798470000001,"seq":2,"run":"01LOCK00000000000000000001","rank":1,"wave":0,"id":"x/y.lock#7","title":"Dot-lock repo task","status":"open","holds":[],"meters":[],"opaque":false,"untrusted":false}
+{"_schema":{"id":"taskalisk.batch","version":"1.1.0"},"event":"batch","t":1798470000002,"seq":3,"run":"01LOCK00000000000000000001","members":[],"skipped":[],"semaphores_with_unknown_capacity_treated_as_1":[]}
+EOF
+
+  cat >"$dag_num" <<'EOF'
+{
+  "_schema": { "id": "taskalisk.dag", "version": "1.0.0" },
+  "artifact_hash": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+  "source": { "repository": "42/repo", "roots": [] },
+  "nodes": [
+    { "id": "42/repo#1", "title": "Numeric owner task", "url": null, "state": "open", "status": "open", "wave": 0, "rank": 1, "milestone": null, "opaque": false, "untrusted": false }
+  ],
+  "edges": { "declared": [], "reduced": [], "redundant": [], "completed": [] },
+  "waves": [],
+  "frontier": ["42/repo#1"],
+  "critical_path": ["42/repo#1"]
+}
+EOF
+  cat >"$plan_num" <<'EOF'
+{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"event":"plan","t":1798470000000,"seq":1,"run":"01NUM000000000000000000001","mode":"github","outcome":"compiled","ok":true,"error_codes":[],"artifact_hash":"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"}
+{"_schema":{"id":"taskalisk.frontier_node","version":"1.1.0"},"event":"frontier_node","t":1798470000001,"seq":2,"run":"01NUM000000000000000000001","rank":1,"wave":0,"id":"42/repo#1","title":"Numeric owner task","status":"open","holds":[],"meters":[],"opaque":false,"untrusted":false}
+{"_schema":{"id":"taskalisk.batch","version":"1.1.0"},"event":"batch","t":1798470000002,"seq":3,"run":"01NUM000000000000000000001","members":[],"skipped":[],"semaphores_with_unknown_capacity_treated_as_1":[]}
+EOF
+
+  (
+    cd -- "$repo"
+    # 1. Repo name ending in .lock (invalid raw Git ref!) encodes cleanly under refs/symphony/claims/q/...
+    "$SYMPHONY_BIN" init --concert lockc --dag-file "$dag_lock" --plan-file "$plan_lock" --worktrees "$wt" >/dev/null
+    local cl wtl brl
+    cl=$("$SYMPHONY_BIN" claim-next --concert lockc --holder w1 --json)
+    assert_jq_eq "$cl" '.claim_ref' "refs/symphony/claims/q/x/y_2elock/7" "dot-lock repo name safely encoded"
+    git check-ref-format "refs/symphony/claims/q/x/y_2elock/7"
+    wtl=$(jq -r '.worktree' <<<"$cl")
+    brl=$(jq -r '.branch' <<<"$cl")
+    commit_file_in_wt "$wtl" "lock7.txt" "ok" "implement x/y.lock#7"
+    "$SYMPHONY_BIN" merge-to-train --concert lockc --issue "x/y.lock#7" --branch "$brl" >/dev/null
+    assert_ref_exists "refs/symphony/claims/q/x/y_2elock/7" "false" "encoded claim ref cleaned up"
+
+    # 2. Legacy refs/symphony/claims/42 coexists with numeric owner repo 42/repo#1 under refs/symphony/claims/q/42/repo/1!
+    local blob tree commit
+    blob=$(printf '{"issue":"legacy/repo#42","issue_num":42,"concert_id":"legacy"}\n' | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    commit=$(git commit-tree "$tree" -m "legacy 42")
+    git update-ref "refs/symphony/claims/42" "$commit"
+
+    "$SYMPHONY_BIN" init --concert numc --dag-file "$dag_num" --plan-file "$plan_num" --worktrees "$wt" >/dev/null
+    local cn
+    cn=$("$SYMPHONY_BIN" claim-next --concert numc --holder w2 --json)
+    assert_jq_eq "$cn" '.claim_ref' "refs/symphony/claims/q/42/repo/1" "qualified claim isolated under q/ namespace"
+    assert_ref_exists "refs/symphony/claims/42" "true" "legacy ref untouched"
+    assert_ref_exists "refs/symphony/claims/q/42/repo/1" "true" "numeric owner qualified ref created alongside legacy 42"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -290,5 +371,6 @@ fi
 run_test test_issue2_unscoped_graph_probe_and_init_scope_enforcement
 run_test test_issue2_foreign_prerequisite_and_refresh_collision_refuses_ambiguous_numeric_selector
 run_test test_issue2_same_number_across_concerts_and_legacy_numeric_claim_upgrade
+run_test test_issue2_ref_encoding_dot_lock_and_numeric_owner_namespace_safety
 
 finish_suite "test_repo_scope_and_claims.sh"

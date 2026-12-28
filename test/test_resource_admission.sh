@@ -303,6 +303,72 @@ test_issue3_saved_dag_missing_admission_refusal_and_host_scope_holds() {
   assert_eq '["x/two#2"]' "$out_host" "host/gpu conflicts across repos while repo-local device/local does not"
 }
 
+test_issue3_edge_cases_status_admission_missing_hash_duplicate_meters_and_refresh_union() {
+  local tmp repo wt dag plan no_hash_plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  no_hash_plan="${tmp}/no-hash-plan.jsonl"
+  setup_repo "$repo"
+  write_resource_scenario "$dag" "$plan"
+
+  # 1. Duplicate meter names ["gpu", "gpu"] MUST sum to 2 slots and be withheld at capacity 1!
+  local dup_dag='{"dag":{"nodes":[{"id":"x/y#1","holds":[],"meters":["gpu","gpu"]}],"edges":{"declared":[]}},"admission":{"complete":true,"sem_capacities":{"gpu":1},"nodes":{},"dispatch_holds":{}}}'
+  local dup_det
+  dup_det=$(compute_frontier_details_json "$dup_dag" '{}' '[]' '[]')
+  assert_jq_eq "$dup_det" '.eligible | length' "0" "duplicate meter [gpu, gpu] exceeds capacity 1"
+  assert_jq_eq "$dup_det" '.withheld[0].reasons[0]' "meter gpu capacity exceeded (used 0 + need 2 > capacity 1)" "duplicate meter slots summed"
+
+  # 2. Active claim retains UNION of snapshot+refreshed holds and MAX per-meter slots after refresh-dag!
+  local union_dag='{"dag":{"nodes":[{"id":"x/y#1","holds":["device/new"],"meters":[{"name":"gpu","slots":2}]},{"id":"x/y#2","holds":["device/old"]},{"id":"x/y#3","holds":["device/new"]},{"id":"x/y#4","meters":[{"name":"gpu","slots":1}]}],"edges":{"declared":[]}},"admission":{"complete":true,"sem_capacities":{"gpu":2},"nodes":{},"dispatch_holds":{}}}'
+  local active_claim='[{"issue":"x/y#1","issue_num":1,"holds":["device/old"],"meters":[{"name":"gpu","slots":1}]}]'
+  local union_det
+  union_det=$(compute_frontier_details_json "$union_dag" '{}' "$active_claim" '[]')
+  assert_jq_eq "$union_det" '.eligible | length' "0" "both old snapshot hold, newly added hold, and max meter slots enforced"
+  assert_jq_eq "$union_det" '.withheld | map(.id) | sort | join(",")' "x/y#2,x/y#3,x/y#4" "all three conflicting tasks withheld"
+
+  (
+    cd -- "$repo"
+    # 3. status --json preserves admission_complete: false on bare DAG (not coerced to true!).
+    "$SYMPHONY_BIN" init --concert st1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    local st_bare
+    st_bare=$("$SYMPHONY_BIN" status --concert st1 --json)
+    assert_jq_eq "$st_bare" '.admission_complete' "false" "status --json preserves admission_complete=false"
+
+    # 4. Plan file missing artifact_hash MUST fail closed (must not match empty == empty!).
+    grep -v '"event":"plan"' "$plan" >"$no_hash_plan"
+    printf '{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"event":"plan","t":1798470000001,"seq":1,"run":"01NOHASH000000000000000001","mode":"github","outcome":"compiled","ok":true,"error_codes":[]}\n' >>"$no_hash_plan"
+    local rc_nh=0
+    if "$SYMPHONY_BIN" refresh-dag --concert st1 --dag-file "$dag" --plan-file "$no_hash_plan" >/dev/null 2>&1; then rc_nh=0; else rc_nh=$?; fi
+    assert_eq "1" "$rc_nh" "refresh-dag refuses plan missing artifact_hash"
+
+    # 5. status --json merges dag.admission.sem_capacities with state.sem_capacities!
+    local plan_cap="${tmp}/plan-cap.jsonl"
+    cat "$plan" >"$plan_cap"
+    sed -i.bak 's/"semaphores_with_unknown_capacity_treated_as_1":\[\]/"semaphores_with_unknown_capacity_treated_as_1":["net"]/' "$plan_cap"
+    "$SYMPHONY_BIN" refresh-dag --concert st1 --dag-file "$dag" --plan-file "$plan_cap" --sem-capacity "gpu=3" >/dev/null
+    local st_ok
+    st_ok=$("$SYMPHONY_BIN" status --concert st1 --json)
+    assert_jq_eq "$st_ok" '.admission_complete' "true" "status --json reports admission_complete=true after refresh"
+    assert_jq_eq "$st_ok" '.sem_capacities.gpu' "3" "state sem_capacity reported"
+    assert_jq_eq "$st_ok" '.sem_capacities.net' "1" "dag.admission unknown sem_capacity=1 merged into status"
+
+    # 6. Legacy DAG container missing .admission entirely MUST be refused by claim-next (fail closed)!
+    local cur_dag_json legacy_dag_json blob tree commit
+    cur_dag_json=$(git show refs/symphony/concerts/st1/dag:payload.json)
+    legacy_dag_json=$(jq 'del(.admission)' <<<"$cur_dag_json")
+    blob=$(printf '%s\n' "$legacy_dag_json" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    commit=$(git commit-tree "$tree" -m "legacy dag without admission")
+    git update-ref "refs/symphony/concerts/st1/dag" "$commit"
+    local rc_leg=0
+    if "$SYMPHONY_BIN" claim-next --concert st1 --holder w1 >/dev/null 2>&1; then rc_leg=0; else rc_leg=$?; fi
+    assert_eq "1" "$rc_leg" "claim-next fails closed on legacy DAG container missing .admission"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -312,5 +378,6 @@ run_test test_issue3_minimal_probe_exclusive_hold
 run_test test_issue3_live_taskalisk_planner_holds_subtree_meter_dispatch_holds_and_release
 run_test test_issue3_concurrent_claims_enforce_exclusive_hold_with_no_orphans
 run_test test_issue3_saved_dag_missing_admission_refusal_and_host_scope_holds
+run_test test_issue3_edge_cases_status_admission_missing_hash_duplicate_meters_and_refresh_union
 
 finish_suite "test_resource_admission.sh"

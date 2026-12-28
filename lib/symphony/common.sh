@@ -245,16 +245,27 @@ normalize_issue_key() {
   printf '%s\n' "${raw,,}"
 }
 
+# Collision-free, Git-ref-safe encoding for repository owner/name segments.
+# Escapes `_` -> `_5f` and `.` -> `_2e` so components never start with `.`,
+# contain `..`, or end with `.lock`.
+encode_ref_segment() {
+  local seg=${1,,}
+  seg=${seg//_/"_5f"}
+  seg=${seg//./"_2e"}
+  printf '%s\n' "$seg"
+}
+
 issue_claim_key() {
   local canonical=$1
   local ref_pattern='^([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)#([0-9]+)$'
   if [[ ! $canonical =~ $ref_pattern ]]; then
     die "cannot build qualified claim key from non-qualified issue id: ${canonical}" 2
   fi
-  local owner_lc="${BASH_REMATCH[1],,}"
-  local repo_lc="${BASH_REMATCH[2],,}"
-  local num="$((10#${BASH_REMATCH[3]}))"
-  printf '%s/%s/%s\n' "$owner_lc" "$repo_lc" "$num"
+  local owner_enc repo_enc num
+  owner_enc=$(encode_ref_segment "${BASH_REMATCH[1]}")
+  repo_enc=$(encode_ref_segment "${BASH_REMATCH[2]}")
+  num="$((10#${BASH_REMATCH[3]}))"
+  printf 'q/%s/%s/%s\n' "$owner_enc" "$repo_enc" "$num"
 }
 
 issue_branch_name() {
@@ -264,10 +275,11 @@ issue_branch_name() {
   if [[ ! $canonical =~ $ref_pattern ]]; then
     die "cannot build branch name from non-qualified issue id: ${canonical}" 2
   fi
-  local owner_lc="${BASH_REMATCH[1],,}"
-  local repo_lc="${BASH_REMATCH[2],,}"
-  local num="$((10#${BASH_REMATCH[3]}))"
-  printf 'symphony/%s/%s/%s/issue-%s\n' "$concert_id" "$owner_lc" "$repo_lc" "$num"
+  local owner_enc repo_enc num
+  owner_enc=$(encode_ref_segment "${BASH_REMATCH[1]}")
+  repo_enc=$(encode_ref_segment "${BASH_REMATCH[2]}")
+  num="$((10#${BASH_REMATCH[3]}))"
+  printf 'symphony/%s/%s/%s/issue-%s\n' "$concert_id" "$owner_enc" "$repo_enc" "$num"
 }
 
 issue_worktree_path() {
@@ -278,10 +290,11 @@ issue_worktree_path() {
   if [[ ! $canonical =~ $ref_pattern ]]; then
     die "cannot build worktree path from non-qualified issue id: ${canonical}" 2
   fi
-  local owner_lc="${BASH_REMATCH[1],,}"
-  local repo_lc="${BASH_REMATCH[2],,}"
-  local num="$((10#${BASH_REMATCH[3]}))"
-  printf '%s/%s/%s--%s--issue-%s\n' "$wt_dir" "$concert_id" "$owner_lc" "$repo_lc" "$num"
+  local owner_enc repo_enc num
+  owner_enc=$(encode_ref_segment "${BASH_REMATCH[1]}")
+  repo_enc=$(encode_ref_segment "${BASH_REMATCH[2]}")
+  num="$((10#${BASH_REMATCH[3]}))"
+  printf '%s/%s/%s--%s--issue-%s\n' "$wt_dir" "$concert_id" "$owner_enc" "$repo_enc" "$num"
 }
 
 # Resolves --issue <raw> against the concert DAG, state, and active claims.

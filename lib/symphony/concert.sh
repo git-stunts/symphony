@@ -309,8 +309,8 @@ cmd_status() {
     '{
       concert_id: $state.concert_id,
       execution_repo: ($state.execution_repo // $dag.execution_repo // $dag.dag.source.repository // null),
-      admission_complete: ($dag.admission.complete // true),
-      sem_capacities: ($state.sem_capacities // $dag.admission.sem_capacities // {}),
+      admission_complete: (if ($dag | has("admission")) then ($dag.admission.complete == true) else false end),
+      sem_capacities: (($dag.admission.sem_capacities // {}) + ($state.sem_capacities // {})),
       epoch: $state.epoch,
       roadmap: $state.roadmap,
       worktrees_dir: $state.worktrees_dir,
@@ -700,7 +700,15 @@ locked_resume() {
     if [[ $wt_ok == "false" || $branch_ok == "false" ]]; then
       orphaned="true"
     fi
-    c_hold=$(jq -c --arg id "$c_issue" '(.ejection_holds // {})[$id] // null' <<<"$state_json")
+    local c_norm
+    c_norm=$(normalize_issue_key "$c_issue")
+    c_hold=$(jq -c --arg norm "$c_norm" '
+      def norm_id($id):
+        ($id | tostring) as $s
+        | if ($s | contains("#")) then ($s | split("#")) as $p | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+          else ($s | ascii_downcase) end;
+      ((.ejection_holds // {}) | to_entries | map(select(norm_id(.key) == $norm)) | .[0].value) // null
+    ' <<<"$state_json")
     audited_claims=$(jq \
       --argjson c "$c_obj" \
       --argjson b "$branch_ok" \

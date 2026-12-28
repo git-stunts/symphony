@@ -103,7 +103,7 @@ test_merge_conflict_aborts_cleanly_and_preserves_claim() {
     local train_wt="${wt}/conf1/train-a" train_status=""
     train_status=$(git -C "$train_wt" status --porcelain)
     assert_eq "" "$train_status" "train worktree must remain clean after conflict"
-    assert_ref_exists "refs/symphony/claims/example/demo/3" "true" "claim ref preserved after conflict"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/3" "true" "claim ref preserved after conflict"
   )
 }
 
@@ -172,7 +172,7 @@ test_park_discoveries_refresh_dag_and_unpark() {
     local p_out
     p_out=$("$SYMPHONY_BIN" park --concert pk1 --issue 1 --kind missing-edge --reason "needs #3 first" --evidence "$ev" --json)
     assert_jq_eq "$p_out" '.ticket.id' "D-001" "discovery ticket id"
-    assert_ref_exists "refs/symphony/claims/example/demo/1" "false" "claim removed on park"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/1" "false" "claim removed on park"
     assert_ref_exists "refs/heads/${br1}" "true" "branch preserved on park"
 
     local f_parked

@@ -285,8 +285,13 @@ locked_eject() {
   revert_sha=$(git -C "$train_wt" rev-parse HEAD)
   now=$(symphony_now_iso)
 
-  local impact_json
-  impact_json=$(compute_impacted_downstream_json "$dag_container" "$state_json" "$all_claims" "$canonical_issue")
+  local self_claims foreign_claims impact_json foreign_impact_json
+  self_claims=$(jq -c --arg cid "$concert_id" '[.[] | select(.concert_id == $cid)]' <<<"$all_claims")
+  foreign_claims=$(jq -c --arg cid "$concert_id" '[.[] | select(.concert_id != $cid)]' <<<"$all_claims")
+  impact_json=$(compute_impacted_downstream_json "$dag_container" "$state_json" "$self_claims" "$canonical_issue")
+  foreign_impact_json=$(compute_impacted_downstream_json "$dag_container" "$state_json" "$foreign_claims" "$canonical_issue")
+  local impacted_foreign_claimed
+  impacted_foreign_claimed=$(jq -c '.impacted_claimed' <<<"$foreign_impact_json")
 
   local seq ticket_id
   seq=$(jq -r '.next_seq // 1' <<<"$disc_json")
@@ -306,6 +311,7 @@ locked_eject() {
     --arg branch "$orig_branch" \
     --arg now "$now" \
     --argjson impact "$impact_json" \
+    --argjson foreign_claimed "$impacted_foreign_claimed" \
     '{
       id: $id,
       issue: $issue,
@@ -317,6 +323,7 @@ locked_eject() {
       impacted_downstream: $impact.impacted,
       impacted_merged: $impact.impacted_merged,
       impacted_claimed: $impact.impacted_claimed,
+      impacted_foreign_claimed: $foreign_claimed,
       status: "open",
       created_at: $now,
       resolved_at: null,
@@ -325,11 +332,14 @@ locked_eject() {
 
   new_disc=$(jq --argjson t "$ticket_json" '.next_seq = ((.next_seq // 1) + 1) | .tickets += [$t]' <<<"$disc_json")
 
-  # Record durable ejection_holds for all impacted merged and claimed descendants
-  # so stale boarded intermediates cannot unlock downstream tasks and held claims cannot board
-  # without explicit reconciliation after prerequisites are restored.
+  # Record durable ejection_holds for all impacted merged and this concert's claimed descendants
+  # (foreign-concert claims are reported separately under impacted_foreign_claimed and not falsely
+  # marked as enforced by this concert).
+  local norm_canonical
+  norm_canonical=$(normalize_issue_key "$canonical_issue")
   new_state=$(jq \
     --arg id "$canonical_issue" \
+    --arg norm "$norm_canonical" \
     --argjson num "$issue_num" \
     --arg slug "$train_slug" \
     --arg msha "$full_merge_sha" \
@@ -339,14 +349,21 @@ locked_eject() {
     --arg tid "$ticket_id" \
     --arg now "$now" \
     --argjson impact "$impact_json" \
+    --argjson foreign_claimed "$impacted_foreign_claimed" \
     '
+    def norm_id($x):
+      ($x | tostring) as $s
+      | if ($s | contains("#")) then ($s | split("#")) as $p | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else ($s | ascii_downcase) end;
     .epoch += 1
     | .updated_at = $now
-    | .merged_tasks = [.merged_tasks[] | select(. != $id)]
-    | .train_issues[$slug] = [(.train_issues[$slug] // [])[] | select(.issue != $id)]
+    | .merged_tasks = [.merged_tasks[] | select(norm_id(.) != $norm)]
+    | .train_issues[$slug] = [(.train_issues[$slug] // [])[] | select(norm_id(.issue) != $norm)]
     | .ejection_holds = (
         (.ejection_holds // {})
-        | del(.[$id])
+        | to_entries
+        | map(select(norm_id(.key) != $norm))
+        | from_entries
         | reduce ($impact.impacted_merged[]) as $d (.;
             .[$d] = {
               issue: $d,
@@ -387,7 +404,8 @@ locked_eject() {
         ejected_at: $now,
         impacted_downstream: $impact.impacted,
         impacted_merged: $impact.impacted_merged,
-        impacted_claimed: $impact.impacted_claimed
+        impacted_claimed: $impact.impacted_claimed,
+        impacted_foreign_claimed: $foreign_claimed
       }]
     ' <<<"$state_json")
 
@@ -408,6 +426,7 @@ locked_eject() {
     --arg tid "$ticket_id" \
     --argjson epoch "$new_epoch" \
     --argjson impact "$impact_json" \
+    --argjson foreign_claimed "$impacted_foreign_claimed" \
     --argjson holds "$holds_json" \
     '{
       event: "eject",
@@ -422,6 +441,7 @@ locked_eject() {
       impacted_downstream: $impact.impacted,
       impacted_merged: $impact.impacted_merged,
       impacted_claimed: $impact.impacted_claimed,
+      impacted_foreign_claimed: $foreign_claimed,
       ejection_holds: $holds
     }')
 
@@ -479,10 +499,17 @@ locked_reconcile() {
   all_claims=$(list_all_claims_json "$remote")
   other_merged=$(list_other_concerts_merged_json "$concert_id")
 
-  local canonical_issue
+  local canonical_issue norm_canonical
   canonical_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+  norm_canonical=$(normalize_issue_key "$canonical_issue")
 
-  if ! jq -e --arg id "$canonical_issue" '(.ejection_holds // {}) | has($id)' >/dev/null <<<"$state_json"; then
+  if ! jq -e --arg norm "$norm_canonical" '
+    def norm_id($x):
+      ($x | tostring) as $s
+      | if ($s | contains("#")) then ($s | split("#")) as $p | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else ($s | ascii_downcase) end;
+    (.ejection_holds // {}) | keys | any(norm_id(.) == $norm)
+  ' >/dev/null <<<"$state_json"; then
     die "reconcile: issue '${canonical_issue}' does not have an active ejection hold in concert '${concert_id}'" 1
   fi
 
@@ -503,12 +530,22 @@ locked_reconcile() {
   now=$(symphony_now_iso)
   new_state=$(jq \
     --arg id "$canonical_issue" \
+    --arg norm "$norm_canonical" \
     --arg reason "$reason" \
     --arg now "$now" \
     '
+    def norm_id($x):
+      ($x | tostring) as $s
+      | if ($s | contains("#")) then ($s | split("#")) as $p | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else ($s | ascii_downcase) end;
     .epoch += 1
     | .updated_at = $now
-    | .ejection_holds = ((.ejection_holds // {}) | del(.[$id]))
+    | .ejection_holds = (
+        (.ejection_holds // {})
+        | to_entries
+        | map(select(norm_id(.key) != $norm))
+        | from_entries
+      )
     | .reconciled_tasks = ((.reconciled_tasks // []) + [{
         issue: $id,
         reason: (if ($reason | length) > 0 then $reason else null end),
