@@ -1,0 +1,19 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - name: Lint and test inside hermetic copy-in Docker container
+        run: python3 scripts/docker-run.py make lint-container test-container
+      - name: Determinism repeat check (3x inside Docker)
+        run: python3 scripts/docker-run.py bash -ec 'for i in 1 2 3; do make test-container; done'

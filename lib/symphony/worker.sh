@@ -1,0 +1,691 @@
+# shellcheck shell=bash
+# Worker commands: claim-next, merge-to-train, park, unpark, reclaim.
+
+cmd_claim_next() {
+  local concert_id="" holder="" remote="" json_out=0
+  while (($#)); do
+    case "$1" in
+      --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --holder) require_value "$1" "$#"; holder=$2; shift 2 ;;
+      --remote) require_value "$1" "$#"; remote=$2; shift 2 ;;
+      --json) json_out=1; shift ;;
+      --help | -h)
+        printf 'usage: git symphony claim-next --concert <id> [--holder <id>] [--remote <name>] [--json]\n'
+        return 0
+        ;;
+      *) die_usage "claim-next: unknown option: $1" ;;
+    esac
+  done
+  [[ -n $concert_id ]] || die_usage "claim-next: --concert is required"
+  validate_concert_id "$concert_id"
+  holder=${holder:-${SYMPHONY_HOLDER:-${USER:-worker}-$$}}
+
+  symphony_with_lock "claim-next concert ${concert_id}" \
+    .git/ \
+    "symphony/claims/" \
+    "symphony/concerts/${concert_id}/state" \
+    -- claim-next "$concert_id" "$holder" "$remote" "$json_out"
+}
+
+locked_claim_next() {
+  local concert_id=$1 holder=$2 remote_arg=$3 json_out=$4
+
+  local state_ref dag_ref state_oid
+  state_ref=$(concert_state_ref "$concert_id")
+  dag_ref=$(concert_dag_ref "$concert_id")
+  state_oid=$(ref_oid "$state_ref")
+
+  local state_json dag_container
+  state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
+  dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
+
+  local remote=$remote_arg
+  if [[ -z $remote ]]; then
+    remote=$(jq -r '.remote // empty' <<<"$state_json")
+  fi
+  if [[ -n $remote ]]; then
+    if ! git remote get-url "$remote" >/dev/null 2>&1; then
+      die "claim-next: git remote not found: ${remote}" 1
+    fi
+    remote_fetch_claims "$remote"
+  fi
+
+  local all_claims other_merged frontier_json
+  all_claims=$(list_all_claims_json "$remote")
+  other_merged=$(list_other_concerts_merged_json "$concert_id")
+  frontier_json=$(compute_frontier_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
+
+  local count
+  count=$(jq 'length' <<<"$frontier_json")
+  if ((count == 0)); then
+    die "no claimable tasks on frontier for concert '${concert_id}'" 1
+  fi
+
+  local wt_dir active_branch now
+  wt_dir=$(jq -r '.worktrees_dir' <<<"$state_json")
+  active_branch=$(jq -r '.active_train.branch' <<<"$state_json")
+  now=$(symphony_now_iso)
+
+  local idx=0 claimed_json=""
+  for ((idx = 0; idx < count; idx++)); do
+    local cand_id cand_num cand_title
+    cand_id=$(jq -r --argjson i "$idx" '.[$i].id' <<<"$frontier_json")
+    cand_num=$(jq -r --argjson i "$idx" '.[$i].issue_num' <<<"$frontier_json")
+    cand_title=$(jq -r --argjson i "$idx" '.[$i].title' <<<"$frontier_json")
+
+    local cref="refs/symphony/claims/${cand_num}"
+    if git show-ref --verify --quiet "$cref"; then
+      continue
+    fi
+
+    local branch="symphony/${concert_id}/issue-${cand_num}"
+    local worktree="${wt_dir}/${concert_id}/issue-${cand_num}"
+
+    local payload
+    payload=$(jq -n \
+      --arg issue "$cand_id" \
+      --argjson issue_num "$cand_num" \
+      --arg title "$cand_title" \
+      --arg concert_id "$concert_id" \
+      --arg holder "$holder" \
+      --arg branch "$branch" \
+      --arg worktree "$worktree" \
+      --arg claimed_at "$now" \
+      --arg base_train "$active_branch" \
+      '{
+        schema_version: 1,
+        issue: $issue,
+        issue_num: $issue_num,
+        title: $title,
+        concert_id: $concert_id,
+        holder: $holder,
+        branch: $branch,
+        worktree: $worktree,
+        claimed_at: $claimed_at,
+        base_train: $base_train
+      }')
+
+    local claim_oid=""
+    claim_oid=$(ref_try_create_json_cas "$cref" "$payload" "symphony(${concert_id}): claim ${cand_id} by ${holder}")
+    if [[ -z $claim_oid ]]; then
+      continue
+    fi
+
+    if [[ -n $remote ]]; then
+      local push_res
+      push_res=$(remote_try_push_claim_cas "$remote" "$cref")
+      if [[ $push_res != "ok" ]]; then
+        git update-ref -d "$cref" "$claim_oid" >/dev/null 2>&1 || true
+        continue
+      fi
+    fi
+
+    mkdir -p -- "${wt_dir}/${concert_id}"
+    git worktree prune 2>/dev/null || true
+    local resumed_branch="false"
+    if git show-ref --verify --quiet "refs/heads/${branch}"; then
+      resumed_branch="true"
+      local existing_wt=""
+      existing_wt=$(find_worktree_for_branch "$branch")
+      if [[ -n $existing_wt ]]; then
+        worktree=$existing_wt
+      else
+        git worktree add --quiet "$worktree" "$branch"
+      fi
+    else
+      git worktree add --quiet -b "$branch" "$worktree" "$active_branch"
+    fi
+
+    local new_state new_epoch
+    new_state=$(jq --arg now "$now" '.epoch += 1 | .updated_at = $now' <<<"$state_json")
+    new_epoch=$(jq -r '.epoch' <<<"$new_state")
+    ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): claimed ${cand_id} epoch=${new_epoch}" >/dev/null
+
+    claimed_json=$(jq \
+      --argjson epoch "$new_epoch" \
+      --argjson resumed "$resumed_branch" \
+      --arg worktree "$worktree" \
+      '. + {event: "claim-next", epoch: $epoch, resumed_branch: $resumed, worktree: $worktree}' \
+      <<<"$payload")
+    break
+  done
+
+  if [[ -z $claimed_json ]]; then
+    die "all frontier candidates were claimed concurrently for concert '${concert_id}'" 1
+  fi
+
+  if ((json_out)); then
+    printf '%s\n' "$claimed_json"
+  else
+    jq -r '
+      "Claimed \(.issue) (epoch \(.epoch))",
+      "  holder:     \(.holder)",
+      "  branch:     \(.branch) (resumed=\(.resumed_branch))",
+      "  worktree:   \(.worktree)",
+      "  base_train: \(.base_train)"
+    ' <<<"$claimed_json"
+  fi
+}
+
+cmd_merge_to_train() {
+  local concert_id="" issue_raw="" branch="" remote="" train_max="${SYMPHONY_TRAIN_MAX:-5}" json_out=0
+  while (($#)); do
+    case "$1" in
+      --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --issue) require_value "$1" "$#"; issue_raw=$2; shift 2 ;;
+      --branch) require_value "$1" "$#"; branch=$2; shift 2 ;;
+      --remote) require_value "$1" "$#"; remote=$2; shift 2 ;;
+      --train-max) require_value "$1" "$#"; train_max=$2; shift 2 ;;
+      --json) json_out=1; shift ;;
+      --help | -h)
+        printf 'usage: git symphony merge-to-train --concert <id> --issue <N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]\n'
+        return 0
+        ;;
+      *) die_usage "merge-to-train: unknown option: $1" ;;
+    esac
+  done
+  [[ -n $concert_id ]] || die_usage "merge-to-train: --concert is required"
+  [[ -n $issue_raw ]] || die_usage "merge-to-train: --issue is required"
+  validate_concert_id "$concert_id"
+  validate_positive_int "--train-max" "$train_max"
+
+  local issue_num
+  issue_num=$(extract_issue_num "$issue_raw")
+
+  symphony_with_lock "merge-to-train ${concert_id}#${issue_num}" \
+    .git/ \
+    "symphony/claims/${issue_num}" \
+    "symphony/concerts/${concert_id}/state" \
+    -- merge-to-train "$concert_id" "$issue_raw" "$issue_num" "$branch" "$remote" "$train_max" "$json_out"
+}
+
+locked_merge_to_train() {
+  local concert_id=$1 issue_raw=$2 issue_num=$3 branch_arg=$4 remote_arg=$5 train_max=$6 json_out=$7
+
+  local state_ref dag_ref cref state_oid claim_oid
+  state_ref=$(concert_state_ref "$concert_id")
+  dag_ref=$(concert_dag_ref "$concert_id")
+  cref=$(claim_ref "$issue_num")
+  state_oid=$(ref_oid "$state_ref")
+  claim_oid=$(ref_oid "$cref")
+
+  local state_json dag_container claim_json
+  state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
+  dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
+  claim_json=$(ref_read_json_or_die "$cref" "issue #${issue_num} is not currently claimed")
+
+  local claim_concert
+  claim_concert=$(jq -r '.concert_id' <<<"$claim_json")
+  if [[ $claim_concert != "$concert_id" ]]; then
+    die "issue #${issue_num} is claimed by concert '${claim_concert}', not '${concert_id}'" 1
+  fi
+
+  local canonical_issue branch task_wt
+  canonical_issue=$(jq -r '.issue' <<<"$claim_json")
+  branch=${branch_arg:-$(jq -r '.branch' <<<"$claim_json")}
+  task_wt=$(jq -r '.worktree // empty' <<<"$claim_json")
+
+  if ! git show-ref --verify --quiet "refs/heads/${branch}"; then
+    die "merge-to-train: branch does not exist: ${branch}" 1
+  fi
+
+  local train_slug train_branch train_wt wt_dir remote
+  train_slug=$(jq -r '.active_train.slug' <<<"$state_json")
+  train_branch=$(jq -r '.active_train.branch' <<<"$state_json")
+  train_wt=$(jq -r '.active_train.worktree' <<<"$state_json")
+  wt_dir=$(jq -r '.worktrees_dir' <<<"$state_json")
+  remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
+
+  if [[ ! -d $train_wt ]]; then
+    die "merge-to-train: active train worktree missing at ${train_wt} (run 'symphony resume --concert ${concert_id}')" 1
+  fi
+
+  local dirty_status
+  dirty_status=$(git -C "$train_wt" status --porcelain)
+  if [[ -n $dirty_status ]]; then
+    die "merge-to-train: active train worktree ${train_wt} is not clean" 1
+  fi
+
+  local before_claims other_merged frontier_before
+  before_claims=$(list_all_claims_json "$remote")
+  other_merged=$(list_other_concerts_merged_json "$concert_id")
+  frontier_before=$(compute_frontier_json "$dag_container" "$state_json" "$before_claims" "$other_merged")
+
+  local merge_msg="symphony(${concert_id}): board ${canonical_issue} (${branch})"
+  if ! git -C "$train_wt" merge --no-ff --no-edit -m "$merge_msg" "$branch" >/dev/null 2>&1; then
+    git -C "$train_wt" merge --abort >/dev/null 2>&1 || true
+    printf 'git-symphony: merge conflict boarding %s (%s) onto %s\n' "$canonical_issue" "$branch" "$train_branch" >&2 || :
+    printf '  Train worktree %s was cleanly restored with git merge --abort.\n' "$train_wt" >&2 || :
+    printf '  Recovery: merge %s into %s, resolve conflicts, re-run tests, and retry merge-to-train (or park).\n' "$train_branch" "$branch" >&2 || :
+    exit 1
+  fi
+
+  local merge_sha now new_state new_epoch
+  merge_sha=$(git -C "$train_wt" rev-parse HEAD)
+  now=$(symphony_now_iso)
+
+  new_state=$(jq \
+    --arg id "$canonical_issue" \
+    --argjson num "$issue_num" \
+    --arg slug "$train_slug" \
+    --arg br "$branch" \
+    --arg sha "$merge_sha" \
+    --arg now "$now" \
+    '
+    .epoch += 1
+    | .updated_at = $now
+    | .merged_tasks = (if (.merged_tasks | index($id)) == null then .merged_tasks + [$id] else .merged_tasks end)
+    | .train_issues[$slug] = ((.train_issues[$slug] // []) + [{issue: $id, issue_num: $num, branch: $br, merge_sha: $sha, merged_at: $now}])
+    ' <<<"$state_json")
+
+  new_epoch=$(jq -r '.epoch' <<<"$new_state")
+  ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): merged ${canonical_issue} to ${train_branch} epoch=${new_epoch}" >/dev/null
+  ref_delete_cas "$cref" "$claim_oid"
+
+  if [[ -n $remote ]]; then
+    remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
+  fi
+
+  # Tidy managed task worktree if clean, keeping branch ref for history/debugging until cleanup.
+  local managed_root="${wt_dir}/${concert_id}"
+  if [[ -n $task_wt && $task_wt == "${managed_root}/"* && -d $task_wt ]]; then
+    local task_dirty
+    task_dirty=$(git -C "$task_wt" status --porcelain 2>/dev/null || true)
+    if [[ -z $task_dirty ]]; then
+      validate_safe_managed_path "$task_wt" "$managed_root"
+      git worktree remove "$task_wt" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  local after_claims frontier_after
+  after_claims=$(list_all_claims_json "$remote")
+  frontier_after=$(compute_frontier_json "$dag_container" "$new_state" "$after_claims" "$other_merged")
+
+  local result_json
+  result_json=$(jq -n \
+    --arg cid "$concert_id" \
+    --arg issue "$canonical_issue" \
+    --arg train "$train_slug" \
+    --arg train_branch "$train_branch" \
+    --arg branch "$branch" \
+    --arg sha "$merge_sha" \
+    --argjson epoch "$new_epoch" \
+    --argjson before "$frontier_before" \
+    --argjson after "$frontier_after" \
+    --argjson state "$new_state" \
+    --argjson claims "$after_claims" \
+    --argjson train_max "$train_max" \
+    '
+    ($before | map(.id)) as $before_ids
+    | [$after[] | select(.id as $x | ($before_ids | index($x)) == null)] as $unlocked
+    | ($state.train_issues[$train] // [] | length) as $boarded_count
+    | ([$claims[] | select(.concert_id == $cid)] | length) as $remaining_claims
+    | (($boarded_count >= $train_max) or (($after | length) == 0 and $remaining_claims == 0)) as $ready
+    | {
+        event: "merge-to-train",
+        concert_id: $cid,
+        issue: $issue,
+        train: $train,
+        train_branch: $train_branch,
+        branch: $branch,
+        merge_sha: $sha,
+        epoch: $epoch,
+        newly_unlocked: $unlocked,
+        frontier_remaining: ($after | length),
+        train_issue_count: $boarded_count,
+        train_ready_to_depart: $ready
+      }
+    ')
+
+  if ((json_out)); then
+    printf '%s\n' "$result_json"
+  else
+    jq -r '
+      "Boarded \(.issue) onto \(.train_branch) at \(.merge_sha[0:10]) (epoch \(.epoch))",
+      "  train_issue_count:     \(.train_issue_count)",
+      "  newly_unlocked:        \(.newly_unlocked | map(.id) | join(", ") | if . == "" then "none" else . end)",
+      "  frontier_remaining:    \(.frontier_remaining)",
+      "  train_ready_to_depart: \(.train_ready_to_depart)"
+    ' <<<"$result_json"
+  fi
+}
+
+cmd_park() {
+  local concert_id="" issue_raw="" kind="" reason="" evidence_file="" remote="" json_out=0
+  while (($#)); do
+    case "$1" in
+      --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --issue) require_value "$1" "$#"; issue_raw=$2; shift 2 ;;
+      --kind) require_value "$1" "$#"; kind=$2; shift 2 ;;
+      --reason) require_value "$1" "$#"; reason=$2; shift 2 ;;
+      --evidence) require_value "$1" "$#"; evidence_file=$2; shift 2 ;;
+      --remote) require_value "$1" "$#"; remote=$2; shift 2 ;;
+      --json) json_out=1; shift ;;
+      --help | -h)
+        printf 'usage: git symphony park --concert <id> --issue <N> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--evidence <file>] [--remote <name>] [--json]\n'
+        return 0
+        ;;
+      *) die_usage "park: unknown option: $1" ;;
+    esac
+  done
+  [[ -n $concert_id ]] || die_usage "park: --concert is required"
+  [[ -n $issue_raw ]] || die_usage "park: --issue is required"
+  [[ -n $kind ]] || die_usage "park: --kind is required"
+  [[ -n $reason ]] || die_usage "park: --reason is required"
+  validate_concert_id "$concert_id"
+  validate_discovery_kind "$kind"
+  if [[ -n $evidence_file && ! -r $evidence_file ]]; then
+    die_usage "park: evidence file not readable: ${evidence_file}"
+  fi
+
+  local issue_num
+  issue_num=$(extract_issue_num "$issue_raw")
+
+  symphony_with_lock "park ${concert_id}#${issue_num}" \
+    .git/ \
+    "symphony/claims/${issue_num}" \
+    "symphony/concerts/${concert_id}/state" \
+    "symphony/concerts/${concert_id}/discoveries" \
+    -- park "$concert_id" "$issue_raw" "$issue_num" "$kind" "$reason" "$evidence_file" "$remote" "$json_out"
+}
+
+locked_park() {
+  local concert_id=$1 issue_raw=$2 issue_num=$3 kind=$4 reason=$5 evidence_file=$6 remote_arg=$7 json_out=$8
+
+  local state_ref dag_ref disc_ref cref
+  state_ref=$(concert_state_ref "$concert_id")
+  dag_ref=$(concert_dag_ref "$concert_id")
+  disc_ref=$(concert_discoveries_ref "$concert_id")
+  cref=$(claim_ref "$issue_num")
+
+  local state_oid disc_oid claim_oid
+  state_oid=$(ref_oid "$state_ref")
+  disc_oid=$(ref_oid "$disc_ref")
+  claim_oid=$(ref_oid "$cref")
+
+  local state_json dag_container disc_json
+  state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
+  dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
+  disc_json=$(ref_read_json_or_die "$disc_ref" "discoveries ref missing for concert '${concert_id}'")
+
+  local canonical_issue branch="" worktree="" has_claim=0
+  canonical_issue=$(resolve_issue_in_dag "$dag_container" "$issue_raw")
+
+  if [[ $claim_oid != "$SYMPHONY_ZERO_OID" ]]; then
+    local claim_json claim_concert
+    claim_json=$(ref_read_json_or_die "$cref" "claim ref missing for #${issue_num}")
+    claim_concert=$(jq -r '.concert_id' <<<"$claim_json")
+    if [[ $claim_concert != "$concert_id" ]]; then
+      die "park: issue #${issue_num} is claimed by concert '${claim_concert}', not '${concert_id}'" 1
+    fi
+    canonical_issue=$(jq -r '.issue' <<<"$claim_json")
+    branch=$(jq -r '.branch // empty' <<<"$claim_json")
+    worktree=$(jq -r '.worktree // empty' <<<"$claim_json")
+    has_claim=1
+  fi
+
+  local evidence_text=""
+  if [[ -n $evidence_file ]]; then
+    evidence_text=$(head -c 16384 -- "$evidence_file")
+  fi
+
+  local now seq ticket_id
+  now=$(symphony_now_iso)
+  seq=$(jq -r '.next_seq // 1' <<<"$disc_json")
+  printf -v ticket_id 'D-%03d' "$seq"
+
+  local ticket_json
+  ticket_json=$(jq -n \
+    --arg id "$ticket_id" \
+    --arg issue "$canonical_issue" \
+    --argjson num "$issue_num" \
+    --arg kind "$kind" \
+    --arg reason "$reason" \
+    --arg evidence "$evidence_text" \
+    --arg branch "$branch" \
+    --arg now "$now" \
+    '{
+      id: $id,
+      issue: $issue,
+      issue_num: $num,
+      kind: $kind,
+      reason: $reason,
+      evidence: (if ($evidence | length) > 0 then $evidence else null end),
+      branch: (if ($branch | length) > 0 then $branch else null end),
+      status: "open",
+      created_at: $now,
+      resolved_at: null,
+      resolution: null
+    }')
+
+  local new_disc new_state new_epoch
+  new_disc=$(jq --argjson t "$ticket_json" '.next_seq = ((.next_seq // 1) + 1) | .tickets += [$t]' <<<"$disc_json")
+  new_state=$(jq \
+    --arg id "$canonical_issue" \
+    --argjson num "$issue_num" \
+    --arg kind "$kind" \
+    --arg reason "$reason" \
+    --arg branch "$branch" \
+    --arg worktree "$worktree" \
+    --arg tid "$ticket_id" \
+    --arg now "$now" \
+    '
+    .epoch += 1
+    | .updated_at = $now
+    | .parked_tasks[$id] = {
+        issue: $id,
+        issue_num: $num,
+        kind: $kind,
+        reason: $reason,
+        branch: (if ($branch | length) > 0 then $branch else null end),
+        worktree: (if ($worktree | length) > 0 then $worktree else null end),
+        ticket_id: $tid,
+        parked_at: $now
+      }
+    ' <<<"$state_json")
+
+  new_epoch=$(jq -r '.epoch' <<<"$new_state")
+
+  ref_write_json_cas "$disc_ref" "$new_disc" "$disc_oid" "symphony(${concert_id}): discovery ${ticket_id} (${kind}) for ${canonical_issue}" >/dev/null
+  ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): park ${canonical_issue} epoch=${new_epoch}" >/dev/null
+
+  if ((has_claim)); then
+    ref_delete_cas "$cref" "$claim_oid"
+    local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
+    if [[ -n $remote ]]; then
+      remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
+    fi
+  fi
+
+  if ((json_out)); then
+    jq -n \
+      --arg cid "$concert_id" \
+      --argjson epoch "$new_epoch" \
+      --argjson ticket "$ticket_json" \
+      '{event: "park", concert_id: $cid, epoch: $epoch, ticket: $ticket}'
+  else
+    printf 'Parked %s in concert %s (ticket %s, kind %s, epoch %s)\n' \
+      "$canonical_issue" "$concert_id" "$ticket_id" "$kind" "$new_epoch"
+  fi
+}
+
+cmd_unpark() {
+  local concert_id="" issue_raw="" reason="" json_out=0
+  while (($#)); do
+    case "$1" in
+      --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --issue) require_value "$1" "$#"; issue_raw=$2; shift 2 ;;
+      --reason) require_value "$1" "$#"; reason=$2; shift 2 ;;
+      --json) json_out=1; shift ;;
+      --help | -h)
+        printf 'usage: git symphony unpark --concert <id> --issue <N> [--reason <text>] [--json]\n'
+        return 0
+        ;;
+      *) die_usage "unpark: unknown option: $1" ;;
+    esac
+  done
+  [[ -n $concert_id ]] || die_usage "unpark: --concert is required"
+  [[ -n $issue_raw ]] || die_usage "unpark: --issue is required"
+  validate_concert_id "$concert_id"
+
+  symphony_with_lock "unpark ${concert_id} ${issue_raw}" \
+    "symphony/concerts/${concert_id}/state" \
+    -- unpark "$concert_id" "$issue_raw" "$reason" "$json_out"
+}
+
+locked_unpark() {
+  local concert_id=$1 issue_raw=$2 reason=$3 json_out=$4
+
+  local state_ref dag_ref state_oid
+  state_ref=$(concert_state_ref "$concert_id")
+  dag_ref=$(concert_dag_ref "$concert_id")
+  state_oid=$(ref_oid "$state_ref")
+
+  local state_json dag_container
+  state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
+  dag_container=$(ref_read_json_or_die "$dag_ref" "dag ref missing for concert '${concert_id}'")
+
+  local canonical_issue
+  canonical_issue=$(resolve_issue_in_dag "$dag_container" "$issue_raw")
+
+  if ! jq -e --arg id "$canonical_issue" '.parked_tasks | has($id)' >/dev/null <<<"$state_json"; then
+    die "unpark: issue '${canonical_issue}' is not parked in concert '${concert_id}'" 1
+  fi
+
+  local now new_state new_epoch
+  now=$(symphony_now_iso)
+  new_state=$(jq --arg id "$canonical_issue" --arg now "$now" '
+    .epoch += 1
+    | .updated_at = $now
+    | del(.parked_tasks[$id])
+  ' <<<"$state_json")
+  new_epoch=$(jq -r '.epoch' <<<"$new_state")
+
+  ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): unpark ${canonical_issue} epoch=${new_epoch}" >/dev/null
+
+  if ((json_out)); then
+    jq -n \
+      --arg cid "$concert_id" \
+      --arg issue "$canonical_issue" \
+      --arg reason "$reason" \
+      --argjson epoch "$new_epoch" \
+      '{event: "unpark", concert_id: $cid, issue: $issue, reason: (if ($reason | length) > 0 then $reason else null end), epoch: $epoch}'
+  else
+    printf 'Unparked %s in concert %s (epoch %s)\n' "$canonical_issue" "$concert_id" "$new_epoch"
+  fi
+}
+
+cmd_reclaim() {
+  local concert_id="" issue_raw="" reason="" remote="" force=0 json_out=0
+  while (($#)); do
+    case "$1" in
+      --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --issue) require_value "$1" "$#"; issue_raw=$2; shift 2 ;;
+      --reason) require_value "$1" "$#"; reason=$2; shift 2 ;;
+      --remote) require_value "$1" "$#"; remote=$2; shift 2 ;;
+      --force) force=1; shift ;;
+      --json) json_out=1; shift ;;
+      --help | -h)
+        printf 'usage: git symphony reclaim --concert <id> --issue <N> [--reason <text>] [--remote <name>] [--force] [--json]\n'
+        return 0
+        ;;
+      *) die_usage "reclaim: unknown option: $1" ;;
+    esac
+  done
+  [[ -n $concert_id ]] || die_usage "reclaim: --concert is required"
+  [[ -n $issue_raw ]] || die_usage "reclaim: --issue is required"
+  validate_concert_id "$concert_id"
+
+  local issue_num
+  issue_num=$(extract_issue_num "$issue_raw")
+
+  symphony_with_lock "reclaim ${concert_id}#${issue_num}" \
+    .git/ \
+    "symphony/claims/${issue_num}" \
+    "symphony/concerts/${concert_id}/state" \
+    -- reclaim "$concert_id" "$issue_num" "$reason" "$remote" "$force" "$json_out"
+}
+
+locked_reclaim() {
+  local concert_id=$1 issue_num=$2 reason=$3 remote_arg=$4 force=$5 json_out=$6
+
+  local state_ref cref state_oid claim_oid
+  state_ref=$(concert_state_ref "$concert_id")
+  cref=$(claim_ref "$issue_num")
+  state_oid=$(ref_oid "$state_ref")
+  claim_oid=$(ref_oid "$cref")
+
+  local state_json claim_json
+  state_json=$(ref_read_json_or_die "$state_ref" "concert '${concert_id}' not found")
+  claim_json=$(ref_read_json_or_die "$cref" "reclaim: issue #${issue_num} is not claimed")
+
+  local claim_concert
+  claim_concert=$(jq -r '.concert_id' <<<"$claim_json")
+  if [[ $claim_concert != "$concert_id" ]]; then
+    die "reclaim: issue #${issue_num} belongs to concert '${claim_concert}', not '${concert_id}'" 1
+  fi
+
+  local issue_id branch wt wt_dir managed_root
+  issue_id=$(jq -r '.issue' <<<"$claim_json")
+  branch=$(jq -r '.branch // empty' <<<"$claim_json")
+  wt=$(jq -r '.worktree // empty' <<<"$claim_json")
+  wt_dir=$(jq -r '.worktrees_dir' <<<"$state_json")
+  managed_root="${wt_dir}/${concert_id}"
+
+  if [[ -n $wt && -d $wt ]]; then
+    local dirty
+    dirty=$(git -C "$wt" status --porcelain 2>/dev/null || true)
+    if [[ -n $dirty && $force -eq 0 ]]; then
+      die "reclaim: worktree ${wt} has uncommitted changes; commit/stash them or pass --force" 1
+    fi
+    if [[ $wt == "${managed_root}/"* ]]; then
+      validate_safe_managed_path "$wt" "$managed_root"
+      if ((force)); then
+        git worktree remove --force "$wt"
+      else
+        git worktree remove "$wt"
+      fi
+    fi
+  fi
+  git worktree prune 2>/dev/null || true
+
+  local now new_state new_epoch
+  now=$(symphony_now_iso)
+  new_state=$(jq --arg now "$now" '.epoch += 1 | .updated_at = $now' <<<"$state_json")
+  new_epoch=$(jq -r '.epoch' <<<"$new_state")
+
+  ref_delete_cas "$cref" "$claim_oid"
+  ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): reclaim ${issue_id} epoch=${new_epoch}" >/dev/null
+
+  local remote=${remote_arg:-$(jq -r '.remote // empty' <<<"$state_json")}
+  if [[ -n $remote ]]; then
+    remote_try_delete_claim_cas "$remote" "$cref" "$claim_oid"
+  fi
+
+  local branch_preserved="false"
+  if [[ -n $branch ]] && git show-ref --verify --quiet "refs/heads/${branch}"; then
+    branch_preserved="true"
+  fi
+
+  if ((json_out)); then
+    jq -n \
+      --arg cid "$concert_id" \
+      --arg issue "$issue_id" \
+      --arg branch "$branch" \
+      --argjson branch_preserved "$branch_preserved" \
+      --arg reason "$reason" \
+      --argjson epoch "$new_epoch" \
+      '{
+        event: "reclaim",
+        concert_id: $cid,
+        issue: $issue,
+        branch: $branch,
+        branch_preserved: $branch_preserved,
+        reason: (if ($reason | length) > 0 then $reason else null end),
+        epoch: $epoch
+      }'
+  else
+    printf 'Reclaimed %s in concert %s (epoch %s, branch %s preserved=%s)\n' \
+      "$issue_id" "$concert_id" "$new_epoch" "$branch" "$branch_preserved"
+  fi
+}
