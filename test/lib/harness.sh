@@ -86,6 +86,18 @@ write_dag_fixture() {
 EOF
 }
 
+write_plan_fixture() {
+  local path=$1
+  cat >"$path" <<'EOF'
+{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"event":"plan","t":1798470000000,"seq":1,"run":"01TESTPLAN0000000000000001","mode":"github","outcome":"compiled","ok":true,"error_codes":[],"artifact_hash":"0000000000000000000000000000000000000000000000000000000000000001","frontier":["example/demo#1","example/demo#3"],"batch":["example/demo#1","example/demo#3"]}
+{"_schema":{"id":"taskalisk.frontier_node","version":"1.1.0"},"event":"frontier_node","t":1798470000001,"seq":2,"run":"01TESTPLAN0000000000000001","rank":1,"wave":0,"id":"example/demo#1","title":"Foundation API","status":"open","holds":[],"meters":[],"opaque":false,"untrusted":false}
+{"_schema":{"id":"taskalisk.frontier_node","version":"1.1.0"},"event":"frontier_node","t":1798470000002,"seq":3,"run":"01TESTPLAN0000000000000001","rank":2,"wave":0,"id":"example/demo#3","title":"Independent CLI flag","status":"open","holds":[],"meters":[],"opaque":false,"untrusted":false}
+{"_schema":{"id":"taskalisk.node","version":"1.1.0"},"event":"node","t":1798470000003,"seq":4,"run":"01TESTPLAN0000000000000001","wave":1,"id":"example/demo#2","title":"Service layer on API","status":"open","holds":[],"meters":[],"opaque":false,"untrusted":false}
+{"_schema":{"id":"taskalisk.node","version":"1.1.0"},"event":"node","t":1798470000004,"seq":5,"run":"01TESTPLAN0000000000000001","wave":2,"id":"example/demo#4","title":"Integration on Service + CLI","status":"open","holds":[],"meters":[],"opaque":false,"untrusted":false}
+{"_schema":{"id":"taskalisk.batch","version":"1.1.0"},"event":"batch","t":1798470000005,"seq":6,"run":"01TESTPLAN0000000000000001","members":[],"skipped":[],"semaphores_with_unknown_capacity_treated_as_1":[]}
+EOF
+}
+
 commit_file_in_wt() {
   local wt=$1 rel_path=$2 content=$3 msg=$4
   printf '%s\n' "$content" >"${wt}/${rel_path}"

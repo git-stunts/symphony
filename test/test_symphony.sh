@@ -11,18 +11,20 @@ export TEST_SCRIPT_PATH
 source "${TEST_DIR}/lib/harness.sh"
 
 test_init_frontier_claim_merge_unlocks_downstream() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
     local init_out
-    init_out=$("$SYMPHONY_BIN" init --concert c1 --dag-file "$dag" --worktrees "$wt" --json)
+    init_out=$("$SYMPHONY_BIN" init --concert c1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --json)
     assert_jq_eq "$init_out" '.epoch' "1" "init epoch"
     assert_jq_eq "$init_out" '.frontier_count' "2" "initial frontier count"
     assert_jq_eq "$init_out" '.active_train.branch' "train/c1/a" "active train branch"
@@ -62,17 +64,19 @@ test_init_frontier_claim_merge_unlocks_downstream() {
 }
 
 test_merge_conflict_aborts_cleanly_and_preserves_claim() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert conf1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert conf1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
     local c1 c3 wt1 wt3 br1 br3
     c1=$("$SYMPHONY_BIN" claim-next --concert conf1 --holder w1 --json)
     c3=$("$SYMPHONY_BIN" claim-next --concert conf1 --holder w2 --json)
@@ -99,22 +103,24 @@ test_merge_conflict_aborts_cleanly_and_preserves_claim() {
     local train_wt="${wt}/conf1/train-a" train_status=""
     train_status=$(git -C "$train_wt" status --porcelain)
     assert_eq "" "$train_status" "train worktree must remain clean after conflict"
-    assert_ref_exists "refs/symphony/claims/3" "true" "claim ref preserved after conflict"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/3" "true" "claim ref preserved after conflict"
   )
 }
 
 test_flip_train_and_mark_landed() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert flip1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert flip1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
     local c1 wt1 br1
     c1=$("$SYMPHONY_BIN" claim-next --concert flip1 --holder w1 --json)
     wt1=$(jq -r '.worktree' <<<"$c1")
@@ -141,20 +147,22 @@ test_flip_train_and_mark_landed() {
 }
 
 test_park_discoveries_refresh_dag_and_unpark() {
-  local tmp repo wt dag dag2 ev
+  local tmp repo wt dag dag2 plan ev
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
   dag2="${tmp}/dag2.json"
+  plan="${tmp}/plan.jsonl"
   ev="${tmp}/evidence.txt"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
   printf 'missing dependency on #3 observed in unit test\n' >"$ev"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert pk1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert pk1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
     local c1 wt1 br1
     c1=$("$SYMPHONY_BIN" claim-next --concert pk1 --holder w1 --json)
     wt1=$(jq -r '.worktree' <<<"$c1")
@@ -164,7 +172,7 @@ test_park_discoveries_refresh_dag_and_unpark() {
     local p_out
     p_out=$("$SYMPHONY_BIN" park --concert pk1 --issue 1 --kind missing-edge --reason "needs #3 first" --evidence "$ev" --json)
     assert_jq_eq "$p_out" '.ticket.id' "D-001" "discovery ticket id"
-    assert_ref_exists "refs/symphony/claims/1" "false" "claim removed on park"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/1" "false" "claim removed on park"
     assert_ref_exists "refs/heads/${br1}" "true" "branch preserved on park"
 
     local f_parked
@@ -179,7 +187,7 @@ test_park_discoveries_refresh_dag_and_unpark() {
 
     jq '.nodes |= map(if .id == "example/demo#1" then .title = "Foundation API (revised)" else . end)' "$dag" >"$dag2"
     local ref_out
-    ref_out=$("$SYMPHONY_BIN" refresh-dag --concert pk1 --dag-file "$dag2" --json)
+    ref_out=$("$SYMPHONY_BIN" refresh-dag --concert pk1 --dag-file "$dag2" --plan-file "$plan" --json)
     assert_jq_eq "$ref_out" '.frontier_count' "1" "still parked before unpark"
 
     "$SYMPHONY_BIN" unpark --concert pk1 --issue 1 --reason "DAG updated" >/dev/null
@@ -192,17 +200,19 @@ test_park_discoveries_refresh_dag_and_unpark() {
 }
 
 test_eject_reverts_merge_and_reports_impacted_downstream() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert ej1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert ej1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
 
     local c1 wt1 br1 m1 sha1
     c1=$("$SYMPHONY_BIN" claim-next --concert ej1 --holder w1 --json)
@@ -246,17 +256,19 @@ test_eject_reverts_merge_and_reports_impacted_downstream() {
 }
 
 test_resume_reconciles_wiped_worktrees_and_reclaims_orphaned_claim() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert res1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert res1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
 
     local c1 c3 wt1 wt3 br1 br3
     c1=$("$SYMPHONY_BIN" claim-next --concert res1 --holder w1 --json)
@@ -304,13 +316,15 @@ test_resume_reconciles_wiped_worktrees_and_reclaims_orphaned_claim() {
 }
 
 test_init_adopt_train_with_boarded_issues() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
@@ -321,7 +335,7 @@ test_init_adopt_train_with_boarded_issues() {
     git checkout -q main
 
     local init_out
-    init_out=$("$SYMPHONY_BIN" init --concert ad1 --dag-file "$dag" --worktrees "$wt" --adopt-train train/b --boarded 1,3 --json)
+    init_out=$("$SYMPHONY_BIN" init --concert ad1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --adopt-train train/b --boarded 1,3 --json)
     assert_jq_eq "$init_out" '.active_train.branch' "train/b" "adopted train branch"
     assert_jq_eq "$init_out" '.active_train.slug' "b" "derived slug b"
     assert_jq_eq "$init_out" '.active_train.adopted' "true" "marked adopted"
@@ -359,17 +373,19 @@ test_init_adopt_train_with_boarded_issues() {
 }
 
 test_cleanup_guards_active_claims_and_prunes_finished() {
-  local tmp repo wt dag
+  local tmp repo wt dag plan
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
   setup_repo "$repo"
   write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert cl1 --dag-file "$dag" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert cl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
     "$SYMPHONY_BIN" claim-next --concert cl1 --holder w1 >/dev/null
 
     local rc=0

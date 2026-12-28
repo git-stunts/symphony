@@ -17,8 +17,10 @@ All symphony participants obey the four invariants in Table 1 so concurrent conc
 
 | Invariant | Mechanism |
 | --- | --- |
-| Ref layout | Shared repo-wide claims live at `refs/symphony/claims/<issue_num>` (preventing cross-concert or cross-clone double claims); per-concert state lives at `refs/symphony/concerts/<concert_id>/{dag,state,discoveries}`; branches live at `train/<concert_id>/<slug>` and `symphony/<concert_id>/issue-<num>`. |
-| Admission | Every mutating `git symphony` command acquires its `git-locks` keys in `GIT_LOCKS_STORE=self` and bumps `state.epoch` atomically. |
+| Ref layout | Shared repo-wide claims live at `refs/symphony/claims/q/<enc_owner>/<enc_repo>/<issue_num>` (with upgrade support for legacy numeric `refs/symphony/claims/<issue_num>`) and coordinate cross-clone resource admission via `refs/symphony/admission`; per-concert state lives at `refs/symphony/concerts/<concert_id>/{dag,state,discoveries}`; branches live at `train/<concert_id>/<slug>` and `symphony/<concert_id>/<enc_owner>/<enc_repo>/issue-<num>`. |
+| Execution scope & admission | Every concert binds one `execution_repo` (foreign nodes stay prerequisites only); `claim-next` enforces Taskalisk dispatch holds, exact/subtree `.holds`, and `.meters` capacities, refusing saved `dag.json` inputs lacking `--plan-file` (unless `--allow-unadmitted-dag` is passed) and refusing ambiguous bare numeric `--issue` selectors. |
+| Ejection holds | `eject` records durable `ejection_holds` on impacted merged and claimed descendants (surviving `resume`), blocking downstream unlocks and stale `merge-to-train` until prerequisites are restored and `reconcile` (or re-ejection and re-boarding) clears the hold. |
+| Admission lock | Every mutating `git symphony` command acquires its `git-locks` keys in `GIT_LOCKS_STORE=self` and bumps `state.epoch` atomically. |
 | Main stays clean | Workers merge only onto the concert's active train worktree; only the Train Conductor opens PRs targeting `main`, runs merge gates, and lands trains. |
 | Separated planes | Each agent holds one role at a time: Worker (execution), Train Conductor (release), or DAG Dispatcher (graph control). |
 
@@ -32,7 +34,7 @@ Choose fresh initialization, train adoption, or post-restart resume depending on
 
 ### Fresh concert
 
-Initialize a brand-new concert from a live Taskalisk roadmap with the illustrative command in Listing 1. For offline or pinned runs, pass `--dag-file "$DAG_FILE"` instead of `--roadmap`, and pass `--remote origin` to enable cross-clone atomic CAS on claims.
+Initialize a brand-new concert from a live Taskalisk roadmap with the illustrative command in Listing 1. For offline or pinned runs, pass `--dag-file "$DAG_FILE" --plan-file "$PLAN_FILE"` (plus repeatable `--sem-capacity name=N` and optional `--repo owner/repo`) instead of `--roadmap`, and pass `--remote origin` to enable cross-clone atomic CAS on claims.
 
 ```bash
 CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"
@@ -53,8 +55,9 @@ Attach a concert to an existing train branch (such as `train/b`) that already ho
 ```bash
 CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"
 DAG_FILE="${DAG_FILE:?set DAG_FILE to a compiled dag.json path}"
+PLAN_FILE="${PLAN_FILE:?set PLAN_FILE to the matching taskalisk plan NDJSON or receipt path}"
 
-git symphony init --concert "$CONCERT_ID" --dag-file "$DAG_FILE" \
+git symphony init --concert "$CONCERT_ID" --dag-file "$DAG_FILE" --plan-file "$PLAN_FILE" \
   --adopt-train train/b --boarded 39,40,41,42,43,44,51,52,53 --json
 ```
 
@@ -146,7 +149,7 @@ git symphony flip-train --concert "$CONCERT_ID" --json
 
 _Listing 8. Illustrative train flip. Pass `--next "$NEXT_SLUG"` only when overriding the automatic alphabetical slug._
 
-2. Run the repository's full required checks locally in the departing train worktree so the push passes on the first try. If a specific boarded issue breaks the train, eject it cleanly with the illustrative command in Listing 9, then inspect `impacted_merged` and `impacted_claimed` to eject or re-verify any dependent tasks before departing.
+2. Run the repository's full required checks locally in the departing train worktree so the push passes on the first try. If a specific boarded issue breaks the train, eject it cleanly with the illustrative command in Listing 9; `eject` automatically places durable `ejection_holds` on `impacted_merged` and this concert's `impacted_claimed` tasks (reporting any other concert's claims separately under `impacted_foreign_claimed`). Once the ejected prerequisite is restored, revalidate impacted merged descendants that remained on the train and clear each hold in dependency order with `git symphony reconcile --concert "$CONCERT_ID" --issue "$IMPACTED_ISSUE" --reason "$REASON" --json`; if a task was itself ejected via `git revert -m 1`, explicitly restore its reverted patch (for example, by reverting the eject revert commit or reapplying its commits) and verify the expected files before treating it as boarded again rather than blindly re-merging the unchanged task branch.
 
 ```bash
 CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"

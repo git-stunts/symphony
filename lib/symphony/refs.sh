@@ -16,7 +16,84 @@ concert_discoveries_ref() {
 }
 
 claim_ref() {
+  local key=$1
+  local is_qual
+  is_qual=$(is_qualified_issue_id "$key")
+  if [[ $is_qual == "1" ]]; then
+    local ckey
+    ckey=$(issue_claim_key "$key")
+    printf 'refs/symphony/claims/%s\n' "$ckey"
+    return 0
+  fi
+  printf 'refs/symphony/claims/%s\n' "$key"
+}
+
+admission_ref() {
+  printf 'refs/symphony/admission\n'
+}
+
+remote_admission_mirror_ref() {
+  printf 'refs/symphony/remote/%s/admission\n' "$1"
+}
+
+remote_claim_mirror_ref() {
+  local remote=$1
+  local cref=$2
+  local rel=${cref#"refs/symphony/claims/"}
+  printf 'refs/symphony/remote/%s/claims/%s\n' "$remote" "$rel"
+}
+
+prune_remote_claim_mirror() {
+  local remote=$1
+  local cref=$2
+  local mirror
+  mirror=$(remote_claim_mirror_ref "$remote" "$cref")
+  if git show-ref --verify --quiet "$mirror"; then
+    git update-ref -d "$mirror" >/dev/null 2>&1 || true
+  fi
+}
+
+legacy_claim_ref() {
   printf 'refs/symphony/claims/%s\n' "$1"
+}
+
+# Locates the active local claim ref for a canonical qualified issue ID,
+# checking the qualified ref first and falling back to a legacy numeric claim ref
+# only when that legacy claim belongs to the same qualified issue (or is unqualified).
+find_claim_ref_for_issue() {
+  local canonical=$1
+  local qref
+  qref=$(claim_ref "$canonical")
+  if git show-ref --verify --quiet "$qref"; then
+    printf '%s\n' "$qref"
+    return 0
+  fi
+
+  local inum lref
+  inum=$(extract_issue_num "$canonical")
+  lref=$(legacy_claim_ref "$inum")
+  if git show-ref --verify --quiet "$lref"; then
+    local payload="" c_issue="" target_norm="" c_norm=""
+    if payload=$(git show "${lref}:payload.json" 2>/dev/null); then
+      c_issue=$(jq -r '.issue // empty' <<<"$payload")
+      local is_qual="0"
+      if [[ -n $c_issue ]]; then
+        is_qual=$(is_qualified_issue_id "$c_issue")
+      fi
+      if [[ -z $c_issue || $is_qual != "1" ]]; then
+        printf '%s\n' "$lref"
+        return 0
+      fi
+      target_norm=$(normalize_issue_key "$canonical")
+      c_norm=$(normalize_issue_key "$c_issue")
+      if [[ $c_norm == "$target_norm" ]]; then
+        printf '%s\n' "$lref"
+        return 0
+      fi
+    fi
+  fi
+  printf '\n'
+  return 0
 }
 
 ref_oid() {
@@ -107,11 +184,12 @@ list_all_claims_json() {
 
   local refs_out
   refs_out=$(git for-each-ref --format='%(refname)' "${ref_patterns[@]}")
-  local items="" ref="" payload=""
+  local items="" ref="" payload="" enriched=""
   while IFS= read -r ref; do
     [[ -n $ref ]] || continue
     if payload=$(git show "${ref}:payload.json" 2>/dev/null); then
-      items+="${payload}"$'\n'
+      enriched=$(jq -c --arg r "$ref" '. + {claim_ref: $r}' <<<"$payload")
+      items+="${enriched}"$'\n'
     fi
   done <<<"$refs_out"
 
@@ -119,17 +197,32 @@ list_all_claims_json() {
     printf '[]\n'
     return 0
   fi
-  jq -s 'unique_by(.issue_num)' <<<"$items"
+  jq -s '
+    def norm_key:
+      if ((.issue // "") | length) > 0 then
+        (.issue | tostring) as $s
+        | if ($s | contains("#")) then
+            ($s | split("#")) as $p
+            | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+          else
+            ($s | ascii_downcase)
+          end
+      else
+        (.claim_ref // (.issue_num | tostring))
+      end;
+    unique_by(norm_key)
+  ' <<<"$items"
 }
 
 list_local_claims_json() {
   local refs_out
   refs_out=$(git for-each-ref --format='%(refname)' "refs/symphony/claims/")
-  local items="" ref="" payload=""
+  local items="" ref="" payload="" enriched=""
   while IFS= read -r ref; do
     [[ -n $ref ]] || continue
     if payload=$(git show "${ref}:payload.json" 2>/dev/null); then
-      items+="${payload}"$'\n'
+      enriched=$(jq -c --arg r "$ref" '. + {claim_ref: $r}' <<<"$payload")
+      items+="${enriched}"$'\n'
     fi
   done <<<"$refs_out"
 
@@ -202,17 +295,115 @@ remote_try_push_claim_cas() {
   fi
 }
 
+remote_fetch_admission() {
+  local remote=$1
+  local aref mirror rem_oid
+  aref=$(admission_ref)
+  mirror=$(remote_admission_mirror_ref "$remote")
+  rem_oid=$(remote_ref_oid "$remote" "$aref")
+  if [[ $rem_oid == "$SYMPHONY_ZERO_OID" ]]; then
+    if git show-ref --verify --quiet "$mirror"; then
+      git update-ref -d "$mirror" >/dev/null 2>&1 || true
+    fi
+    printf '%s\n' "$SYMPHONY_ZERO_OID"
+    return 0
+  fi
+  git fetch --quiet "$remote" "+${aref}:${mirror}"
+  ref_oid "$mirror"
+}
+
+# Atomically publishes a claim ref AND advances the shared remote admission ledger
+# (`refs/symphony/admission`) with compare-and-swap so concurrent clones racing on
+# different issues that share an exclusive hold or capacity-limited meter cannot both succeed.
+remote_try_push_claim_with_admission_cas() {
+  local remote=$1
+  local cref=$2
+  local claim_payload=$3
+  local expected_adm_oid=$4
+  local commit_msg=$5
+
+  local aref mirror base_adm_json new_adm_json new_adm_oid
+  aref=$(admission_ref)
+  mirror=$(remote_admission_mirror_ref "$remote")
+  if [[ $expected_adm_oid != "$SYMPHONY_ZERO_OID" ]] && git show-ref --verify --quiet "$mirror"; then
+    base_adm_json=$(git show "${mirror}:payload.json" 2>/dev/null || printf '{"schema_version":1,"generation":0,"claims":{}}\n')
+  else
+    base_adm_json='{"schema_version":1,"generation":0,"claims":{}}'
+  fi
+
+  local claim_issue norm_key
+  claim_issue=$(jq -r '.issue' <<<"$claim_payload")
+  norm_key=$(normalize_issue_key "$claim_issue")
+  new_adm_json=$(jq \
+    --arg k "$norm_key" \
+    --argjson c "$claim_payload" \
+    '.schema_version = 1 | .generation = ((.generation // 0) + 1) | .claims = ((.claims // {}) | .[$k] = $c)' \
+    <<<"$base_adm_json")
+  new_adm_oid=$(build_json_commit "$new_adm_json" "$expected_adm_oid" "$commit_msg")
+
+  local adm_lease="${aref}:"
+  if [[ $expected_adm_oid != "$SYMPHONY_ZERO_OID" ]]; then
+    adm_lease="${aref}:${expected_adm_oid}"
+  fi
+
+  if git push --quiet --atomic \
+    --force-with-lease="${cref}:" \
+    --force-with-lease="$adm_lease" \
+    "$remote" \
+    "${cref}:${cref}" \
+    "${new_adm_oid}:${aref}" 2>/dev/null; then
+    git update-ref "$mirror" "$new_adm_oid" >/dev/null 2>&1 || true
+    printf 'ok\n'
+  else
+    printf 'conflict\n'
+  fi
+}
+
+# Atomically deletes a remote claim ref and removes its reservation from the shared
+# remote admission ledger (retrying CAS on the admission ledger if another clone updated it).
 remote_try_delete_claim_cas() {
   local remote=$1
   local ref=$2
   local expected_oid=$3
+  local canonical_issue=${4:-}
+
   local cur_remote
   cur_remote=$(remote_ref_oid "$remote" "$ref")
-  if [[ $cur_remote == "$SYMPHONY_ZERO_OID" ]]; then
-    return 0
+  if [[ $cur_remote != "$SYMPHONY_ZERO_OID" ]]; then
+    if ! git push --quiet --force-with-lease="${ref}:${expected_oid}" "$remote" ":${ref}" 2>/dev/null; then
+      warn "could not delete remote claim ${ref} on ${remote}"
+    fi
   fi
-  if ! git push --quiet --force-with-lease="${ref}:${expected_oid}" "$remote" ":${ref}" 2>/dev/null; then
-    warn "could not delete remote claim ${ref} on ${remote}"
+  prune_remote_claim_mirror "$remote" "$ref"
+
+  if [[ -n $canonical_issue ]]; then
+    local norm_key aref mirror attempt=0
+    norm_key=$(normalize_issue_key "$canonical_issue")
+    aref=$(admission_ref)
+    mirror=$(remote_admission_mirror_ref "$remote")
+    for ((attempt = 0; attempt < 5; attempt++)); do
+      local rem_adm_oid
+      rem_adm_oid=$(remote_fetch_admission "$remote")
+      if [[ $rem_adm_oid == "$SYMPHONY_ZERO_OID" ]]; then
+        break
+      fi
+      local base_adm_json has_key
+      base_adm_json=$(git show "${mirror}:payload.json" 2>/dev/null || printf '{}')
+      has_key=$(jq -r --arg k "$norm_key" '((.claims // {}) | has($k))' <<<"$base_adm_json")
+      if [[ $has_key != "true" ]]; then
+        break
+      fi
+      local new_adm_json new_adm_oid
+      new_adm_json=$(jq --arg k "$norm_key" '
+        .generation = ((.generation // 0) + 1)
+        | .claims = ((.claims // {}) | del(.[$k]))
+      ' <<<"$base_adm_json")
+      new_adm_oid=$(build_json_commit "$new_adm_json" "$rem_adm_oid" "symphony: release remote admission ${canonical_issue}")
+      if git push --quiet --force-with-lease="${aref}:${rem_adm_oid}" "$remote" "${new_adm_oid}:${aref}" 2>/dev/null; then
+        git update-ref "$mirror" "$new_adm_oid" >/dev/null 2>&1 || true
+        break
+      fi
+    done
   fi
 }
 
