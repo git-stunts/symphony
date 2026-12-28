@@ -437,6 +437,586 @@ test_bad_arguments_fail_closed() {
   assert_eq "2" "$rc" "unknown subcommand exits 2"
 }
 
+test_issue4_noop_merge_equal_tips_and_uncommitted_edits_preserved() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert noop1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    local c1 wt1 br1
+    c1=$("$SYMPHONY_BIN" claim-next --concert noop1 --holder w1 --json)
+    assert_jq_eq "$c1" '.issue' "example/demo#1" "claimed #1"
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+
+    local train_wt="${wt}/noop1/train-a"
+    local train_before state_before disc_before claim_before front_before
+    train_before=$(git -C "$train_wt" rev-parse HEAD)
+    state_before=$(git rev-parse refs/symphony/concerts/noop1/state)
+    disc_before=$(git rev-parse refs/symphony/concerts/noop1/discoveries)
+    claim_before=$(git rev-parse refs/symphony/claims/q/example/demo/1)
+    front_before=$("$SYMPHONY_BIN" frontier --concert noop1 --json)
+
+    # 1. Equal tips with clean worktree MUST be refused before mutating anything.
+    local err1="${tmp}/noop1.err" rc1=0
+    if "$SYMPHONY_BIN" merge-to-train --concert noop1 --issue 1 --branch "$br1" --json >/dev/null 2>"$err1"; then
+      rc1=0
+    else
+      rc1=$?
+    fi
+    assert_eq "1" "$rc1" "equal-tip no-op merge must exit 1"
+    local err1_txt train_after state_after disc_after claim_after front_after
+    err1_txt=$(cat -- "$err1")
+    train_after=$(git -C "$train_wt" rev-parse HEAD)
+    state_after=$(git rev-parse refs/symphony/concerts/noop1/state)
+    disc_after=$(git rev-parse refs/symphony/concerts/noop1/discoveries)
+    claim_after=$(git rev-parse refs/symphony/claims/q/example/demo/1)
+    front_after=$("$SYMPHONY_BIN" frontier --concert noop1 --json)
+    assert_contains "$err1_txt" "no-op" "diagnostic explains no-op refusal"
+    assert_eq "$train_before" "$train_after" "train HEAD unchanged after clean no-op refusal"
+    assert_eq "$state_before" "$state_after" "state ref unchanged after clean no-op refusal"
+    assert_eq "$disc_before" "$disc_after" "discoveries ref unchanged"
+    assert_eq "$claim_before" "$claim_after" "claim ref preserved"
+    assert_eq "$front_before" "$front_after" "frontier unchanged (#2 still blocked)"
+
+    # 2. Equal tips with uncommitted edits MUST be refused AND preserve uncommitted worktree edits.
+    printf 'wip uncommitted change\n' >"${wt1}/draft.txt"
+    local rc2=0
+    if "$SYMPHONY_BIN" merge-to-train --concert noop1 --issue 1 --branch "$br1" --json >/dev/null 2>&1; then
+      rc2=0
+    else
+      rc2=$?
+    fi
+    assert_eq "1" "$rc2" "uncommitted-only no-op merge must exit 1"
+    local train_after2 state_after2 claim_after2 draft_txt
+    train_after2=$(git -C "$train_wt" rev-parse HEAD)
+    state_after2=$(git rev-parse refs/symphony/concerts/noop1/state)
+    claim_after2=$(git rev-parse refs/symphony/claims/q/example/demo/1)
+    draft_txt=$(cat -- "${wt1}/draft.txt")
+    assert_eq "$train_before" "$train_after2" "train HEAD unchanged after dirty no-op refusal"
+    assert_eq "$state_before" "$state_after2" "state ref unchanged after dirty no-op refusal"
+    assert_eq "$claim_before" "$claim_after2" "claim ref preserved with dirty worktree"
+    assert_file_exists "${wt1}/draft.txt" "true" "uncommitted edit preserved in task worktree"
+    assert_eq "wip uncommitted change" "$draft_txt" "uncommitted file contents intact"
+  )
+}
+
+test_issue4_noop_merge_strict_ancestor_cannot_inherit_other_task_sha() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert noop2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    # Claim both #1 and #3 before boarding either.
+    local c1 c3 wt3 br1 br3
+    c1=$("$SYMPHONY_BIN" claim-next --concert noop2 --holder w1 --json)
+    c3=$("$SYMPHONY_BIN" claim-next --concert noop2 --holder w2 --json)
+    assert_jq_eq "$c1" '.issue' "example/demo#1" "claimed #1"
+    assert_jq_eq "$c3" '.issue' "example/demo#3" "claimed #3"
+    br1=$(jq -r '.branch' <<<"$c1")
+    wt3=$(jq -r '.worktree' <<<"$c3")
+    br3=$(jq -r '.branch' <<<"$c3")
+
+    # Board real change for #3; unchanged #1 is now a strict ancestor behind train HEAD.
+    commit_file_in_wt "$wt3" "three.txt" "task 3" "implement #3"
+    local m3 sha3
+    m3=$("$SYMPHONY_BIN" merge-to-train --concert noop2 --issue 3 --branch "$br3" --json)
+    sha3=$(jq -r '.merge_sha' <<<"$m3")
+
+    local train_wt="${wt}/noop2/train-a"
+    local state_before claim1_before
+    state_before=$(git rev-parse refs/symphony/concerts/noop2/state)
+    claim1_before=$(git rev-parse refs/symphony/claims/q/example/demo/1)
+
+    local rc=0
+    if "$SYMPHONY_BIN" merge-to-train --concert noop2 --issue 1 --branch "$br1" --json >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "strict-ancestor no-op merge for #1 must exit 1"
+    local train_after state_after claim1_after
+    train_after=$(git -C "$train_wt" rev-parse HEAD)
+    state_after=$(git rev-parse refs/symphony/concerts/noop2/state)
+    claim1_after=$(git rev-parse refs/symphony/claims/q/example/demo/1)
+    assert_eq "$sha3" "$train_after" "train HEAD remains #3 merge SHA"
+    assert_eq "$state_before" "$state_after" "state ref untouched"
+    assert_eq "$claim1_before" "$claim1_after" "claim #1 untouched"
+
+    local st
+    st=$("$SYMPHONY_BIN" status --concert noop2 --json)
+    assert_jq_eq "$st" '.merged_tasks | join(",")' "example/demo#3" "only #3 in merged_tasks"
+    assert_jq_eq "$st" '.train_issues.a | length' "1" "#1 did not inherit #3 merge SHA"
+    assert_jq_eq "$st" '.frontier | length' "0" "#2 stays blocked"
+  )
+}
+
+test_issue4_genuine_merge_parents_and_retry_no_duplicate() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert noop3 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    local c1 wt1 br1
+    c1=$("$SYMPHONY_BIN" claim-next --concert noop3 --holder w1 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+
+    local train_wt="${wt}/noop3/train-a"
+    local before_train task_tip
+    before_train=$(git -C "$train_wt" rev-parse HEAD)
+    commit_file_in_wt "$wt1" "one.txt" "real change" "implement #1"
+    task_tip=$(git rev-parse "refs/heads/${br1}")
+
+    local m1 sha1 p1 p2
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert noop3 --issue 1 --branch "$br1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+    p1=$(git -C "$train_wt" rev-parse "${sha1}^1")
+    p2=$(git -C "$train_wt" rev-parse "${sha1}^2")
+    assert_eq "$before_train" "$p1" "merge first parent equals prior train tip"
+    assert_eq "$task_tip" "$p2" "merge second parent equals task branch tip"
+    assert_jq_eq "$m1" '.newly_unlocked | map(.id) | join(",")' "example/demo#2" "#2 unlocked once"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/1" "false" "claim released once"
+
+    local state_after_first
+    state_after_first=$(git rev-parse refs/symphony/concerts/noop3/state)
+
+    # Retrying merge-to-train must not create a second merge, ledger entry, or unlock.
+    local rc_retry=0
+    if "$SYMPHONY_BIN" merge-to-train --concert noop3 --issue 1 --branch "$br1" --json >/dev/null 2>&1; then
+      rc_retry=0
+    else
+      rc_retry=$?
+    fi
+    assert_eq "1" "$rc_retry" "retry after completed merge exits 1"
+    local train_after_retry state_after_retry
+    train_after_retry=$(git -C "$train_wt" rev-parse HEAD)
+    state_after_retry=$(git rev-parse refs/symphony/concerts/noop3/state)
+    assert_eq "$sha1" "$train_after_retry" "no second merge on retry"
+    assert_eq "$state_after_first" "$state_after_retry" "state unchanged on retry"
+    local st
+    st=$("$SYMPHONY_BIN" status --concert noop3 --json)
+    assert_jq_eq "$st" '.train_issues.a | length' "1" "exactly one ledger entry for #1"
+  )
+}
+
+test_issue5_eject_swapped_pair_refused_in_both_directions() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert ejm1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    local c1 c3 wt1 wt3 br1 br3 m1 m3 sha1 sha3
+    c1=$("$SYMPHONY_BIN" claim-next --concert ejm1 --holder w1 --json)
+    c3=$("$SYMPHONY_BIN" claim-next --concert ejm1 --holder w2 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+    wt3=$(jq -r '.worktree' <<<"$c3")
+    br3=$(jq -r '.branch' <<<"$c3")
+
+    commit_file_in_wt "$wt1" "one.txt" "task 1 content" "implement #1"
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert ejm1 --issue 1 --branch "$br1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+
+    commit_file_in_wt "$wt3" "three.txt" "task 3 content" "implement #3"
+    m3=$("$SYMPHONY_BIN" merge-to-train --concert ejm1 --issue 3 --branch "$br3" --json)
+    sha3=$(jq -r '.merge_sha' <<<"$m3")
+
+    local train_wt="${wt}/ejm1/train-a"
+    local head_before state_before disc_before
+    head_before=$(git -C "$train_wt" rev-parse HEAD)
+    state_before=$(git rev-parse refs/symphony/concerts/ejm1/state)
+    disc_before=$(git rev-parse refs/symphony/concerts/ejm1/discoveries)
+
+    # Direction 1: eject #1 with #3's merge SHA -> MUST refuse before revert!
+    local rc1=0
+    if "$SYMPHONY_BIN" eject --concert ejm1 --train a --issue 1 --merge-sha "$sha3" --reason "swapped 1/3" --json >/dev/null 2>&1; then
+      rc1=0
+    else
+      rc1=$?
+    fi
+    assert_eq "1" "$rc1" "eject #1 with #3 SHA refused with exit 1"
+    local head_after1 wt_status1 state_after1 disc_after1 one_txt1 three_txt1
+    head_after1=$(git -C "$train_wt" rev-parse HEAD)
+    wt_status1=$(git -C "$train_wt" status --porcelain)
+    state_after1=$(git rev-parse refs/symphony/concerts/ejm1/state)
+    disc_after1=$(git rev-parse refs/symphony/concerts/ejm1/discoveries)
+    one_txt1=$(cat -- "${train_wt}/one.txt")
+    three_txt1=$(cat -- "${train_wt}/three.txt")
+    assert_eq "$head_before" "$head_after1" "train HEAD unchanged after swapped 1/3"
+    assert_eq "" "$wt_status1" "train worktree clean after swapped 1/3"
+    assert_eq "$state_before" "$state_after1" "state ref unchanged after swapped 1/3"
+    assert_eq "$disc_before" "$disc_after1" "discoveries ref unchanged after swapped 1/3"
+    assert_eq "task 1 content" "$one_txt1" "one.txt intact"
+    assert_eq "task 3 content" "$three_txt1" "three.txt intact"
+
+    # Direction 2: eject #3 with #1's merge SHA -> MUST refuse before revert!
+    local rc2=0
+    if "$SYMPHONY_BIN" eject --concert ejm1 --train a --issue 3 --merge-sha "$sha1" --reason "swapped 3/1" --json >/dev/null 2>&1; then
+      rc2=0
+    else
+      rc2=$?
+    fi
+    assert_eq "1" "$rc2" "eject #3 with #1 SHA refused with exit 1"
+    local head_after2 wt_status2 state_after2 disc_after2 one_txt2 three_txt2
+    head_after2=$(git -C "$train_wt" rev-parse HEAD)
+    wt_status2=$(git -C "$train_wt" status --porcelain)
+    state_after2=$(git rev-parse refs/symphony/concerts/ejm1/state)
+    disc_after2=$(git rev-parse refs/symphony/concerts/ejm1/discoveries)
+    one_txt2=$(cat -- "${train_wt}/one.txt")
+    three_txt2=$(cat -- "${train_wt}/three.txt")
+    assert_eq "$head_before" "$head_after2" "train HEAD unchanged after swapped 3/1"
+    assert_eq "" "$wt_status2" "train worktree clean after swapped 3/1"
+    assert_eq "$state_before" "$state_after2" "state ref unchanged after swapped 3/1"
+    assert_eq "$disc_before" "$disc_after2" "discoveries ref unchanged after swapped 3/1"
+    assert_eq "task 1 content" "$one_txt2" "one.txt still intact"
+    assert_eq "task 3 content" "$three_txt2" "three.txt still intact"
+
+    local st
+    st=$("$SYMPHONY_BIN" status --concert ejm1 --json)
+    assert_jq_eq "$st" '.parked_tasks | length' "0" "neither task parked"
+    assert_jq_eq "$st" '.open_discoveries | length' "0" "no discovery ticket created"
+  )
+}
+
+test_issue5_eject_invalid_identities_inherited_stale_and_adopted() {
+  local tmp repo1 wt1 repo2 wt2 repo3 wt3 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  repo3="${tmp}/repo3"
+  wt3="${tmp}/wt3"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # 1. Merge inherited from another train (train a -> flip-train -> train b)
+  setup_repo "$repo1"
+  (
+    cd -- "$repo1"
+    "$SYMPHONY_BIN" init --concert ejinv1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" >/dev/null
+    local c1 w1 b1 m1 sha1
+    c1=$("$SYMPHONY_BIN" claim-next --concert ejinv1 --holder w1 --json)
+    w1=$(jq -r '.worktree' <<<"$c1")
+    b1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$w1" "one.txt" "v1" "implement #1"
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert ejinv1 --issue 1 --branch "$b1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+    "$SYMPHONY_BIN" flip-train --concert ejinv1 --json >/dev/null
+
+    local tb_wt="${wt1}/ejinv1/train-b"
+    local tb_head state_b disc_b
+    tb_head=$(git -C "$tb_wt" rev-parse HEAD)
+    state_b=$(git rev-parse refs/symphony/concerts/ejinv1/state)
+    disc_b=$(git rev-parse refs/symphony/concerts/ejinv1/discoveries)
+
+    local rc_inh=0
+    if "$SYMPHONY_BIN" eject --concert ejinv1 --train b --issue 1 --merge-sha "$sha1" --reason "wrong train" --json >/dev/null 2>&1; then
+      rc_inh=0
+    else
+      rc_inh=$?
+    fi
+    assert_eq "1" "$rc_inh" "ejecting merge inherited from train a via train b must exit 1"
+    local tb_head_after state_b_after disc_b_after
+    tb_head_after=$(git -C "$tb_wt" rev-parse HEAD)
+    state_b_after=$(git rev-parse refs/symphony/concerts/ejinv1/state)
+    disc_b_after=$(git rev-parse refs/symphony/concerts/ejinv1/discoveries)
+    assert_eq "$tb_head" "$tb_head_after" "train b HEAD unchanged"
+    assert_eq "$state_b" "$state_b_after" "state ref unchanged"
+    assert_eq "$disc_b" "$disc_b_after" "discoveries ref unchanged"
+    assert_file_exists "${tb_wt}/one.txt" "true" "one.txt still present on train b"
+  )
+
+  # 2. Stale SHA after reboarding on the same train
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    "$SYMPHONY_BIN" init --concert ejinv2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" >/dev/null
+    local c1 w1 b1 m1 sha1
+    c1=$("$SYMPHONY_BIN" claim-next --concert ejinv2 --holder w1 --json)
+    w1=$(jq -r '.worktree' <<<"$c1")
+    b1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$w1" "one.txt" "v1" "implement #1 v1"
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert ejinv2 --issue 1 --branch "$b1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+
+    "$SYMPHONY_BIN" eject --concert ejinv2 --train a --issue 1 --merge-sha "$sha1" --reason "first eject" >/dev/null
+    "$SYMPHONY_BIN" unpark --concert ejinv2 --issue 1 --reason "retry" >/dev/null
+    local c1b w1b b1b
+    c1b=$("$SYMPHONY_BIN" claim-next --concert ejinv2 --holder w1 --json)
+    w1b=$(jq -r '.worktree' <<<"$c1b")
+    b1b=$(jq -r '.branch' <<<"$c1b")
+    commit_file_in_wt "$w1b" "one-v2.txt" "v2" "implement #1 v2"
+    "$SYMPHONY_BIN" merge-to-train --concert ejinv2 --issue 1 --branch "$b1b" >/dev/null
+
+    local ta_wt="${wt2}/ejinv2/train-a"
+    local ta_head state_s disc_s
+    ta_head=$(git -C "$ta_wt" rev-parse HEAD)
+    state_s=$(git rev-parse refs/symphony/concerts/ejinv2/state)
+    disc_s=$(git rev-parse refs/symphony/concerts/ejinv2/discoveries)
+
+    local rc_stale=0
+    if "$SYMPHONY_BIN" eject --concert ejinv2 --train a --issue 1 --merge-sha "$sha1" --reason "stale sha" --json >/dev/null 2>&1; then
+      rc_stale=0
+    else
+      rc_stale=$?
+    fi
+    assert_eq "1" "$rc_stale" "ejecting reboarded task with stale SHA must exit 1"
+    local ta_head_after state_s_after disc_s_after
+    ta_head_after=$(git -C "$ta_wt" rev-parse HEAD)
+    state_s_after=$(git rev-parse refs/symphony/concerts/ejinv2/state)
+    disc_s_after=$(git rev-parse refs/symphony/concerts/ejinv2/discoveries)
+    assert_eq "$ta_head" "$ta_head_after" "train a HEAD unchanged on stale SHA"
+    assert_eq "$state_s" "$state_s_after" "state unchanged on stale SHA"
+    assert_eq "$disc_s" "$disc_s_after" "discoveries unchanged on stale SHA"
+    assert_file_exists "${ta_wt}/one-v2.txt" "true" "v2 file still present"
+  )
+
+  # 3. Missing merge_sha in an adopted entry
+  setup_repo "$repo3"
+  (
+    cd -- "$repo3"
+    git checkout -q -b train/adopt-ej
+    git checkout -q -b feat/adopted-1
+    printf 'adopted #1\n' >adopted1.txt
+    git add adopted1.txt
+    git commit -qm "adopted #1"
+    git checkout -q train/adopt-ej
+    git merge --no-ff --no-edit -m "board adopted #1" feat/adopted-1 >/dev/null
+    local adopted_merge_sha
+    adopted_merge_sha=$(git rev-parse HEAD)
+    git checkout -q main
+
+    "$SYMPHONY_BIN" init --concert ejinv3 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt3" --adopt-train train/adopt-ej --boarded 1 >/dev/null
+
+    local ta_wt="${wt3}/ejinv3/train-adopt-ej"
+    local head_a state_a disc_a
+    head_a=$(git -C "$ta_wt" rev-parse HEAD)
+    state_a=$(git rev-parse refs/symphony/concerts/ejinv3/state)
+    disc_a=$(git rev-parse refs/symphony/concerts/ejinv3/discoveries)
+
+    local rc_ad=0
+    if "$SYMPHONY_BIN" eject --concert ejinv3 --train adopt-ej --issue 1 --merge-sha "$adopted_merge_sha" --reason "adopted null sha" --json >/dev/null 2>&1; then
+      rc_ad=0
+    else
+      rc_ad=$?
+    fi
+    assert_eq "1" "$rc_ad" "ejecting adopted entry with missing merge_sha must exit 1"
+    local head_a_after state_a_after disc_a_after
+    head_a_after=$(git -C "$ta_wt" rev-parse HEAD)
+    state_a_after=$(git rev-parse refs/symphony/concerts/ejinv3/state)
+    disc_a_after=$(git rev-parse refs/symphony/concerts/ejinv3/discoveries)
+    assert_eq "$head_a" "$head_a_after" "adopted train HEAD unchanged"
+    assert_eq "$state_a" "$state_a_after" "adopted state unchanged"
+    assert_eq "$disc_a" "$disc_a_after" "adopted discoveries unchanged"
+    assert_file_exists "${ta_wt}/adopted1.txt" "true" "adopted file untouched"
+  )
+}
+
+test_issue5_eject_valid_pair_and_duplicate_retry() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert ejok1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    local c1 c3 wt1 wt3 br1 br3 m1 sha1
+    c1=$("$SYMPHONY_BIN" claim-next --concert ejok1 --holder w1 --json)
+    c3=$("$SYMPHONY_BIN" claim-next --concert ejok1 --holder w2 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+    wt3=$(jq -r '.worktree' <<<"$c3")
+    br3=$(jq -r '.branch' <<<"$c3")
+
+    commit_file_in_wt "$wt1" "one.txt" "task 1" "implement #1"
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert ejok1 --issue 1 --branch "$br1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+
+    commit_file_in_wt "$wt3" "three.txt" "task 3" "implement #3"
+    "$SYMPHONY_BIN" merge-to-train --concert ejok1 --issue 3 --branch "$br3" >/dev/null
+
+    local train_wt="${wt}/ejok1/train-a"
+    local ej_out rev_sha head_after_eject
+    ej_out=$("$SYMPHONY_BIN" eject --concert ejok1 --train a --issue 1 --merge-sha "${sha1:0:12}" --reason "valid eject" --json)
+    rev_sha=$(jq -r '.revert_sha' <<<"$ej_out")
+    head_after_eject=$(git -C "$train_wt" rev-parse HEAD)
+    assert_jq_eq "$ej_out" '.merge_sha' "$sha1" "short merge SHA resolved to full commit ID"
+    assert_eq "$rev_sha" "$head_after_eject" "train HEAD moved to revert commit"
+    assert_file_exists "${train_wt}/one.txt" "false" "one.txt reverted"
+    assert_file_exists "${train_wt}/three.txt" "true" "three.txt preserved"
+
+    local st
+    st=$("$SYMPHONY_BIN" status --concert ejok1 --json)
+    assert_jq_eq "$st" '.merged_tasks | join(",")' "example/demo#3" "#3 remains boarded"
+    assert_jq_eq "$st" '.train_issues.a | map(.issue) | join(",")' "example/demo#3" "only #3 in train_issues.a"
+    assert_jq_eq "$st" '.parked_tasks | has("example/demo#1")' "true" "#1 parked"
+    assert_jq_eq "$st" '.open_discoveries | length' "1" "exactly one discovery ticket"
+    assert_jq_eq "$st" '.ejected_tasks | length' "1" "one ejection history entry"
+    assert_jq_eq "$st" '.ejected_tasks[0].merge_sha' "$sha1" "ejection history records full merge_sha"
+    assert_jq_eq "$st" '.ejected_tasks[0].revert_sha' "$rev_sha" "ejection history records revert_sha"
+
+    local state_after_eject disc_after_eject
+    state_after_eject=$(git rev-parse refs/symphony/concerts/ejok1/state)
+    disc_after_eject=$(git rev-parse refs/symphony/concerts/ejok1/discoveries)
+
+    # Duplicate eject MUST be refused by ledger identity check before any revert or ticket creation.
+    local dup_err="${tmp}/dup-eject.err" rc_dup=0
+    if "$SYMPHONY_BIN" eject --concert ejok1 --train a --issue 1 --merge-sha "$sha1" --reason "duplicate" --json >/dev/null 2>"$dup_err"; then
+      rc_dup=0
+    else
+      rc_dup=$?
+    fi
+    assert_eq "1" "$rc_dup" "duplicate eject exits 1"
+    local dup_err_txt head_after_dup state_after_dup disc_after_dup
+    dup_err_txt=$(cat -- "$dup_err")
+    head_after_dup=$(git -C "$train_wt" rev-parse HEAD)
+    state_after_dup=$(git rev-parse refs/symphony/concerts/ejok1/state)
+    disc_after_dup=$(git rev-parse refs/symphony/concerts/ejok1/discoveries)
+    assert_contains "$dup_err_txt" "no current boarding record" "duplicate eject rejected by ledger before revert"
+    assert_eq "$rev_sha" "$head_after_dup" "no second revert on duplicate eject"
+    assert_eq "$state_after_eject" "$state_after_dup" "state unchanged on duplicate eject"
+    assert_eq "$disc_after_eject" "$disc_after_dup" "discoveries unchanged on duplicate eject"
+  )
+}
+
+test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
+  local tmp repo1 wt1 repo2 wt2 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # 1. Interrupted merge-to-train recovery: Git merge landed after intent ref was written,
+  #    process crashed before state_ref was written -> retry verifies exact merge and completes!
+  setup_repo "$repo1"
+  (
+    cd -- "$repo1"
+    "$SYMPHONY_BIN" init --concert rec1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" >/dev/null
+    local c1 w1 b1
+    c1=$("$SYMPHONY_BIN" claim-next --concert rec1 --holder w1 --json)
+    w1=$(jq -r '.worktree' <<<"$c1")
+    b1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$w1" "rec1.txt" "interrupted work" "implement #1"
+
+    local train_wt="${wt1}/rec1/train-a"
+    local before_sha tip_sha msg landed_sha
+    before_sha=$(git -C "$train_wt" rev-parse HEAD)
+    tip_sha=$(git rev-parse "refs/heads/${b1}")
+    msg="symphony(rec1): board example/demo#1 (${b1})"
+
+    # Simulate exact crash state: pending-merge intent written + merge landed, state_ref untouched, claim still active.
+    local intent_json blob tree commit
+    intent_json=$(jq -n \
+      --arg b "$b1" \
+      --arg bef "$before_sha" \
+      --arg tip "$tip_sha" \
+      --arg msg "$msg" \
+      '{schema_version:1,concert_id:"rec1",train:"a",train_branch:"train/rec1/a",issue:"example/demo#1",branch:$b,before_train_sha:$bef,task_tip_sha:$tip,merge_msg:$msg,created_at:"2026-12-28T00:00:00Z"}')
+    blob=$(printf '%s\n' "$intent_json" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    commit=$(git commit-tree "$tree" -m "pending merge intent")
+    git update-ref "refs/symphony/concerts/rec1/pending-merges/q/example/demo/1" "$commit"
+
+    git -C "$train_wt" merge --no-ff --no-edit -m "$msg" "$b1" >/dev/null
+    landed_sha=$(git -C "$train_wt" rev-parse HEAD)
+
+    # Retry merge-to-train recovers the exact verified merge commit without creating a second merge!
+    local m_rec rec_sha head_after
+    m_rec=$("$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json)
+    rec_sha=$(jq -r '.merge_sha' <<<"$m_rec")
+    head_after=$(git -C "$train_wt" rev-parse HEAD)
+    assert_eq "$landed_sha" "$rec_sha" "recovered exact previously landed merge SHA"
+    assert_eq "$landed_sha" "$head_after" "no duplicate merge commit created"
+    assert_jq_eq "$m_rec" '.newly_unlocked | map(.id) | join(",")' "example/demo#2" "downstream #2 unlocked on recovery"
+    assert_ref_exists "refs/symphony/concerts/rec1/pending-merges/q/example/demo/1" "false" "pending-merge intent cleaned up"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/1" "false" "claim released after recovery"
+
+    # A second retry still refuses with exit 1 and zero duplication.
+    local rc_again=0
+    if "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json >/dev/null 2>&1; then
+      rc_again=0
+    else
+      rc_again=$?
+    fi
+    assert_eq "1" "$rc_again" "post-recovery retry exits 1"
+  )
+
+  # 2. Adopted train with verified --boarded <issue>=<merge_sha> supports coordinated eject!
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    git checkout -q -b train/adopt-ver
+    git checkout -q -b feat/ad-1
+    printf 'adopted verified #1\n' >ad1.txt
+    git add ad1.txt
+    git commit -qm "adopted #1"
+    git checkout -q train/adopt-ver
+    git merge --no-ff --no-edit -m "board adopted #1" feat/ad-1 >/dev/null
+    local ad_sha
+    ad_sha=$(git rev-parse HEAD)
+    git checkout -q main
+
+    "$SYMPHONY_BIN" init --concert adver --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/adopt-ver --boarded "1=${ad_sha}" >/dev/null
+
+    local ej_ad
+    ej_ad=$("$SYMPHONY_BIN" eject --concert adver --train adopt-ver --issue 1 --merge-sha "$ad_sha" --reason "adopted regression" --json)
+    assert_jq_eq "$ej_ad" '.merge_sha' "$ad_sha" "verified adopted entry ejected cleanly"
+    assert_file_exists "${wt2}/adver/train-adopt-ver/ad1.txt" "false" "adopted file reverted"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -452,5 +1032,12 @@ run_test test_init_adopt_train_with_boarded_issues
 run_test test_cleanup_guards_active_claims_and_prunes_finished
 run_test test_missing_git_locks_fails_with_clear_install_hint
 run_test test_bad_arguments_fail_closed
+run_test test_issue4_noop_merge_equal_tips_and_uncommitted_edits_preserved
+run_test test_issue4_noop_merge_strict_ancestor_cannot_inherit_other_task_sha
+run_test test_issue4_genuine_merge_parents_and_retry_no_duplicate
+run_test test_issue5_eject_swapped_pair_refused_in_both_directions
+run_test test_issue5_eject_invalid_identities_inherited_stale_and_adopted
+run_test test_issue5_eject_valid_pair_and_duplicate_retry
+run_test test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject
 
 finish_suite "test_symphony.sh"

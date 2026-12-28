@@ -276,6 +276,77 @@ locked_eject() {
     die "eject: ${merge_sha} is not an ancestor of train ${train_branch}" 1
   fi
 
+  local norm_canonical
+  norm_canonical=$(normalize_issue_key "$canonical_issue")
+
+  # Validate that (concert, train, canonical issue, merge commit) identify exactly one current boarding
+  # BEFORE mutating the train worktree or writing any state/discovery refs.
+  local train_entries_json issue_entries_json issue_entry_count
+  train_entries_json=$(jq -c --arg s "$train_slug" '.train_issues[$s] // []' <<<"$state_json")
+  issue_entries_json=$(jq -c --arg norm "$norm_canonical" '
+    def norm_id($x):
+      ($x | tostring) as $s
+      | if ($s | contains("#")) then ($s | split("#")) as $p | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else ($s | ascii_downcase) end;
+    [.[] | select(norm_id(.issue) == $norm)]
+  ' <<<"$train_entries_json")
+  issue_entry_count=$(jq 'length' <<<"$issue_entries_json")
+
+  if ((issue_entry_count == 0)); then
+    local other_trains=""
+    other_trains=$(jq -r --arg s "$train_slug" --arg norm "$norm_canonical" '
+      def norm_id($x):
+        ($x | tostring) as $s
+        | if ($s | contains("#")) then ($s | split("#")) as $p | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+          else ($s | ascii_downcase) end;
+      (.train_issues // {})
+      | to_entries
+      | map(select(.key != $s and ((.value // []) | any(norm_id(.issue) == $norm))) | .key)
+      | join(", ")
+    ' <<<"$state_json")
+    if [[ -n $other_trains ]]; then
+      die "eject: issue '${canonical_issue}' has no current boarding record on train '${train_slug}' in concert '${concert_id}' (found on train: ${other_trains})" 1
+    fi
+    die "eject: issue '${canonical_issue}' has no current boarding record on train '${train_slug}' in concert '${concert_id}'" 1
+  fi
+  if ((issue_entry_count > 1)); then
+    die "eject: ambiguous boarding records (${issue_entry_count} entries) for '${canonical_issue}' on train '${train_slug}' in concert '${concert_id}'" 1
+  fi
+
+  local recorded_sha recorded_full_sha
+  recorded_sha=$(jq -r '.[0].merge_sha // empty' <<<"$issue_entries_json")
+  if [[ -z $recorded_sha ]]; then
+    die "eject: boarding record for '${canonical_issue}' on train '${train_slug}' has no recorded merge_sha (for example, an adopted entry) and cannot be verified" 1
+  fi
+  if ! recorded_full_sha=$(git -C "$train_wt" rev-parse --verify "${recorded_sha}^{commit}" 2>/dev/null); then
+    die "eject: recorded merge_sha '${recorded_sha}' for '${canonical_issue}' on train '${train_slug}' cannot be resolved to a commit" 1
+  fi
+  if [[ $recorded_full_sha != "$full_merge_sha" ]]; then
+    local owner_issues=""
+    owner_issues=$(jq -r --arg sha "$full_merge_sha" '
+      [.[] | select((.merge_sha // "") == $sha) | .issue] | join(", ")
+    ' <<<"$train_entries_json")
+    if [[ -n $owner_issues ]]; then
+      die "eject: merge commit ${full_merge_sha:0:10} belongs to ${owner_issues} on train '${train_slug}', not '${canonical_issue}' (expected ${recorded_full_sha:0:10})" 1
+    fi
+    die "eject: merge commit ${full_merge_sha:0:10} does not match current boarding of '${canonical_issue}' on train '${train_slug}' (expected ${recorded_full_sha:0:10})" 1
+  fi
+
+  # Verify the merge commit maps to exactly one entry on this train (reject ambiguous shared SHAs).
+  local entry_sha="" entry_full_sha="" sha_match_count=0 all_train_shas=""
+  all_train_shas=$(jq -r '.[] | .merge_sha // empty' <<<"$train_entries_json")
+  while IFS= read -r entry_sha; do
+    [[ -n $entry_sha ]] || continue
+    if entry_full_sha=$(git -C "$train_wt" rev-parse --verify "${entry_sha}^{commit}" 2>/dev/null); then
+      if [[ $entry_full_sha == "$full_merge_sha" ]]; then
+        sha_match_count=$((sha_match_count + 1))
+      fi
+    fi
+  done <<<"$all_train_shas"
+  if ((sha_match_count != 1)); then
+    die "eject: ambiguous merge commit ${full_merge_sha:0:10} matches ${sha_match_count} boarding entries on train '${train_slug}'" 1
+  fi
+
   if ! git -C "$train_wt" revert --no-edit -m 1 "$full_merge_sha" >/dev/null 2>&1; then
     git -C "$train_wt" revert --abort >/dev/null 2>&1 || true
     die "eject: revert of ${merge_sha} conflicted on ${train_branch}; aborted cleanly" 1
@@ -298,9 +369,7 @@ locked_eject() {
   printf -v ticket_id 'D-%03d' "$seq"
 
   local orig_branch
-  orig_branch=$(jq -r --arg s "$train_slug" --arg id "$canonical_issue" '
-    (.train_issues[$s] // []) | map(select(.issue == $id)) | .[0].branch // empty
-  ' <<<"$state_json")
+  orig_branch=$(jq -r '.[0].branch // empty' <<<"$issue_entries_json")
 
   local ticket_json new_disc new_state new_epoch
   ticket_json=$(jq -n \
@@ -335,8 +404,6 @@ locked_eject() {
   # Record durable ejection_holds for all impacted merged and this concert's claimed descendants
   # (foreign-concert claims are reported separately under impacted_foreign_claimed and not falsely
   # marked as enforced by this concert).
-  local norm_canonical
-  norm_canonical=$(normalize_issue_key "$canonical_issue")
   new_state=$(jq \
     --arg id "$canonical_issue" \
     --arg norm "$norm_canonical" \

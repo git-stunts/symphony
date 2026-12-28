@@ -15,6 +15,20 @@ concert_discoveries_ref() {
   printf 'refs/symphony/concerts/%s/discoveries\n' "$1"
 }
 
+concert_pending_merge_ref() {
+  local concert_id=$1
+  local key=$2
+  local is_qual
+  is_qual=$(is_qualified_issue_id "$key")
+  if [[ $is_qual == "1" ]]; then
+    local ckey
+    ckey=$(issue_claim_key "$key")
+    printf 'refs/symphony/concerts/%s/pending-merges/%s\n' "$concert_id" "$ckey"
+    return 0
+  fi
+  printf 'refs/symphony/concerts/%s/pending-merges/%s\n' "$concert_id" "$key"
+}
+
 claim_ref() {
   local key=$1
   local is_qual

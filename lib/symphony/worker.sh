@@ -351,20 +351,153 @@ locked_merge_to_train() {
     die "merge-to-train: active train worktree ${train_wt} is not clean" 1
   fi
 
+  local before_train_sha task_tip_sha
+  before_train_sha=$(git -C "$train_wt" rev-parse --verify HEAD)
+  task_tip_sha=$(git rev-parse --verify "refs/heads/${branch}^{commit}")
+
+  local pending_ref pending_oid recovered_merge_sha=""
+  pending_ref=$(concert_pending_merge_ref "$concert_id" "$canonical_issue")
+  pending_oid=$(ref_oid "$pending_ref")
+
+  local merge_msg="symphony(${concert_id}): board ${canonical_issue} (${branch})"
+  local norm_canonical
+  norm_canonical=$(normalize_issue_key "$canonical_issue")
+
+  # If a prior merge-to-train for this exact (concert, train, issue, branch, tip) committed
+  # its merge onto the train but stopped before persisting state_ref, verify the exact merge
+  # commit against the write-ahead intent ref and finish persistence without re-merging.
+  if [[ $pending_oid != "$SYMPHONY_ZERO_OID" ]]; then
+    local pending_json="" p_cid="" p_train="" p_issue="" p_branch="" p_before="" p_tip="" p_msg=""
+    if pending_json=$(git show "${pending_ref}:payload.json" 2>/dev/null); then
+      p_cid=$(jq -r '.concert_id // empty' <<<"$pending_json")
+      p_train=$(jq -r '.train // empty' <<<"$pending_json")
+      p_issue=$(jq -r '.issue // empty' <<<"$pending_json")
+      p_branch=$(jq -r '.branch // empty' <<<"$pending_json")
+      p_before=$(jq -r '.before_train_sha // empty' <<<"$pending_json")
+      p_tip=$(jq -r '.task_tip_sha // empty' <<<"$pending_json")
+      p_msg=$(jq -r '.merge_msg // empty' <<<"$pending_json")
+      local p_norm=""
+      if [[ -n $p_issue ]]; then
+        p_norm=$(normalize_issue_key "$p_issue")
+      fi
+      if [[ $p_cid == "$concert_id" && $p_train == "$train_slug" && $p_norm == "$norm_canonical" && $p_branch == "$branch" && $p_tip == "$task_tip_sha" && -n $p_before ]]; then
+        if git -C "$train_wt" merge-base --is-ancestor "$task_tip_sha" "$before_train_sha"; then
+          local cand_list="" cand="" match_count=0 matched_sha=""
+          cand_list=$(git -C "$train_wt" rev-list --merges "${p_before}..HEAD" 2>/dev/null || true)
+          while IFS= read -r cand; do
+            [[ -n $cand ]] || continue
+            local c_p1="" c_p2="" c_p3="" c_sub="" already_recorded=""
+            c_p1=$(git -C "$train_wt" rev-parse --verify "${cand}^1" 2>/dev/null || true)
+            c_p2=$(git -C "$train_wt" rev-parse --verify "${cand}^2" 2>/dev/null || true)
+            c_p3=$(git -C "$train_wt" rev-parse --verify "${cand}^3" 2>/dev/null || true)
+            c_sub=$(git -C "$train_wt" show -s --format='%s' "$cand" 2>/dev/null || true)
+            if [[ $c_p1 == "$p_before" && $c_p2 == "$p_tip" && -z $c_p3 && $c_sub == "$p_msg" ]]; then
+              already_recorded=$(jq -r --arg s "$train_slug" --arg sha "$cand" '
+                ((.train_issues[$s] // []) | any((.merge_sha // "") == $sha))
+                or ((.ejected_tasks // []) | any((.merge_sha // "") == $sha))
+              ' <<<"$state_json")
+              if [[ $already_recorded != "true" ]]; then
+                match_count=$((match_count + 1))
+                matched_sha=$cand
+              fi
+            fi
+          done <<<"$cand_list"
+          if ((match_count == 1)); then
+            recovered_merge_sha=$matched_sha
+          fi
+        else
+          # Prior attempt stopped before git merge committed; clear stale intent and proceed.
+          git update-ref -d "$pending_ref" "$pending_oid" >/dev/null 2>&1 || true
+          pending_oid="$SYMPHONY_ZERO_OID"
+        fi
+      fi
+    fi
+  fi
+
   local frontier_before
   frontier_before=$(compute_frontier_json "$dag_container" "$state_json" "$before_claims" "$other_merged")
 
-  local merge_msg="symphony(${concert_id}): board ${canonical_issue} (${branch})"
-  if ! git -C "$train_wt" merge --no-ff --no-edit -m "$merge_msg" "$branch" >/dev/null 2>&1; then
-    git -C "$train_wt" merge --abort >/dev/null 2>&1 || true
-    printf 'git-symphony: merge conflict boarding %s (%s) onto %s\n' "$canonical_issue" "$branch" "$train_branch" >&2 || :
-    printf '  Train worktree %s was cleanly restored with git merge --abort.\n' "$train_wt" >&2 || :
-    printf '  Recovery: merge %s into %s, resolve conflicts, re-run tests, and retry merge-to-train (or park).\n' "$train_branch" "$branch" >&2 || :
-    exit 1
+  local merge_sha=""
+  if [[ -n $recovered_merge_sha ]]; then
+    merge_sha=$recovered_merge_sha
+  else
+    if git -C "$train_wt" merge-base --is-ancestor "$task_tip_sha" "$before_train_sha"; then
+      if [[ $task_tip_sha == "$before_train_sha" ]]; then
+        printf 'git-symphony: refusing no-op merge-to-train for %s: branch %s (%s) is already at train %s HEAD (%s) with no new commits\n' \
+          "$canonical_issue" "$branch" "${task_tip_sha:0:10}" "$train_branch" "${before_train_sha:0:10}" >&2 || :
+      else
+        printf 'git-symphony: refusing no-op merge-to-train for %s: branch %s (%s) is already an ancestor of train %s (%s) with no unboarded commits\n' \
+          "$canonical_issue" "$branch" "${task_tip_sha:0:10}" "$train_branch" "${before_train_sha:0:10}" >&2 || :
+      fi
+      printf '  Your claim, branch (%s), and worktree (%s) have been preserved (including any uncommitted edits).\n' "$branch" "$task_wt" >&2 || :
+      printf '  Recovery: commit your changes on %s (or if re-boarding an ejected task, restore its patch in a new commit) and retry merge-to-train.\n' "$branch" >&2 || :
+      exit 1
+    fi
+
+    # Record write-ahead boarding intent before mutating train_wt so an interruption between
+    # git merge and state_ref persistence can be cryptographically verified and completed on retry.
+    local intent_now intent_json
+    intent_now=$(symphony_now_iso)
+    intent_json=$(jq -n \
+      --arg cid "$concert_id" \
+      --arg train "$train_slug" \
+      --arg train_branch "$train_branch" \
+      --arg issue "$canonical_issue" \
+      --arg branch "$branch" \
+      --arg before "$before_train_sha" \
+      --arg tip "$task_tip_sha" \
+      --arg msg "$merge_msg" \
+      --arg now "$intent_now" \
+      '{
+        schema_version: 1,
+        concert_id: $cid,
+        train: $train,
+        train_branch: $train_branch,
+        issue: $issue,
+        branch: $branch,
+        before_train_sha: $before,
+        task_tip_sha: $tip,
+        merge_msg: $msg,
+        created_at: $now
+      }')
+    pending_oid=$(ref_write_json_cas "$pending_ref" "$intent_json" "$pending_oid" "symphony(${concert_id}): pending merge ${canonical_issue} onto ${train_branch}")
+
+    if ! git -C "$train_wt" merge --no-ff --no-edit -m "$merge_msg" "$branch" >/dev/null 2>&1; then
+      git -C "$train_wt" merge --abort >/dev/null 2>&1 || true
+      git update-ref -d "$pending_ref" "$pending_oid" >/dev/null 2>&1 || true
+      printf 'git-symphony: merge conflict boarding %s (%s) onto %s\n' "$canonical_issue" "$branch" "$train_branch" >&2 || :
+      printf '  Train worktree %s was cleanly restored with git merge --abort.\n' "$train_wt" >&2 || :
+      printf '  Recovery: merge %s into %s, resolve conflicts, re-run tests, and retry merge-to-train (or park).\n' "$train_branch" "$branch" >&2 || :
+      exit 1
+    fi
+
+    local parent1_sha parent2_sha parent3_sha
+    merge_sha=$(git -C "$train_wt" rev-parse --verify HEAD)
+    parent1_sha=$(git -C "$train_wt" rev-parse --verify "${merge_sha}^1" 2>/dev/null || true)
+    parent2_sha=$(git -C "$train_wt" rev-parse --verify "${merge_sha}^2" 2>/dev/null || true)
+    parent3_sha=$(git -C "$train_wt" rev-parse --verify "${merge_sha}^3" 2>/dev/null || true)
+    if [[ $merge_sha == "$before_train_sha" || $parent1_sha != "$before_train_sha" || $parent2_sha != "$task_tip_sha" || -n $parent3_sha ]]; then
+      if [[ $merge_sha != "$before_train_sha" ]]; then
+        local unwind_target=""
+        if [[ $parent2_sha == "$task_tip_sha" && -z $parent3_sha && -n $parent1_sha ]]; then
+          # Unwind only our merge commit onto its actual first parent so an external update
+          # (such as a concurrent forward-merge of main) is never rewound.
+          unwind_target=$parent1_sha
+        elif [[ $parent1_sha == "$before_train_sha" ]]; then
+          unwind_target=$before_train_sha
+        fi
+        if [[ -n $unwind_target ]]; then
+          if git -C "$train_wt" update-ref HEAD "$unwind_target" "$merge_sha" >/dev/null 2>&1; then
+            git -C "$train_wt" read-tree --reset -u HEAD >/dev/null 2>&1 || true
+          fi
+        fi
+      fi
+      git update-ref -d "$pending_ref" "$pending_oid" >/dev/null 2>&1 || true
+      die "merge-to-train refused for ${canonical_issue}: merge did not produce a two-parent commit (${before_train_sha:0:10}, ${task_tip_sha:0:10}); got ${merge_sha:0:10}" 1
+    fi
   fi
 
-  local merge_sha now new_state new_epoch
-  merge_sha=$(git -C "$train_wt" rev-parse HEAD)
+  local now new_state new_epoch
   now=$(symphony_now_iso)
 
   new_state=$(jq \
@@ -375,14 +508,26 @@ locked_merge_to_train() {
     --arg sha "$merge_sha" \
     --arg now "$now" \
     '
-    .epoch += 1
+    def norm_id($s):
+      ($s | tostring) as $str
+      | if ($str | contains("#")) then
+          ($str | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($str | ascii_downcase)
+        end;
+    (norm_id($id)) as $nid
+    | .epoch += 1
     | .updated_at = $now
-    | .merged_tasks = (if (.merged_tasks | index($id)) == null then .merged_tasks + [$id] else .merged_tasks end)
+    | .merged_tasks = (if ((.merged_tasks // []) | any(norm_id(.) == $nid)) then .merged_tasks else (.merged_tasks // []) + [$id] end)
     | .train_issues[$slug] = ((.train_issues[$slug] // []) + [{issue: $id, issue_num: $num, branch: $br, merge_sha: $sha, merged_at: $now}])
     ' <<<"$state_json")
 
   new_epoch=$(jq -r '.epoch' <<<"$new_state")
   ref_write_json_cas "$state_ref" "$new_state" "$state_oid" "symphony(${concert_id}): merged ${canonical_issue} to ${train_branch} epoch=${new_epoch}" >/dev/null
+  if [[ $pending_oid != "$SYMPHONY_ZERO_OID" ]]; then
+    git update-ref -d "$pending_ref" "$pending_oid" >/dev/null 2>&1 || true
+  fi
   ref_delete_cas "$cref" "$claim_oid"
 
   if [[ -n $remote ]]; then
