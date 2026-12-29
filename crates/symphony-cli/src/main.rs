@@ -6,6 +6,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use symphony_cli::commands::{concert, conductor};
 use symphony_core::metadata::{PROGRAM_NAME, version_banner};
 
 const EXIT_USAGE: u8 = 2;
@@ -24,6 +25,15 @@ Concert commands:
   refresh-dag        Atomically swap refs/symphony/concerts/<id>/dag and bump epoch
   sync               Atomically pull/push refs/symphony/* against a Git remote with CAS
   cleanup            Remove finished concert worktrees, branches, and refs
+
+Conductor & Dispatcher commands:
+  flip-train         Create stacked next train off active train; mark prior train in-flight
+  mark-landed        Mark a train as landed on main
+  eject              Cleanly revert (-m 1) a boarded merge and hold impacted downstream tasks
+  reconcile          Clear an ejection hold on an impacted task once its prerequisites are restored
+  discoveries        Read the durable FIFO discovery queue
+  discovery-add      Append a discovery ticket without parking a task
+  discovery-resolve  Resolve a discovery ticket (alias: discovery-ack)
 
 General:
   version, --version Print version
@@ -56,7 +66,20 @@ where
             ExitCode::SUCCESS
         }
         "init" | "status" | "frontier" | "resume" | "refresh-dag" | "sync" | "cleanup" => {
-            symphony_cli::commands::concert::run_command(cmd.as_str(), &rest, stdout, stderr)
+            concert::run_command(cmd.as_str(), &rest, stdout, stderr)
+        }
+        "flip-train" | "mark-landed" | "eject" | "reconcile" | "discoveries" | "discovery-add"
+        | "discovery-resolve" | "discovery-ack" => {
+            let cwd = match env::current_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{PROGRAM_NAME}: failed to read current dir: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let code = conductor::dispatch(cmd.as_str(), &rest, &cwd, stdout, stderr)
+                .unwrap_or(EXIT_USAGE);
+            ExitCode::from(code)
         }
         unknown => {
             let _ = writeln!(
