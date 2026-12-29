@@ -134,6 +134,7 @@ test_issue1_three_node_regression_probe() {
     m1=$("$SYMPHONY_BIN" merge-to-train --concert pr2 --issue x/y#1 --branch "$br_1" --json)
     sha1=$(jq -r '.merge_sha' <<<"$m1")
 
+    "$SYMPHONY_BIN" flip-train --concert pr2 >/dev/null
     c2=$("$SYMPHONY_BIN" claim-next --concert pr2 --holder w1 --json)
     wt_2=$(jq -r '.worktree' <<<"$c2")
     br_2=$(jq -r '.branch' <<<"$c2")
@@ -186,6 +187,7 @@ test_issue1_board_ab_eject_a_blocks_c_while_unrelated_proceeds() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejc1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejc1 --issue example/chain#2 --branch "$brb" >/dev/null
 
     # Eject A cleanly while B is still boarded and C is pending.
@@ -246,6 +248,7 @@ test_issue1_held_downstream_claim_cannot_board_and_survives_resume() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejh1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejh1 --issue example/chain#2 --branch "$brb" >/dev/null
 
     # Worker claims C (#3) and commits work BEFORE A is ejected.
@@ -323,6 +326,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejl1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejl1 --issue example/join#2 --branch "$brb" >/dev/null
 
     local cc wtc brc
@@ -331,6 +335,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
     wtc=$(jq -r '.worktree' <<<"$cc")
     brc=$(jq -r '.branch' <<<"$cc")
     commit_file_in_wt "$wtc" "c.txt" "C v1" "implement C"
+    "$SYMPHONY_BIN" flip-train --concert ejl1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejl1 --issue example/join#3 --branch "$brc" >/dev/null
 
     # Release X (#5) so X is still an independent open prerequisite of join D (#4).
@@ -450,6 +455,7 @@ test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_loc
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B" "B"
+    "$SYMPHONY_BIN" flip-train --concert ejcase >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue example/chain#2 --branch "$brb" >/dev/null
 
     local cc wtc brc

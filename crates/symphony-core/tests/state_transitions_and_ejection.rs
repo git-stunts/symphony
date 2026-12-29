@@ -158,7 +158,19 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
     assert_eq!(cx.selected.id, "example/join#5");
     state = cx.state;
 
-    // Claim & board B (#2) and C (#3) while X is held.
+    // Flip train a -> b before boarding Wave 1 B (#2), then b -> c before Wave 2 C (#3)
+    // to honor the anti-chain wave-boundary invariant (Issue #25).
+    state = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:03:30Z".to_owned(),
+        },
+    )
+    .expect("flip a -> b")
+    .state;
+
+    // Claim & board B (#2) on train b, then flip b -> c and board C (#3) on train c while X is held.
     let cb = plan_claim_next(
         &dag_c,
         &state,
@@ -189,6 +201,16 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
     )
     .expect("merge B");
     state = mb.state;
+
+    state = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:05:30Z".to_owned(),
+        },
+    )
+    .expect("flip b -> c")
+    .state;
 
     let cc = plan_claim_next(
         &dag_c,
@@ -246,8 +268,8 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
         &IssueId::parse("example/join#1").expect("id"),
         &sha1('b'),
     )
-    .expect_err("wrong merge_sha belongs to B");
-    assert!(bad_eject.to_string().contains("example/join#2"));
+    .expect_err("wrong merge_sha must fail validation");
+    assert!(bad_eject.to_string().contains("does not match"));
 
     let ej = apply_eject(
         &dag_c,

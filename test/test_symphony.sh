@@ -231,6 +231,9 @@ test_eject_reverts_merge_and_reports_impacted_downstream() {
     commit_file_in_wt "$wt3" "three.txt" "from three" "implement #3"
     "$SYMPHONY_BIN" merge-to-train --concert ej1 --issue 3 --branch "$br3" >/dev/null
 
+    # Flip train a -> b before boarding Wave 1 #2 (depends on #1 on train a).
+    "$SYMPHONY_BIN" flip-train --concert ej1 >/dev/null
+
     local c2 wt2 br2
     c2=$("$SYMPHONY_BIN" claim-next --concert ej1 --holder w1 --json)
     assert_jq_eq "$c2" '.issue' "example/demo#2" "claim #2"
@@ -248,7 +251,8 @@ test_eject_reverts_merge_and_reports_impacted_downstream() {
     assert_jq_eq "$ej_out" '.impacted_merged | join(",")' "example/demo#2" "impacted merged downstream"
     assert_jq_eq "$ej_out" '.impacted_claimed | join(",")' "example/demo#4" "impacted claimed downstream"
     assert_file_exists "${wt}/ej1/train-a/one.txt" "false" "one.txt reverted on train"
-    assert_file_exists "${wt}/ej1/train-a/two.txt" "true" "unrelated two.txt kept on train"
+    assert_file_exists "${wt}/ej1/train-a/three.txt" "true" "unrelated three.txt kept on train a"
+    assert_file_exists "${wt}/ej1/train-b/two.txt" "true" "two.txt kept on stacked train b"
 
     local st
     st=$("$SYMPHONY_BIN" status --concert ej1 --json)
@@ -355,6 +359,8 @@ test_init_adopt_train_with_boarded_issues() {
     wt2=$(jq -r '.worktree' <<<"$c2")
     br2=$(jq -r '.branch' <<<"$c2")
     commit_file_in_wt "$wt2" "svc.txt" "service ok" "implement #2"
+    # Flip off adopted train/b (which holds pre-boarded #1,#3) before boarding Wave 1 #2.
+    "$SYMPHONY_BIN" flip-train --concert ad1 >/dev/null
     m2=$("$SYMPHONY_BIN" merge-to-train --concert ad1 --issue 2 --branch "$br2" --json)
     assert_jq_eq "$m2" '.newly_unlocked | map(.id) | join(",")' "example/demo#4" "merge #2 unlocks #4"
 
@@ -364,6 +370,8 @@ test_init_adopt_train_with_boarded_issues() {
     wt4=$(jq -r '.worktree' <<<"$c4")
     br4=$(jq -r '.branch' <<<"$c4")
     commit_file_in_wt "$wt4" "int.txt" "integration ok" "implement #4"
+    # Flip again before boarding Wave 2 #4 (depends on #2).
+    "$SYMPHONY_BIN" flip-train --concert ad1 >/dev/null
     m4=$("$SYMPHONY_BIN" merge-to-train --concert ad1 --issue 4 --branch "$br4" --json)
     assert_jq_eq "$m4" '.frontier_remaining' "0" "DAG rolled to completion"
     assert_jq_eq "$m4" '.train_ready_to_depart' "true" "train ready to depart when DAG complete"
