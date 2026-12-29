@@ -12,8 +12,6 @@ TEST_SCRIPT_PATH="${TEST_DIR}/${TEST_BASE}"
 export TEST_SCRIPT_PATH
 # shellcheck source=lib/harness.sh
 source "${TEST_DIR}/lib/harness.sh"
-# shellcheck source=../lib/symphony/graph.sh
-source "${SYMPHONY_REPO_ROOT}/lib/symphony/graph.sh"
 
 write_chain_with_unrelated() {
   local dag_path=$1 plan_path=$2
@@ -103,18 +101,53 @@ EOF
 }
 
 test_issue1_three_node_regression_probe() {
-  local dag='{"dag":{"nodes":[{"id":"x/y#1"},{"id":"x/y#2"},{"id":"x/y#3"}],"edges":{"declared":[{"from":"x/y#1","to":"x/y#2"},{"from":"x/y#2","to":"x/y#3"}]}}}'
-  local impact
-  impact=$(compute_impacted_downstream_json "$dag" '{"merged_tasks":["x/y#1","x/y#2"]}' '[]' 'x/y#1' | jq -c '.impacted_merged')
-  assert_eq '["x/y#2"]' "$impact" "impact analysis identifies B"
+  local tmp repo1 wt1 repo2 wt2 dag
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  dag="${tmp}/probe.json"
+  setup_repo "$repo1"
+  setup_repo "$repo2"
+  printf '%s\n' '{"nodes":[{"id":"x/y#1"},{"id":"x/y#2"},{"id":"x/y#3"}],"edges":{"declared":[{"from":"x/y#1","to":"x/y#2"},{"from":"x/y#2","to":"x/y#3"}]}}' >"$dag"
 
-  local state_pending state_boarded f_pending f_boarded
-  state_pending=$(jq -cn '{merged_tasks:[], parked_tasks:{"x/y#1":{}}}')
-  state_boarded=$(jq -cn '{merged_tasks:["x/y#2"], parked_tasks:{"x/y#1":{}}}')
-  f_pending=$(compute_frontier_json "$dag" "$state_pending" '[]' '[]' | jq -c 'map(.id)')
-  f_boarded=$(compute_frontier_json "$dag" "$state_boarded" '[]' '[]' | jq -c 'map(.id)')
-  assert_eq '[]' "$f_pending" "frontier empty when A parked and B pending"
-  assert_eq '[]' "$f_boarded" "frontier empty when A parked and B still boarded"
+  (
+    cd -- "$repo1"
+    "$SYMPHONY_BIN" init --concert pr1 --dag-file "$dag" --allow-unadmitted-dag --worktrees "$wt1" >/dev/null
+    "$SYMPHONY_BIN" claim-next --concert pr1 --holder w1 >/dev/null
+    "$SYMPHONY_BIN" park --concert pr1 --issue x/y#1 --kind blocked --reason "probe A parked" >/dev/null
+    local f_pend_json f_pending
+    f_pend_json=$("$SYMPHONY_BIN" frontier --concert pr1 --json)
+    f_pending=$(jq -c 'map(.id)' <<<"$f_pend_json")
+    assert_eq '[]' "$f_pending" "frontier empty when A parked and B pending"
+  )
+
+  (
+    cd -- "$repo2"
+    "$SYMPHONY_BIN" init --concert pr2 --dag-file "$dag" --allow-unadmitted-dag --worktrees "$wt2" >/dev/null
+    local c1 wt_1 br_1 m1 sha1 c2 wt_2 br_2 ej impact f_brd_json f_boarded
+    c1=$("$SYMPHONY_BIN" claim-next --concert pr2 --holder w1 --json)
+    wt_1=$(jq -r '.worktree' <<<"$c1")
+    br_1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt_1" "a.txt" "A" "implement A"
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert pr2 --issue x/y#1 --branch "$br_1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+
+    c2=$("$SYMPHONY_BIN" claim-next --concert pr2 --holder w1 --json)
+    wt_2=$(jq -r '.worktree' <<<"$c2")
+    br_2=$(jq -r '.branch' <<<"$c2")
+    commit_file_in_wt "$wt_2" "b.txt" "B" "implement B"
+    "$SYMPHONY_BIN" merge-to-train --concert pr2 --issue x/y#2 --branch "$br_2" >/dev/null
+
+    ej=$("$SYMPHONY_BIN" eject --concert pr2 --train a --issue x/y#1 --merge-sha "$sha1" --reason "probe eject" --json)
+    impact=$(jq -c '.impacted_merged' <<<"$ej")
+    assert_eq '["x/y#2"]' "$impact" "impact analysis identifies B"
+
+    f_brd_json=$("$SYMPHONY_BIN" frontier --concert pr2 --json)
+    f_boarded=$(jq -c 'map(.id)' <<<"$f_brd_json")
+    assert_eq '[]' "$f_boarded" "frontier empty when A parked and B still boarded"
+  )
 }
 
 test_issue1_board_ab_eject_a_blocks_c_while_unrelated_proceeds() {

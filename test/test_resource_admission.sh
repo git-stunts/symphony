@@ -12,8 +12,6 @@ TEST_SCRIPT_PATH="${TEST_DIR}/${TEST_BASE}"
 export TEST_SCRIPT_PATH
 # shellcheck source=lib/harness.sh
 source "${TEST_DIR}/lib/harness.sh"
-# shellcheck source=../lib/symphony/graph.sh
-source "${SYMPHONY_REPO_ROOT}/lib/symphony/graph.sh"
 
 # Writes a real Taskalisk dag.json (strictly matching taskalisk.dag v1.0.0 — NO holds/meters)
 # and a companion Taskalisk plan NDJSON stream (with holds, meters, status_blocked, lifecycle_finding).
@@ -78,10 +76,28 @@ EOF
 }
 
 test_issue3_minimal_probe_exclusive_hold() {
-  local dag='{"dag":{"nodes":[{"id":"x/y#1","holds":["device/gpu"]},{"id":"x/y#2","holds":["device/gpu"]}],"edges":{"declared":[]}}}'
-  local out
-  out=$(compute_frontier_json "$dag" '{}' '[{"issue":"x/y#1","issue_num":1}]' '[]' | jq -c 'map(.id)')
-  assert_eq '[]' "$out" "exclusive device/gpu hold excludes conflicting task"
+  local tmp repo wt dag
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/hold-dag.json"
+  setup_repo "$repo"
+  printf '%s\n' '{"nodes":[{"id":"x/y#1","holds":["device/gpu"]},{"id":"x/y#2","holds":["device/gpu"]}],"edges":{"declared":[]}}' >"$dag"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert holdprobe --dag-file "$dag" --allow-unadmitted-dag --worktrees "$wt" >/dev/null
+    local blob tree commit
+    blob=$(printf '{"issue":"x/y#1","issue_num":1,"concert_id":"holdprobe"}\n' | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    commit=$(git commit-tree "$tree" -m "claim x/y#1")
+    git update-ref "refs/symphony/claims/q/x/y/1" "$commit"
+
+    local f_json out
+    f_json=$("$SYMPHONY_BIN" frontier --concert holdprobe --json)
+    out=$(jq -c 'map(.id)' <<<"$f_json")
+    assert_eq '[]' "$out" "exclusive device/gpu hold excludes conflicting task"
+  )
 }
 
 test_issue3_live_taskalisk_planner_holds_subtree_meter_dispatch_holds_and_release() {
@@ -297,37 +313,69 @@ test_issue3_saved_dag_missing_admission_refusal_and_host_scope_holds() {
   )
 
   # 4. Cross-repo host/ namespace conflicts globally while repo-local holds stay scoped to their repo.
-  local dag_host='{"dag":{"nodes":[{"id":"x/one#1","holds":["host/gpu","device/local"]},{"id":"x/two#1","holds":["host/gpu/0"]},{"id":"x/two#2","holds":["device/local"]}],"edges":{"declared":[]}}}'
-  local out_host
-  out_host=$(compute_frontier_json "$dag_host" '{}' '[{"issue":"x/one#1","issue_num":1}]' '[]' | jq -c 'map(.id)')
-  assert_eq '["x/two#2"]' "$out_host" "host/gpu conflicts across repos while repo-local device/local does not"
+  local repo_host="${tmp}/repo-host" wt_host="${tmp}/wt-host" dag_host="${tmp}/dag-host.json"
+  setup_repo "$repo_host"
+  printf '%s\n' '{"nodes":[{"id":"x/one#1","holds":["host/gpu","device/local"]},{"id":"x/two#1","holds":["host/gpu/0"]},{"id":"x/two#2","holds":["device/local"]}],"edges":{"declared":[]}}' >"$dag_host"
+  (
+    cd -- "$repo_host"
+    "$SYMPHONY_BIN" init --concert hostprobe --dag-file "$dag_host" --repo "x/two" --allow-unadmitted-dag --worktrees "$wt_host" >/dev/null
+    local hblob htree hcommit f_host out_host
+    hblob=$(printf '{"issue":"x/one#1","issue_num":1,"concert_id":"other"}\n' | git hash-object -w --stdin)
+    htree=$(printf '100644 blob %s\tpayload.json\n' "$hblob" | git mktree)
+    hcommit=$(git commit-tree "$htree" -m "claim x/one#1")
+    git update-ref "refs/symphony/claims/q/x/one/1" "$hcommit"
+
+    f_host=$("$SYMPHONY_BIN" frontier --concert hostprobe --json)
+    out_host=$(jq -c 'map(.id)' <<<"$f_host")
+    assert_eq '["x/two#2"]' "$out_host" "host/gpu conflicts across repos while repo-local device/local does not"
+  )
 }
 
 test_issue3_edge_cases_status_admission_missing_hash_duplicate_meters_and_refresh_union() {
-  local tmp repo wt dag plan no_hash_plan
+  local tmp repo wt dag plan no_hash_plan repo_dup wt_dup dup_dag repo_union wt_union union_dag
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
   wt="${tmp}/wt"
   dag="${tmp}/dag.json"
   plan="${tmp}/plan.jsonl"
   no_hash_plan="${tmp}/no-hash-plan.jsonl"
+  repo_dup="${tmp}/repo-dup"
+  wt_dup="${tmp}/wt-dup"
+  dup_dag="${tmp}/dup-dag.json"
+  repo_union="${tmp}/repo-union"
+  wt_union="${tmp}/wt-union"
+  union_dag="${tmp}/union-dag.json"
   setup_repo "$repo"
+  setup_repo "$repo_dup"
+  setup_repo "$repo_union"
   write_resource_scenario "$dag" "$plan"
 
   # 1. Duplicate meter names ["gpu", "gpu"] MUST sum to 2 slots and be withheld at capacity 1!
-  local dup_dag='{"dag":{"nodes":[{"id":"x/y#1","holds":[],"meters":["gpu","gpu"]}],"edges":{"declared":[]}},"admission":{"complete":true,"sem_capacities":{"gpu":1},"nodes":{},"dispatch_holds":{}}}'
-  local dup_det
-  dup_det=$(compute_frontier_details_json "$dup_dag" '{}' '[]' '[]')
-  assert_jq_eq "$dup_det" '.eligible | length' "0" "duplicate meter [gpu, gpu] exceeds capacity 1"
-  assert_jq_eq "$dup_det" '.withheld[0].reasons[0]' "meter gpu capacity exceeded (used 0 + need 2 > capacity 1)" "duplicate meter slots summed"
+  printf '%s\n' '{"nodes":[{"id":"x/y#1","holds":[],"meters":["gpu","gpu"]}],"edges":{"declared":[]}}' >"$dup_dag"
+  (
+    cd -- "$repo_dup"
+    "$SYMPHONY_BIN" init --concert dup1 --dag-file "$dup_dag" --sem-capacity "gpu=1" --allow-unadmitted-dag --worktrees "$wt_dup" >/dev/null
+    local dup_det
+    dup_det=$("$SYMPHONY_BIN" status --concert dup1 --json)
+    assert_jq_eq "$dup_det" '.frontier | length' "0" "duplicate meter [gpu, gpu] exceeds capacity 1"
+    assert_jq_eq "$dup_det" '.withheld[0].reasons[0]' "meter gpu capacity exceeded (used 0 + need 2 > capacity 1)" "duplicate meter slots summed"
+  )
 
   # 2. Active claim retains UNION of snapshot+refreshed holds and MAX per-meter slots after refresh-dag!
-  local union_dag='{"dag":{"nodes":[{"id":"x/y#1","holds":["device/new"],"meters":[{"name":"gpu","slots":2}]},{"id":"x/y#2","holds":["device/old"]},{"id":"x/y#3","holds":["device/new"]},{"id":"x/y#4","meters":[{"name":"gpu","slots":1}]}],"edges":{"declared":[]}},"admission":{"complete":true,"sem_capacities":{"gpu":2},"nodes":{},"dispatch_holds":{}}}'
-  local active_claim='[{"issue":"x/y#1","issue_num":1,"holds":["device/old"],"meters":[{"name":"gpu","slots":1}]}]'
-  local union_det
-  union_det=$(compute_frontier_details_json "$union_dag" '{}' "$active_claim" '[]')
-  assert_jq_eq "$union_det" '.eligible | length' "0" "both old snapshot hold, newly added hold, and max meter slots enforced"
-  assert_jq_eq "$union_det" '.withheld | map(.id) | sort | join(",")' "x/y#2,x/y#3,x/y#4" "all three conflicting tasks withheld"
+  printf '%s\n' '{"nodes":[{"id":"x/y#1","holds":["device/new"],"meters":[{"name":"gpu","slots":2}]},{"id":"x/y#2","holds":["device/old"]},{"id":"x/y#3","holds":["device/new"]},{"id":"x/y#4","meters":[{"name":"gpu","slots":1}]}],"edges":{"declared":[]}}' >"$union_dag"
+  (
+    cd -- "$repo_union"
+    "$SYMPHONY_BIN" init --concert union1 --dag-file "$union_dag" --sem-capacity "gpu=2" --allow-unadmitted-dag --worktrees "$wt_union" >/dev/null
+    local ublob utree ucommit union_det
+    ublob=$(printf '{"issue":"x/y#1","issue_num":1,"concert_id":"union1","holds":["device/old"],"meters":[{"name":"gpu","slots":1}]}\n' | git hash-object -w --stdin)
+    utree=$(printf '100644 blob %s\tpayload.json\n' "$ublob" | git mktree)
+    ucommit=$(git commit-tree "$utree" -m "snapshot claim x/y#1")
+    git update-ref "refs/symphony/claims/q/x/y/1" "$ucommit"
+
+    union_det=$("$SYMPHONY_BIN" status --concert union1 --json)
+    assert_jq_eq "$union_det" '.frontier | length' "0" "both old snapshot hold, newly added hold, and max meter slots enforced"
+    assert_jq_eq "$union_det" '.withheld | map(.id) | sort | join(",")' "x/y#2,x/y#3,x/y#4" "all three conflicting tasks withheld"
+  )
 
   (
     cd -- "$repo"

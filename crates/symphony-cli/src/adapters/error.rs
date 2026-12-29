@@ -177,7 +177,7 @@ impl fmt::Display for GitError {
                 detail,
             } => write!(
                 f,
-                "atomic cas update failed for {reference} (expected {expected_oid}): {}",
+                "atomic CAS update failed for {reference} (expected {expected_oid}): {}",
                 detail.trim()
             ),
             Self::RemoteCasConflict {
