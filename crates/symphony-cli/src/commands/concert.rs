@@ -17,12 +17,14 @@ use symphony_core::graph::{
 };
 use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
-use symphony_core::model::identifiers::{normalize_issue_key, parse_semaphore_capacity};
+use symphony_core::model::identifiers::{
+    normalize_issue_key, parse_max_in_flight_trains, parse_semaphore_capacity,
+};
 use symphony_core::model::{
-    ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, DagAdmission, DagContainer,
-    DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold,
-    IssueSelector, Oid, RepoSlug, ReviewPolicy, TaskaliskDag, TrainInfo, TrainIssueRecord,
-    TrainLimits, TrainReviewRecord, TrainReviewStatus, TrainSlug,
+    ClaimPayload, ConcertId, ConcertState, DEFAULT_MAX_IN_FLIGHT_TRAINS, DEFAULT_TRAIN_MAX_ISSUES,
+    DagAdmission, DagContainer, DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket,
+    EjectedTaskRecord, EjectionHold, IssueSelector, Oid, RepoSlug, ReviewPolicy, TaskaliskDag,
+    TrainInfo, TrainIssueRecord, TrainLimits, TrainReviewRecord, TrainReviewStatus, TrainSlug,
 };
 use symphony_core::state::compute_train_review_status;
 use symphony_core::state::concert::{
@@ -41,7 +43,8 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--verify-cmd <cmd>] [--remote <name>]
+                         [--max-in-flight-trains <n>] [--adopt-train <branch>] [--boarded <csv>]
+                         [--verify-cmd <cmd>] [--remote <name>]
                          [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>]
                          [--require-review <reviewer>]... [--no-review-gate] [--json]
 ";
@@ -520,6 +523,7 @@ struct RawInitOpts {
     worktrees_dir: Option<String>,
     base_branch: Option<String>,
     train_slug_raw: Option<String>,
+    max_in_flight_trains: Option<u64>,
     remote: Option<String>,
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
@@ -562,6 +566,10 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
             }
             "--base" => raw.base_branch = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--train" => raw.train_slug_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--max-in-flight-trains" => {
+                let val = next_opt_value(arg, args, &mut idx)?;
+                raw.max_in_flight_trains = Some(parse_max_in_flight_trains(val)?);
+            }
             "--remote" => raw.remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--adopt-train" => {
                 raw.adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
@@ -627,6 +635,7 @@ fn finalize_init_args(raw: RawInitOpts) -> Result<InitArgs, CmdError> {
         raw.train_max_issues_raw.as_deref(),
         raw.train_max_files_raw.as_deref(),
         raw.train_max_lines_raw.as_deref(),
+        raw.max_in_flight_trains,
     )?;
     let review_policy = resolve_init_review_policy(raw.no_review_gate, raw.required_reviewers)?;
 
@@ -673,6 +682,7 @@ fn resolve_init_train_limits(
     max_issues_raw: Option<&str>,
     max_files_raw: Option<&str>,
     max_lines_raw: Option<&str>,
+    max_in_flight_trains: Option<u64>,
 ) -> Result<TrainLimits, CmdError> {
     let max_issues = match max_issues_raw {
         Some(raw) => parse_positive_train_limit("--train-max-issues", raw)?,
@@ -690,7 +700,9 @@ fn resolve_init_train_limits(
     let max_lines = max_lines_raw
         .map(|raw| parse_positive_train_limit("--train-max-lines", raw))
         .transpose()?;
-    Ok(TrainLimits::new(max_issues, max_files, max_lines)?)
+    let limits = TrainLimits::new(max_issues, max_files, max_lines)?;
+    Ok(limits
+        .with_max_in_flight_trains(max_in_flight_trains.unwrap_or(DEFAULT_MAX_IN_FLIGHT_TRAINS))?)
 }
 
 struct InitRollbackGuard<'a> {

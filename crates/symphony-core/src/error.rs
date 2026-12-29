@@ -65,6 +65,11 @@ pub enum UsageError {
         /// The raw rejected capacity argument.
         value: String,
     },
+    /// Invalid `--max-in-flight-trains` specification.
+    InvalidMaxInFlightTrains {
+        /// The raw rejected limit argument.
+        value: String,
+    },
     /// Invalid train boarding limit value (`--train-max-issues`, `--train-max-files`,
     /// `--train-max-lines`, or `--train-max`).
     InvalidTrainLimit {
@@ -155,6 +160,10 @@ impl fmt::Display for UsageError {
             Self::InvalidSemaphoreCapacity { value } => write!(
                 f,
                 "invalid --sem-capacity: {value} (expected <name>=<positive-int>)"
+            ),
+            Self::InvalidMaxInFlightTrains { value } => write!(
+                f,
+                "invalid --max-in-flight-trains: {value} (expected positive integer >= 1)"
             ),
             Self::InvalidTrainLimit { flag, value } => {
                 write!(f, "invalid {flag}: {value} (expected positive integer)")
@@ -323,6 +332,15 @@ pub enum DomainError {
         slug: String,
         /// Sorted canonical identifiers of held boarded issues on the departing train.
         held_issues: Vec<String>,
+    },
+    /// Active train cannot depart because unlanded in-flight trains reached the configured cap.
+    MaxInFlightTrainsReached {
+        /// Concert identifier.
+        concert_id: String,
+        /// Configured `train_limits.max_in_flight_trains` backpressure limit.
+        max_in_flight_trains: u64,
+        /// Slugs of currently unlanded in-flight trains blocking departure.
+        in_flight_trains: Vec<String>,
     },
     /// Train slug is already marked landed.
     TrainAlreadyLanded {
@@ -506,6 +524,7 @@ impl fmt::Display for DomainError {
             | Self::ReviewShaMismatch { .. }
             | Self::TrainCommitsNotLanded { .. }
             | Self::ReviewGateFailed(_)
+            | Self::MaxInFlightTrainsReached { .. }
             | Self::VerifyTipMismatch { .. } => self.fmt_train_and_review(f),
         }
     }
@@ -525,6 +544,16 @@ impl DomainError {
                 f,
                 "init: duplicate --boarded merge SHA '{}' across multiple issues",
                 short_sha(merge_sha)
+            ),
+            Self::MaxInFlightTrainsReached {
+                concert_id,
+                max_in_flight_trains,
+                in_flight_trains,
+            } => write!(
+                f,
+                "flip-train: refusing to depart in concert '{concert_id}': {} in-flight train(s) reached max_in_flight_trains ({max_in_flight_trains}); unlanded train(s): {} (run 'git symphony mark-landed' first)",
+                in_flight_trains.len(),
+                in_flight_trains.join(", ")
             ),
             Self::TrainLimitExceeded { .. } => fmt_train_limit_exceeded(self, f),
             Self::InvalidReviewVerdict { value } => write!(

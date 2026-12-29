@@ -106,7 +106,7 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
     state_after=$(git rev-parse refs/symphony/concerts/rev2/state)
     assert_eq "$state_before" "$state_after" "refusals must not mutate concert state"
 
-    # Flip train a -> b, merge train a into main, remove train a branch ref -> missing branch fails closed with exit 1.
+    # Flip train a -> b, merge train/rev2/a into main (for mark-landed ancestry), then delete branch ref.
     "$SYMPHONY_BIN" flip-train --concert rev2 >/dev/null
     git merge --no-ff -m "land train a" train/rev2/a >/dev/null
     git worktree remove --force "$train_wt"

@@ -13,7 +13,11 @@ use crate::model::review::{
 /// Default hard maximum number of issues boarded per integration train.
 pub const DEFAULT_TRAIN_MAX_ISSUES: u64 = 5;
 
-/// Persisted per-concert hard boarding limits for integration trains.
+/// Default maximum number of unlanded in-flight trains allowed before `flip-train` backpressure
+/// refuses departure.
+pub const DEFAULT_MAX_IN_FLIGHT_TRAINS: u64 = 1;
+
+/// Persisted per-concert train limits (`state.train_limits`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrainLimits {
     /// Hard maximum number of issues allowed on a single train (positive integer; default `5`).
@@ -23,6 +27,9 @@ pub struct TrainLimits {
     /// Optional hard maximum cumulative changed lines (additions + deletions) relative to
     /// `active_train.base_ref`.
     pub max_lines: Option<u64>,
+    /// Maximum number of unlanded trains allowed in `in_flight_trains` before `flip-train`
+    /// refuses departure (positive integer; default `1`).
+    pub max_in_flight_trains: u64,
 }
 
 impl Default for TrainLimits {
@@ -31,12 +38,16 @@ impl Default for TrainLimits {
             max_issues: DEFAULT_TRAIN_MAX_ISSUES,
             max_files: None,
             max_lines: None,
+            max_in_flight_trains: DEFAULT_MAX_IN_FLIGHT_TRAINS,
         }
     }
 }
 
 impl TrainLimits {
     /// Constructs validated [`TrainLimits`], rejecting zero values for any configured cap.
+    ///
+    /// Sets `max_in_flight_trains` to [`DEFAULT_MAX_IN_FLIGHT_TRAINS`] (`1`); chain
+    /// [`Self::with_max_in_flight_trains`] to configure a custom backpressure limit.
     ///
     /// # Errors
     ///
@@ -68,7 +79,36 @@ impl TrainLimits {
             max_issues,
             max_files,
             max_lines,
+            max_in_flight_trains: DEFAULT_MAX_IN_FLIGHT_TRAINS,
         })
+    }
+
+    /// Configures a validated `max_in_flight_trains` backpressure limit (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidMaxInFlightTrains`] if `max_in_flight_trains == 0`.
+    pub fn with_max_in_flight_trains(self, max_in_flight_trains: u64) -> Result<Self, UsageError> {
+        if max_in_flight_trains == 0 {
+            return Err(UsageError::InvalidMaxInFlightTrains {
+                value: "0".to_owned(),
+            });
+        }
+        Ok(Self {
+            max_in_flight_trains,
+            ..self
+        })
+    }
+
+    /// Validates all configured limit fields are non-zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidTrainLimit`] or [`UsageError::InvalidMaxInFlightTrains`] if
+    /// any field is `0`.
+    pub fn validate(self) -> Result<Self, UsageError> {
+        let base = Self::new(self.max_issues, self.max_files, self.max_lines)?;
+        base.with_max_in_flight_trains(self.max_in_flight_trains)
     }
 
     /// Applies an optional CLI `--train-max` override that may only tighten (never loosen or
@@ -107,6 +147,8 @@ impl TrainLimits {
         let max_issues = opt_u64(obj, "max_issues")?.unwrap_or(DEFAULT_TRAIN_MAX_ISSUES);
         let max_files = opt_u64(obj, "max_files")?;
         let max_lines = opt_u64(obj, "max_lines")?;
+        let max_in_flight_trains =
+            opt_u64(obj, "max_in_flight_trains")?.unwrap_or(DEFAULT_MAX_IN_FLIGHT_TRAINS);
         if max_issues == 0 {
             return Err(UsageError::InvalidPayload {
                 detail: "field 'train_limits.max_issues' must be a positive integer".to_owned(),
@@ -124,10 +166,17 @@ impl TrainLimits {
                     .to_owned(),
             });
         }
+        if max_in_flight_trains == 0 {
+            return Err(UsageError::InvalidPayload {
+                detail: "field 'train_limits.max_in_flight_trains' must be a positive integer"
+                    .to_owned(),
+            });
+        }
         Ok(Self {
             max_issues,
             max_files,
             max_lines,
+            max_in_flight_trains,
         })
     }
 
@@ -142,6 +191,10 @@ impl TrainLimits {
         map.insert(
             "max_lines".to_owned(),
             self.max_lines.map_or(JsonValue::Null, JsonValue::from),
+        );
+        map.insert(
+            "max_in_flight_trains".to_owned(),
+            JsonValue::from(self.max_in_flight_trains),
         );
         JsonValue::Object(map)
     }
@@ -686,9 +739,9 @@ impl ConcertState {
         })
     }
 
-    /// Returns the effective hard train limits for this concert, falling back to
-    /// [`TrainLimits::default`] (`max_issues: 5`, `max_files: None`, `max_lines: None`) for
-    /// legacy concert states without a persisted `train_limits` object.
+    /// Returns the effective train limits for this concert, falling back to
+    /// [`TrainLimits::default`] (`max_issues: 5`, `max_files: None`, `max_lines: None`,
+    /// `max_in_flight_trains: 1`) for legacy concert states without a persisted `train_limits`.
     pub fn effective_train_limits(&self) -> TrainLimits {
         self.train_limits.unwrap_or_default()
     }
@@ -700,6 +753,11 @@ impl ConcertState {
         self.review_policy.clone().unwrap_or_default()
     }
 
+    /// Returns the configured maximum number of unlanded in-flight trains before `flip-train`
+    /// backpressure refuses departure (defaults to `1` for legacy concert states).
+    pub fn max_in_flight_trains(&self) -> usize {
+        usize::try_from(self.effective_train_limits().max_in_flight_trains).unwrap_or(usize::MAX)
+    }
     /// Serializes this [`ConcertState`] into a wire-compatible [`JsonValue`].
     #[allow(
         clippy::too_many_lines,

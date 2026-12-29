@@ -745,6 +745,35 @@ pub fn parse_semaphore_capacity(raw: &str) -> Result<(String, u64), UsageError> 
     Ok((name.to_owned(), cap))
 }
 
+/// Parses a `--max-in-flight-trains <positive-int>` CLI argument.
+///
+/// # Errors
+///
+/// Returns [`UsageError::InvalidMaxInFlightTrains`] if `raw` is not a positive base-10 integer
+/// (`>= 1`, without leading zeros or signs).
+pub fn parse_max_in_flight_trains(raw: &str) -> Result<u64, UsageError> {
+    if raw.is_empty()
+        || raw.len() > 9
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(UsageError::InvalidMaxInFlightTrains {
+            value: raw.to_owned(),
+        });
+    }
+    let val = raw
+        .parse::<u64>()
+        .map_err(|_| UsageError::InvalidMaxInFlightTrains {
+            value: raw.to_owned(),
+        })?;
+    if val == 0 {
+        return Err(UsageError::InvalidMaxInFlightTrains {
+            value: raw.to_owned(),
+        });
+    }
+    Ok(val)
+}
+
 fn is_valid_id_token(raw: &str, max_len: usize) -> bool {
     if raw.is_empty() || raw.len() > max_len {
         return false;

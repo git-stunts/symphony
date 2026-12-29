@@ -484,6 +484,12 @@ fn apply_flip_train_allows_hold_on_claimed_unboarded_task_or_other_train_only() 
     // Also verify a hold on an in-flight train's boarded issue does not block active train b
     // when train b itself has a clean boarded issue.
     let mut state_b = flipped.state;
+    state_b.train_limits = Some(
+        state_b
+            .effective_train_limits()
+            .with_max_in_flight_trains(2)
+            .expect("cap 2"),
+    );
     state_b.train_issues.insert(
         "b".to_owned(),
         vec![TrainIssueRecord {

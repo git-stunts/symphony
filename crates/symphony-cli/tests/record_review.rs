@@ -732,7 +732,7 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     );
 
     // 5. Missing train branch ref -> fail closed with exit 1!
-    // Flip a -> b and merge train/ref1/a to main so mark-landed (#13) can verify ancestry later,
+    // Flip a -> b, merge train/ref1/a to main so mark-landed (#13) can verify ancestry later,
     // then delete train/ref1/a's branch ref cleanly.
     assert_eq!(
         run_cli(&repo, &["flip-train", "--concert", "ref1"])

@@ -15,12 +15,13 @@ use symphony_core::error::{CoreError, DomainError, ExitCode};
 use symphony_core::graph::{AdmissionPolicy, build_admission_from_dag_only};
 use symphony_core::json::parse_json;
 use symphony_core::model::{
-    ConcertId, ConcertState, Oid, ReviewPolicy, ReviewVerdict, TaskaliskDag, TrainIssueRecord,
-    TrainLimits, TrainReviewRecord, TrainSlug,
+    ConcertId, ConcertState, IssueSelector, Oid, ReviewPolicy, ReviewVerdict, TaskaliskDag,
+    TrainIssueRecord, TrainLimits, TrainReviewRecord, TrainSlug,
 };
 use symphony_core::state::{
-    FlipTrainInput, InitInput, MarkLandedInput, RecordReviewInput, apply_flip_train,
-    apply_mark_landed, apply_record_review, compute_train_review_status, init_concert,
+    BoardedIssueSpec, FlipTrainInput, InitInput, MarkLandedInput, RecordReviewInput,
+    apply_flip_train, apply_mark_landed, apply_record_review, compute_train_review_status,
+    init_concert,
 };
 
 const SIMPLE_DAG_JSON: &str = r#"{
@@ -61,7 +62,10 @@ fn init_sample_state() -> ConcertState {
             train_branch: "train/rev1/a".to_owned(),
             train_worktree: "/tmp/wt/rev1/train-a".to_owned(),
             adopted_train: false,
-            boarded: Vec::new(),
+            boarded: vec![BoardedIssueSpec {
+                selector: IssueSelector::parse("example/review#1").expect("selector"),
+                merge_sha: Some(sha1('0')),
+            }],
             dag_source_kind: "dag-file".to_owned(),
             receipt: None,
             dag,

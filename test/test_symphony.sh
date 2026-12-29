@@ -1378,6 +1378,133 @@ test_issue13_mark_landed_verifies_base_ancestry() {
   )
 }
 
+test_issue26_max_in_flight_trains_backpressure() {
+  local tmp repo1 wt1 repo2 wt2 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo1"
+  setup_repo "$repo2"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # 1. Invalid --max-in-flight-trains values fail closed with exit 2; default cap 1 refuses 2nd flip until mark-landed.
+  (
+    cd -- "$repo1"
+    local bad rc_bad
+    for bad in 0 -1 abc 01; do
+      rc_bad=0
+      if "$SYMPHONY_BIN" init --concert bpbad --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --max-in-flight-trains "$bad" >/dev/null 2>&1; then
+        rc_bad=0
+      else
+        rc_bad=$?
+      fi
+      assert_eq "2" "$rc_bad" "init --max-in-flight-trains ${bad} must exit 2"
+    done
+
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert bp1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --no-review-gate --json)
+    assert_jq_eq "$init_out" '.train_limits.max_in_flight_trains' "1" "default max_in_flight_trains is 1"
+
+    local c1 wt_c1 br_c1 c3 wt_c3 br_c3
+    c1=$("$SYMPHONY_BIN" claim-next --concert bp1 --holder w1 --json)
+    wt_c1=$(jq -r '.worktree' <<<"$c1")
+    br_c1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt_c1" "a.txt" "task 1" "implement #1"
+    "$SYMPHONY_BIN" merge-to-train --concert bp1 --issue 1 --branch "$br_c1" >/dev/null
+    "$SYMPHONY_BIN" flip-train --concert bp1 >/dev/null
+
+    c3=$("$SYMPHONY_BIN" claim-next --concert bp1 --holder w2 --json)
+    wt_c3=$(jq -r '.worktree' <<<"$c3")
+    br_c3=$(jq -r '.branch' <<<"$c3")
+    commit_file_in_wt "$wt_c3" "c.txt" "task 3" "implement #3"
+    "$SYMPHONY_BIN" merge-to-train --concert bp1 --issue 3 --branch "$br_c3" >/dev/null
+
+    local br_before wt_before state_before st_before epoch_before
+    br_before=$(git branch --list --format='%(refname:short) %(objectname)')
+    wt_before=$(git worktree list --porcelain)
+    state_before=$(git rev-parse refs/symphony/concerts/bp1/state)
+    st_before=$("$SYMPHONY_BIN" status --concert bp1 --json)
+    epoch_before=$(jq -r '.epoch' <<<"$st_before")
+
+    local rc_cap=0 err_cap=""
+    if err_cap=$("$SYMPHONY_BIN" flip-train --concert bp1 2>&1 >/dev/null); then
+      rc_cap=0
+    else
+      rc_cap=$?
+    fi
+    local br_after wt_after state_after st_after epoch_after
+    br_after=$(git branch --list --format='%(refname:short) %(objectname)')
+    wt_after=$(git worktree list --porcelain)
+    state_after=$(git rev-parse refs/symphony/concerts/bp1/state)
+    st_after=$("$SYMPHONY_BIN" status --concert bp1 --json)
+    epoch_after=$(jq -r '.epoch' <<<"$st_after")
+
+    assert_eq "1" "$rc_cap" "second flip-train at cap 1 must exit 1"
+    assert_contains "$err_cap" "max_in_flight_trains (1)" "error cites cap 1"
+    assert_contains "$err_cap" "unlanded train(s): a" "error names unlanded train a"
+    assert_eq "$br_before" "$br_after" "branches unchanged after backpressure refusal"
+    assert_eq "$wt_before" "$wt_after" "worktrees unchanged after backpressure refusal"
+    assert_eq "$state_before" "$state_after" "state ref unchanged after backpressure refusal"
+    assert_eq "$epoch_before" "$epoch_after" "epoch unchanged after backpressure refusal"
+
+    git merge --no-ff -m "land train a" train/bp1/a >/dev/null
+    "$SYMPHONY_BIN" mark-landed --concert bp1 --train a >/dev/null
+
+    local flip_c
+    flip_c=$("$SYMPHONY_BIN" flip-train --concert bp1 --json)
+    assert_jq_eq "$flip_c" '.active_train.slug' "c" "flip-train b -> c succeeds after landing a"
+  )
+
+  # 2. Custom --max-in-flight-trains 2 allows two unlanded trains and refuses the third naming both.
+  (
+    cd -- "$repo2"
+    local init2
+    init2=$("$SYMPHONY_BIN" init --concert bp2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --max-in-flight-trains 2 --no-review-gate --json)
+    assert_jq_eq "$init2" '.train_limits.max_in_flight_trains' "2" "custom max_in_flight_trains persisted"
+
+    local c1 w1 b1 c3 w3 b3 c2 w2 b2
+    c1=$("$SYMPHONY_BIN" claim-next --concert bp2 --holder w1 --json)
+    w1=$(jq -r '.worktree' <<<"$c1")
+    b1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$w1" "f1.txt" "1" "implement #1"
+    "$SYMPHONY_BIN" merge-to-train --concert bp2 --issue 1 --branch "$b1" >/dev/null
+    "$SYMPHONY_BIN" flip-train --concert bp2 >/dev/null
+
+    c3=$("$SYMPHONY_BIN" claim-next --concert bp2 --holder w2 --json)
+    w3=$(jq -r '.worktree' <<<"$c3")
+    b3=$(jq -r '.branch' <<<"$c3")
+    commit_file_in_wt "$w3" "f3.txt" "3" "implement #3"
+    "$SYMPHONY_BIN" merge-to-train --concert bp2 --issue 3 --branch "$b3" >/dev/null
+    "$SYMPHONY_BIN" flip-train --concert bp2 >/dev/null
+
+    c2=$("$SYMPHONY_BIN" claim-next --concert bp2 --holder w1 --json)
+    w2=$(jq -r '.worktree' <<<"$c2")
+    b2=$(jq -r '.branch' <<<"$c2")
+    commit_file_in_wt "$w2" "f2.txt" "2" "implement #2"
+    "$SYMPHONY_BIN" merge-to-train --concert bp2 --issue 2 --branch "$b2" >/dev/null
+
+    local rc_cap2=0 err_cap2=""
+    if err_cap2=$("$SYMPHONY_BIN" flip-train --concert bp2 2>&1 >/dev/null); then
+      rc_cap2=0
+    else
+      rc_cap2=$?
+    fi
+    assert_eq "1" "$rc_cap2" "third flip-train at cap 2 must exit 1"
+    assert_contains "$err_cap2" "unlanded train(s): a, b" "error names both unlanded trains a and b"
+
+    git merge --no-ff -m "land train a" train/bp2/a >/dev/null
+    "$SYMPHONY_BIN" mark-landed --concert bp2 --train a >/dev/null
+    local flip_d
+    flip_d=$("$SYMPHONY_BIN" flip-train --concert bp2 --json)
+    assert_jq_eq "$flip_d" '.active_train.slug' "d" "flip-train c -> d succeeds once in_flight < 2"
+  )
+}
+
 test_issue14_verify_cmd_pre_boarding_gate() {
   local tmp repo wt dag plan
   tmp=$(make_temp_dir)
@@ -1467,5 +1594,6 @@ run_test test_issue9_init_rollback_never_deletes_adopted_train_branch_or_worktre
 run_test test_issue9_init_worktree_failure_rolls_back_created_refs_and_preserves_existing_path
 run_test test_issue13_mark_landed_verifies_base_ancestry
 run_test test_issue14_verify_cmd_pre_boarding_gate
+run_test test_issue26_max_in_flight_trains_backpressure
 
 finish_suite "test_symphony.sh"
