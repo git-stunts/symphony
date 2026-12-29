@@ -13,8 +13,10 @@ pub use concert::{
 };
 pub use conductor::{
     EjectInput, EjectTransition, FlipTrainInput, FlipTrainTransition, MarkLandedInput,
-    MarkLandedTransition, ReconcileInput, ReconcileTransition, apply_eject, apply_flip_train,
-    apply_mark_landed, apply_reconcile, validate_eject_boarding,
+    MarkLandedTransition, ReconcileInput, ReconcileTransition, RecordReviewInput,
+    RecordReviewTransition, apply_eject, apply_flip_train, apply_mark_landed, apply_reconcile,
+    apply_record_review, compute_train_review_status, find_reviewable_train,
+    validate_eject_boarding,
 };
 pub use discovery::{
     DiscoveryAddInput, DiscoveryAddTransition, DiscoveryFilter, DiscoveryResolveInput,

@@ -282,6 +282,20 @@ pub enum DomainError {
         /// Duplicate commit OID.
         merge_sha: String,
     },
+    /// Invalid review verdict supplied to `record-review`.
+    InvalidReviewVerdict {
+        /// The rejected verdict string.
+        value: String,
+    },
+    /// Provided `--sha` does not match the live HEAD of the target train branch.
+    ReviewShaMismatch {
+        /// Target train slug.
+        train_slug: String,
+        /// Resolved full OID supplied by `--sha`.
+        provided_sha: String,
+        /// Live commit OID at `refs/heads/<train_branch>`.
+        train_head_sha: String,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -365,14 +379,32 @@ impl fmt::Display for DomainError {
                 "discovery-resolve: ticket '{ticket_id}' not found in concert '{concert_id}'"
             ),
             Self::DuplicateBoardedMergeSha { merge_sha } => {
-                let short: String = merge_sha.chars().take(10).collect();
                 write!(
                     f,
-                    "init: duplicate --boarded merge SHA '{short}' across multiple issues"
+                    "init: duplicate --boarded merge SHA '{}' across multiple issues",
+                    short_sha(merge_sha)
                 )
             }
+            Self::InvalidReviewVerdict { value } => write!(
+                f,
+                "invalid review verdict '{value}' (expected READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED)"
+            ),
+            Self::ReviewShaMismatch {
+                train_slug,
+                provided_sha,
+                train_head_sha,
+            } => write!(
+                f,
+                "record-review: --sha {} does not match current HEAD {} of train '{train_slug}'",
+                short_sha(provided_sha),
+                short_sha(train_head_sha)
+            ),
         }
     }
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(10).collect()
 }
 
 impl std::error::Error for DomainError {}

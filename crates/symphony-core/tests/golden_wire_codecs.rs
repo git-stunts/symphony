@@ -101,6 +101,7 @@ fn golden_bash_concert_state_round_trips_with_exact_wire_schema() {
     ],
     "b": []
   },
+  "train_reviews": {},
   "ejected_tasks": [
     {
       "issue": "git-stunts/symphony#10",
