@@ -15,8 +15,8 @@ use symphony_core::error::{CoreError, DomainError, ExitCode};
 use symphony_core::graph::{AdmissionPolicy, build_admission_from_dag_only};
 use symphony_core::json::parse_json;
 use symphony_core::model::{
-    ConcertId, ConcertState, IssueSelector, Oid, ReviewVerdict, TaskaliskDag, TrainLimits,
-    TrainReviewRecord, TrainSlug,
+    ConcertId, ConcertState, IssueSelector, Oid, ReviewPolicy, ReviewVerdict, TaskaliskDag,
+    TrainIssueRecord, TrainLimits, TrainReviewRecord, TrainSlug,
 };
 use symphony_core::state::{
     BoardedIssueSpec, FlipTrainInput, InitInput, MarkLandedInput, RecordReviewInput,
@@ -48,7 +48,7 @@ fn init_sample_state() -> ConcertState {
     let dag = TaskaliskDag::from_json_str(SIMPLE_DAG_JSON).expect("valid dag");
     let admission =
         build_admission_from_dag_only(&dag, &BTreeMap::new(), AdmissionPolicy::AllowUnadmitted);
-    init_concert(
+    let mut state = init_concert(
         InitInput {
             concert_id: ConcertId::parse("rev1").expect("cid"),
             roadmap: None,
@@ -71,13 +71,26 @@ fn init_sample_state() -> ConcertState {
             dag,
             admission,
             train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T18:00:00Z".to_owned(),
         },
         &[],
         &[],
     )
     .expect("init")
-    .state
+    .state;
+    state.train_issues.insert(
+        "a".to_owned(),
+        vec![TrainIssueRecord {
+            issue: "example/review#1".to_owned(),
+            issue_num: 1,
+            branch: Some("symphony/rev1/example/review/issue-1".to_owned()),
+            merge_sha: Some(sha1('1').as_str().to_owned()),
+            adopted: None,
+            merged_at: "2026-12-29T18:00:00Z".to_owned(),
+        }],
+    );
+    state
 }
 
 #[test]

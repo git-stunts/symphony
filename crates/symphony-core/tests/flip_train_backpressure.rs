@@ -13,7 +13,7 @@ use symphony_core::graph::extract_plan_admission;
 use symphony_core::json::{JsonValue, parse_json};
 use symphony_core::model::{
     ConcertId, ConcertState, DEFAULT_MAX_IN_FLIGHT_TRAINS, DagContainer, IssueId, Oid,
-    TaskaliskDag, TrainLimits, TrainSlug, parse_max_in_flight_trains,
+    ReviewPolicy, TaskaliskDag, TrainLimits, TrainSlug, parse_max_in_flight_trains,
 };
 use symphony_core::state::{
     ClaimNextInput, FlipTrainInput, InitInput, MarkLandedInput, MergeToTrainInput, RefreshDagInput,
@@ -73,6 +73,7 @@ fn init_bp_concert(cid: &str, train_limits: TrainLimits) -> (DagContainer, Conce
             receipt: None,
             dag,
             admission: adm,
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -199,6 +200,7 @@ fn init_concert_rejects_zero_max_in_flight_trains_with_usage_error() {
             receipt: None,
             dag,
             admission: adm,
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],

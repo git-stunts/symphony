@@ -12,7 +12,8 @@ use symphony_core::error::{CoreError, DomainError, ExitCode};
 use symphony_core::graph::extract_plan_admission;
 use symphony_core::model::{
     ConcertId, ConcertState, DagContainer, DiscoveriesContainer, EjectionHold, EjectionHoldStatus,
-    IssueId, IssueSelector, Oid, TaskaliskDag, TrainIssueRecord, TrainLimits, TrainSlug,
+    IssueId, IssueSelector, Oid, ReviewPolicy, TaskaliskDag, TrainIssueRecord, TrainLimits,
+    TrainSlug,
 };
 use symphony_core::state::{
     BoardedIssueSpec, ClaimNextInput, EjectInput, FlipTrainInput, InitInput, MergeToTrainInput,
@@ -89,6 +90,7 @@ fn init_chain_concert(
             train_limits: TrainLimits::default()
                 .with_max_in_flight_trains(2)
                 .expect("valid max_in_flight_trains"),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],

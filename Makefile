@@ -1,8 +1,8 @@
 SHELL := /usr/bin/env bash
 PREFIX ?= $(HOME)/.local
 TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
-ALL_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_wave_boundary.sh
-ENTRY_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_wave_boundary.sh
+ALL_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh
+ENTRY_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh
 
 .PHONY: lint lint-container rust-lint-container test test-container rust-test-container test-docker test-repeat install uninstall
 
@@ -37,6 +37,7 @@ test-container:
 	bash test/test_record_review.sh
 	bash test/test_train_limits.sh
 	bash test/test_check_gate.sh
+	bash test/test_mark_landed_review_gate.sh
 	bash test/test_wave_boundary.sh
 
 rust-test-container:

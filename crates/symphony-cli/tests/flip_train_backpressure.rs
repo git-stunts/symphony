@@ -110,6 +110,7 @@ impl BpFixture {
             self.plan.to_str().expect("utf8 plan"),
             "--worktrees",
             self.wt.to_str().expect("utf8 wt"),
+            "--no-review-gate",
             "--json",
         ];
         if let Some(cap) = max_in_flight {

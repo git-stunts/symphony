@@ -18,7 +18,7 @@ use symphony_core::graph::{
 };
 use symphony_core::json::{JsonObject, JsonValue};
 use symphony_core::model::{
-    ConcertId, IssueId, Oid, TaskaliskDag, TrainIssueRecord, TrainLimits, TrainSlug,
+    ConcertId, IssueId, Oid, ReviewPolicy, TaskaliskDag, TrainIssueRecord, TrainLimits, TrainSlug,
 };
 use symphony_core::state::{
     BoardedIssueSpec, ClaimNextInput, FlipTrainInput, InitInput, MergeToTrainInput,
@@ -89,6 +89,7 @@ fn init_from_dag(
             train_limits: TrainLimits::default()
                 .with_max_in_flight_trains(2)
                 .expect("valid max_in_flight_trains"),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T18:00:00Z".to_owned(),
         },
         &[],
@@ -218,6 +219,7 @@ fn find_wave_boundary_blockers_terminates_cleanly_on_cyclic_graphs_and_deep_chai
             dag: deep_dag,
             admission: deep_adm,
             train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T18:00:00Z".to_owned(),
         },
         &[],

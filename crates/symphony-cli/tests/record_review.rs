@@ -168,6 +168,15 @@ fn init_concert_fixture(
     cid: &str,
     object_format: Option<&str>,
 ) -> (PathBuf, PathBuf, PathBuf) {
+    init_concert_fixture_with_extra(tmp, cid, object_format, &[])
+}
+
+fn init_concert_fixture_with_extra(
+    tmp: &TempDir,
+    cid: &str,
+    object_format: Option<&str>,
+    extra_args: &[&str],
+) -> (PathBuf, PathBuf, PathBuf) {
     let repo = tmp.path().join("repo");
     let wt = tmp.path().join("wt");
     let dag = tmp.path().join("dag.json");
@@ -175,21 +184,23 @@ fn init_concert_fixture(
     init_git_repo(&repo, object_format);
     write_demo_dag_and_plan(&dag, &plan);
 
-    let init = run_cli(
-        &repo,
-        &[
-            "init",
-            "--concert",
-            cid,
-            "--dag-file",
-            dag.to_str().unwrap(),
-            "--plan-file",
-            plan.to_str().unwrap(),
-            "--worktrees",
-            wt.to_str().unwrap(),
-            "--json",
-        ],
-    );
+    let dag_s = dag.to_str().unwrap().to_owned();
+    let plan_s = plan.to_str().unwrap().to_owned();
+    let wt_s = wt.to_str().unwrap().to_owned();
+    let mut args = vec![
+        "init",
+        "--concert",
+        cid,
+        "--dag-file",
+        &dag_s,
+        "--plan-file",
+        &plan_s,
+        "--worktrees",
+        &wt_s,
+        "--json",
+    ];
+    args.extend_from_slice(extra_args);
+    let init = run_cli(&repo, &args);
     assert_eq!(
         init.status.code(),
         Some(0),
@@ -198,68 +209,6 @@ fn init_concert_fixture(
     );
     let train_wt = wt.join(cid).join("train-a");
     (repo, wt, train_wt)
-}
-
-fn board_task_on_active_train(repo: &Path, cid: &str, file: &str, content: &str) -> String {
-    let claim = run_cli(
-        repo,
-        &[
-            "claim-next",
-            "--concert",
-            cid,
-            "--holder",
-            "rev-w1",
-            "--json",
-        ],
-    );
-    assert_eq!(
-        claim.status.code(),
-        Some(0),
-        "claim-next failed: {}",
-        stderr_str(&claim)
-    );
-    let cjson = parse_stdout_json(&claim);
-    let issue = cjson
-        .get("issue")
-        .and_then(JsonValue::as_str)
-        .expect("issue")
-        .to_owned();
-    let wt = PathBuf::from(
-        cjson
-            .get("worktree")
-            .and_then(JsonValue::as_str)
-            .expect("worktree"),
-    );
-    let branch = cjson
-        .get("branch")
-        .and_then(JsonValue::as_str)
-        .expect("branch")
-        .to_owned();
-    commit_file(&wt, file, content, &format!("implement {issue}"));
-    let merge = run_cli(
-        repo,
-        &[
-            "merge-to-train",
-            "--concert",
-            cid,
-            "--issue",
-            &issue,
-            "--branch",
-            &branch,
-            "--json",
-        ],
-    );
-    assert_eq!(
-        merge.status.code(),
-        Some(0),
-        "merge-to-train failed: {}",
-        stderr_str(&merge)
-    );
-    parse_stdout_json(&merge)
-        .get("merge_sha")
-        .and_then(JsonValue::as_str)
-        .expect("merge_sha")
-        .to_owned()
 }
 
 fn write_json_ref(repo: &Path, reference: &str, payload: &str) {
@@ -608,7 +557,6 @@ fn board_one_issue(repo: &Path, cid: &str, holder: &str, file: &str) -> String {
         .expect("merge_sha")
         .to_owned()
 }
-
 #[test]
 fn record_review_supports_in_flight_trains_and_tracks_their_staleness_independently() {
     // Oracle: Issue #12 acceptance — record-review & status work on active AND in-flight trains.
@@ -686,9 +634,10 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
 {
     // Oracle: Issue #12 acceptance & known failure modes — all domain refusals exit 1 without mutating state.
     let tmp = TempDir::new("refusals");
-    let (repo, _wt, train_wt) = init_concert_fixture(&tmp, "ref1", None);
+    let (repo, _wt, train_wt) =
+        init_concert_fixture_with_extra(&tmp, "ref1", None, &["--no-review-gate"]);
     let main_head = git_ok(&repo, &["rev-parse", "--verify", "refs/heads/main"]);
-    let train_head = board_task_on_active_train(&repo, "ref1", "a.txt", "v1\n");
+    let train_head = board_one_issue(&repo, "ref1", "w1", "a.txt");
     let state_before = git_ok(&repo, &["rev-parse", "refs/symphony/concerts/ref1/state"]);
 
     // 1. Mismatched SHA (valid commit on main, not train HEAD) -> exit 1
