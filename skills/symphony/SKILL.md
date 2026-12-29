@@ -119,6 +119,8 @@ git symphony merge-to-train --concert "$CONCERT_ID" --issue "$ISSUE_NUM" --branc
 
 _Listing 6. Illustrative merge onto the active train. Boarding immediately refreshes the rolling frontier for all waiting workers._
 
+   `merge-to-train` is safe to run from inside the task worktree, but it removes that worktree when it is clean. Change to a directory that still exists (such as the main checkout) before the next command.
+
 4. Park immediately on any blocker or DAG defect using the illustrative command in Listing 7. `park` preserves the branch, enqueues a durable ticket in `discoveries`, and releases the claim so you loop immediately to Step 1.
 
 ```bash

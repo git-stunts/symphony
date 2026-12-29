@@ -403,6 +403,83 @@ test_cleanup_guards_active_claims_and_prunes_finished() {
   )
 }
 
+# Runs git-symphony from inside <cwd> (which the command may delete) and captures its
+# exit status, stdout, and stderr into RUN_RC, RUN_OUT, and RUN_ERR.
+run_symphony_from() {
+  local cwd=$1 capture_dir=$2
+  shift 2
+  RUN_RC=0
+  if (cd -- "$cwd" && "$SYMPHONY_BIN" "$@") >"${capture_dir}/run.out" 2>"${capture_dir}/run.err"; then
+    RUN_RC=0
+  else
+    RUN_RC=$?
+  fi
+  RUN_OUT=$(cat -- "${capture_dir}/run.out")
+  RUN_ERR=$(cat -- "${capture_dir}/run.err")
+}
+
+test_worktree_removal_succeeds_from_inside_the_removed_worktree() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    local init_out train_wt
+    init_out=$("$SYMPHONY_BIN" init --concert cwd1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --json)
+    train_wt=$(jq -r '.active_train.worktree' <<<"$init_out")
+
+    # merge-to-train from inside the task worktree being boarded.
+    local c1 wt1 locks_left
+    c1=$("$SYMPHONY_BIN" claim-next --concert cwd1 --holder w1 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    commit_file_in_wt "$wt1" "one.txt" "one" "implement #1"
+    run_symphony_from "$wt1" "$tmp" merge-to-train --concert cwd1 --issue 1 --json
+    assert_eq "0" "$RUN_RC" "merge-to-train from inside the task worktree (stderr: ${RUN_ERR})"
+    assert_jq_eq "$RUN_OUT" '.event' "merge-to-train" "merge-to-train emits its normal JSON"
+    assert_jq_eq "$RUN_OUT" '.newly_unlocked | map(.id) | join(",")' "example/demo#2" "downstream task reported as unlocked"
+    [[ ! -d $wt1 ]] || fail_assert "boarded task worktree must be removed"
+    locks_left=$(GIT_LOCKS_STORE=self git-locks list)
+    assert_eq "" "$locks_left" "merge-to-train releases its git-locks keys"
+
+    # park keeps the worktree and resolves a relative --evidence path against the caller's cwd.
+    local c2 wt2
+    c2=$("$SYMPHONY_BIN" claim-next --concert cwd1 --holder w1 --json)
+    wt2=$(jq -r '.worktree' <<<"$c2")
+    printf 'relative evidence\n' >"${wt2}/evidence.log"
+    run_symphony_from "$wt2" "$tmp" park --concert cwd1 --issue "example/demo#3" --kind blocked --reason "wait" --evidence evidence.log --json
+    assert_eq "0" "$RUN_RC" "park from inside the task worktree (stderr: ${RUN_ERR})"
+    assert_jq_eq "$RUN_OUT" '.ticket.evidence' "relative evidence" "park reads relative evidence"
+    [[ -d $wt2 ]] || fail_assert "park must keep the task worktree"
+    rm -- "${wt2}/evidence.log"
+
+    # reclaim from inside the claimed worktree.
+    local c3 wt3
+    c3=$("$SYMPHONY_BIN" claim-next --concert cwd1 --holder w1 --json)
+    wt3=$(jq -r '.worktree' <<<"$c3")
+    run_symphony_from "$wt3" "$tmp" reclaim --concert cwd1 --issue "example/demo#2" --json
+    assert_eq "0" "$RUN_RC" "reclaim from inside the claimed worktree (stderr: ${RUN_ERR})"
+    assert_jq_eq "$RUN_OUT" '.branch_preserved' "true" "reclaim preserves the branch"
+    [[ ! -d $wt3 ]] || fail_assert "reclaimed worktree must be removed"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/2" "false" "claim released"
+
+    # cleanup from inside the active train worktree.
+    run_symphony_from "$train_wt" "$tmp" cleanup --concert cwd1 --json
+    assert_eq "0" "$RUN_RC" "cleanup from inside the train worktree (stderr: ${RUN_ERR})"
+    assert_jq_eq "$RUN_OUT" '.cleaned' "true" "cleanup emits its normal JSON"
+    assert_ref_exists "refs/symphony/concerts/cwd1/state" "false" "state ref deleted"
+    [[ ! -d "${wt}/cwd1" ]] || fail_assert "managed worktree root must be removed"
+    locks_left=$(GIT_LOCKS_STORE=self git-locks list)
+    assert_eq "" "$locks_left" "cleanup releases its git-locks keys"
+  )
+}
+
 test_missing_git_locks_fails_with_clear_install_hint() {
   local tmp fake_bin err_file tool_path tool_name
   tmp=$(make_temp_dir)
@@ -1030,6 +1107,7 @@ run_test test_eject_reverts_merge_and_reports_impacted_downstream
 run_test test_resume_reconciles_wiped_worktrees_and_reclaims_orphaned_claim
 run_test test_init_adopt_train_with_boarded_issues
 run_test test_cleanup_guards_active_claims_and_prunes_finished
+run_test test_worktree_removal_succeeds_from_inside_the_removed_worktree
 run_test test_missing_git_locks_fails_with_clear_install_hint
 run_test test_bad_arguments_fail_closed
 run_test test_issue4_noop_merge_equal_tips_and_uncommitted_edits_preserved

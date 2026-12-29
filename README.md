@@ -194,6 +194,8 @@ _Table 4. Complete `git symphony` subcommand reference. Mutating subcommands ser
 
 Pass `--help` to any subcommand to inspect its exact flags and defaults.
 
+You can run `merge-to-train`, `reclaim`, and `cleanup` from any directory of the repository, including the worktree that the command removes. After the command succeeds, change your shell to a directory that still exists before you run another command.
+
 ### Teardown with `cleanup`
 
 > [!WARNING]

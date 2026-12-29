@@ -175,6 +175,16 @@ repo_main_root() {
   fi
 }
 
+# Moves the process to the main worktree root (or the common git dir of a bare repository).
+# Commands that remove worktrees call this before symphony_with_lock: the caller's cwd may be
+# inside a worktree that gets removed, and both the locked operation and the git-locks wrapper
+# (which releases the lock afterwards) need a cwd that still exists.
+enter_stable_cwd() {
+  local main_root
+  main_root=$(repo_main_root)
+  cd -- "$main_root" || die "cannot enter repository root: ${main_root}" 1
+}
+
 default_worktrees_dir() {
   local main_root
   main_root=$(repo_main_root)

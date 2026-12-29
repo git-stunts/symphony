@@ -968,7 +968,8 @@ cmd_cleanup() {
   [[ -n $concert_id ]] || die_usage "cleanup: --concert is required"
   validate_concert_id "$concert_id"
 
-  symphony_with_lock "cleanup concert ${concert_id}" \
+  enter_stable_cwd
+  symphony_with_lock "cleanup concert${concert_id}" \
     .git/ \
     "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \

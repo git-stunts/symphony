@@ -249,7 +249,8 @@ cmd_merge_to_train() {
   validate_positive_int "--train-max" "$train_max"
   extract_issue_num "$issue_raw" >/dev/null
 
-  symphony_with_lock "merge-to-train ${concert_id} ${issue_raw}" \
+  enter_stable_cwd
+  symphony_with_lock "merge-to-train${concert_id} ${issue_raw}" \
     .git/ \
     "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
@@ -887,7 +888,8 @@ cmd_reclaim() {
   validate_concert_id "$concert_id"
   extract_issue_num "$issue_raw" >/dev/null
 
-  symphony_with_lock "reclaim ${concert_id} ${issue_raw}" \
+  enter_stable_cwd
+  symphony_with_lock "reclaim${concert_id} ${issue_raw}" \
     .git/ \
     "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
