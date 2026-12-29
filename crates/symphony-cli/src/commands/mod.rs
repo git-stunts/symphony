@@ -1,3 +1,5 @@
-//! CLI subcommand orchestrators wiring `symphony-core` transitions to process adapters.
+//! CLI subcommand implementations for `git-symphony`.
 
+pub mod concert;
+pub mod conductor;
 pub mod worker;
