@@ -53,6 +53,20 @@ pub struct MergeToTrainInput {
     pub now: String,
 }
 
+/// Evidence that a concert's configured `verify_cmd` succeeded against a clean task worktree
+/// at an exact branch tip OID before acquiring `git-locks` for `merge-to-train`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedTipEvidence {
+    /// Canonical issue verified.
+    pub issue: IssueId,
+    /// Task branch verified.
+    pub branch: String,
+    /// Exact full commit OID verified against `verify_cmd`.
+    pub tip_sha: Oid,
+    /// Exact `verify_cmd` string executed.
+    pub verify_cmd: String,
+}
+
 /// Output of [`apply_merge_to_train`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeToTrainTransition {
@@ -231,6 +245,56 @@ pub fn plan_claim_next(
         claim,
         state: next_state,
     })
+}
+
+/// Validates under lock that the current task branch tip still matches the pre-boarding
+/// `verify_cmd` evidence when the concert configures `state.verify_cmd`.
+///
+/// # Errors
+///
+/// Returns [`DomainError::VerifyTipMismatch`] if `state.verify_cmd` is configured and either
+/// verification evidence is missing, the command/issue/branch changed, or `current_tip_sha`
+/// differs from the verified tip SHA.
+pub fn validate_verified_tip(
+    state: &ConcertState,
+    issue: &IssueId,
+    branch: &str,
+    current_tip_sha: &Oid,
+    evidence: Option<&VerifiedTipEvidence>,
+) -> Result<(), DomainError> {
+    let Some(expected_cmd) = state.verify_cmd.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let Some(ev) = evidence else {
+        return Err(DomainError::VerifyTipMismatch {
+            issue: issue.as_str().to_owned(),
+            branch: branch.to_owned(),
+            detail: String::from(
+                "pre-boarding verify_cmd was not executed before acquiring merge lock",
+            ),
+        });
+    };
+    if ev.verify_cmd != expected_cmd || ev.issue != *issue || ev.branch != branch {
+        return Err(DomainError::VerifyTipMismatch {
+            issue: issue.as_str().to_owned(),
+            branch: branch.to_owned(),
+            detail: String::from(
+                "pre-boarding verification target no longer matches locked concert state",
+            ),
+        });
+    }
+    if ev.tip_sha != *current_tip_sha {
+        return Err(DomainError::VerifyTipMismatch {
+            issue: issue.as_str().to_owned(),
+            branch: branch.to_owned(),
+            detail: format!(
+                "task branch tip moved after verify_cmd (verified {}, current {})",
+                ev.tip_sha.as_str(),
+                current_tip_sha.as_str()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Validates domain preconditions before mutating the active train during `merge-to-train`:

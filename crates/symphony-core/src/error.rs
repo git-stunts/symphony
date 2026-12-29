@@ -294,9 +294,23 @@ pub enum DomainError {
         /// Human-readable list of every unreached issue and commit SHA / ref.
         unreached: Vec<String>,
     },
+    /// Task branch tip moved or verification context changed between pre-boarding
+    /// `verify_cmd` execution and the locked merge step.
+    VerifyTipMismatch {
+        /// Canonical issue identifier.
+        issue: String,
+        /// Worker branch name.
+        branch: String,
+        /// Actionable mismatch description including verified vs current tip SHAs.
+        detail: String,
+    },
 }
 
 impl fmt::Display for DomainError {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exhaustive Display formatting across all DomainError variants"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExecutionRepoChanged {
@@ -392,6 +406,14 @@ impl fmt::Display for DomainError {
                 f,
                 "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
                 unreached.join("; ")
+            ),
+            Self::VerifyTipMismatch {
+                issue,
+                branch,
+                detail,
+            } => write!(
+                f,
+                "merge-to-train: refusing to board {issue} ({branch}): {detail}"
             ),
         }
     }

@@ -441,6 +441,8 @@ pub struct ConcertState {
     pub remote: Option<String>,
     /// Base branch (e.g. `main`).
     pub base_branch: String,
+    /// Optional operator-configured pre-boarding verification command (`init --verify-cmd`).
+    pub verify_cmd: Option<String>,
     /// Monotonically increasing state transition counter.
     pub epoch: u64,
     /// Concert creation timestamp (UTC ISO-8601).
@@ -507,6 +509,7 @@ impl ConcertState {
             worktrees_dir: opt_str(obj, "worktrees_dir")?.unwrap_or_default(),
             remote: opt_non_empty_str(obj, "remote")?,
             base_branch: opt_str(obj, "base_branch")?.unwrap_or_default(),
+            verify_cmd: opt_non_empty_str(obj, "verify_cmd")?,
             epoch: opt_u64(obj, "epoch")?.unwrap_or(0),
             created_at: opt_str(obj, "created_at")?.unwrap_or_default(),
             updated_at: opt_str(obj, "updated_at")?.unwrap_or_default(),
@@ -526,6 +529,10 @@ impl ConcertState {
     }
 
     /// Serializes this [`ConcertState`] into a wire-compatible [`JsonValue`].
+    #[allow(
+        clippy::too_many_lines,
+        reason = "direct wire schema serialization for ConcertState fields"
+    )]
     pub fn to_json(&self) -> JsonValue {
         let mut map = JsonObject::new();
         map.insert(
@@ -557,6 +564,12 @@ impl ConcertState {
             "base_branch".to_owned(),
             JsonValue::from(self.base_branch.as_str()),
         );
+        if let Some(verify_cmd) = &self.verify_cmd {
+            map.insert(
+                "verify_cmd".to_owned(),
+                JsonValue::from(verify_cmd.as_str()),
+            );
+        }
         map.insert("epoch".to_owned(), JsonValue::from(self.epoch));
         map.insert(
             "created_at".to_owned(),
