@@ -11,8 +11,8 @@ use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::{issue_number_of, normalize_issue_key};
 use crate::model::{
     ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer, DiscoveriesContainer,
-    IssueId, IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainLimits,
-    TrainSlug,
+    IssueId, IssueSelector, Oid, RepoSlug, ReviewPolicy, TaskaliskDag, TrainInfo, TrainIssueRecord,
+    TrainLimits, TrainSlug,
 };
 
 /// A pre-boarded issue supplied via `init --boarded <issue>[=<merge_sha>]`.
@@ -61,6 +61,8 @@ pub struct InitInput {
     pub admission: DagAdmission,
     /// Configured hard train boarding limits persisted in concert state.
     pub train_limits: TrainLimits,
+    /// Configured review gate policy persisted in concert state.
+    pub review_policy: ReviewPolicy,
     /// Deterministic UTC ISO-8601 timestamp.
     pub now: String,
 }
@@ -292,6 +294,7 @@ pub fn init_concert(
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
         train_limits: Some(input.train_limits),
+        review_policy: Some(input.review_policy),
     };
 
     let discoveries = DiscoveriesContainer::new(input.concert_id);

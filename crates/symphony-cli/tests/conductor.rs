@@ -19,7 +19,8 @@ use symphony_core::json::{JsonValue, parse_json};
 use symphony_core::metadata::SCHEMA_VERSION;
 use symphony_core::model::{
     AdmissionNode, ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer,
-    DiscoveriesContainer, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainSlug,
+    DiscoveriesContainer, RepoSlug, ReviewPolicy, TaskaliskDag, TrainInfo, TrainIssueRecord,
+    TrainSlug,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -305,6 +306,7 @@ impl SeededConcert {
             train_reviews: BTreeMap::new(),
             ejected_tasks: Vec::new(),
             train_limits: None,
+            review_policy: Some(ReviewPolicy::disabled()),
         };
 
         let dag_json = build_demo_dag(repo_slug, nodes, edges);

@@ -137,6 +137,10 @@ test_flip_train_and_mark_landed() {
 
     git merge --no-ff -m "land train a" train/flip1/a >/dev/null
 
+    local train_a_tip
+    train_a_tip=$(git rev-parse --verify refs/heads/train/flip1/a)
+    "$SYMPHONY_BIN" record-review --concert flip1 --train a --reviewer baker-street --verdict READY --sha "$train_a_tip" >/dev/null
+
     local land_out
     land_out=$("$SYMPHONY_BIN" mark-landed --concert flip1 --train a --json)
     assert_jq_eq "$land_out" '.train' "a" "landed train slug"
@@ -1301,7 +1305,7 @@ test_issue13_mark_landed_verifies_base_ancestry() {
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert anc1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert anc1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --no-review-gate >/dev/null
 
     local c1 wt1 br1 b1 sha1 c3 wt3 br3 b3 sha3
     c1=$("$SYMPHONY_BIN" claim-next --concert anc1 --holder w1 --json)

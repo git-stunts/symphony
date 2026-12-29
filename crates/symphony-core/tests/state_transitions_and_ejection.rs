@@ -21,7 +21,7 @@ use symphony_core::graph::{
 use symphony_core::json::{JsonObject, JsonValue};
 use symphony_core::model::{
     ClaimPayload, ConcertId, DiscoveryKind, DiscoveryStatus, EjectionHoldStatus, IssueId, Oid,
-    TaskaliskDag, TrainLimits, TrainSlug,
+    ReviewPolicy, TaskaliskDag, TrainLimits, TrainSlug,
 };
 use symphony_core::state::{
     ClaimNextInput, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput,
@@ -100,6 +100,7 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             dag,
             admission,
             train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -472,6 +473,7 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
             dag,
             admission: adm,
             train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -825,6 +827,7 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
             dag,
             admission: adm,
             train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],

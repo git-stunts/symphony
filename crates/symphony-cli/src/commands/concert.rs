@@ -21,8 +21,8 @@ use symphony_core::model::identifiers::{normalize_issue_key, parse_semaphore_cap
 use symphony_core::model::{
     ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, DagAdmission, DagContainer,
     DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold,
-    IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainLimits,
-    TrainReviewRecord, TrainReviewStatus, TrainSlug,
+    IssueSelector, Oid, RepoSlug, ReviewPolicy, TaskaliskDag, TrainInfo, TrainIssueRecord,
+    TrainLimits, TrainReviewRecord, TrainReviewStatus, TrainSlug,
 };
 use symphony_core::state::compute_train_review_status;
 use symphony_core::state::concert::{
@@ -42,7 +42,8 @@ usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
                          [--adopt-train <branch>] [--boarded <csv>] [--remote <name>]
-                         [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>] [--json]
+                         [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>]
+                         [--require-review <reviewer>]... [--no-review-gate] [--json]
 ";
 const STATUS_USAGE: &str = "usage: git symphony status --concert <id> [--json]\n";
 const FRONTIER_USAGE: &str = "usage: git symphony frontier --concert <id> [--json]\n";
@@ -502,6 +503,30 @@ struct InitArgs {
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
     train_limits: TrainLimits,
+    review_policy: ReviewPolicy,
+    json_out: bool,
+}
+
+#[derive(Default)]
+struct RawInitOpts {
+    concert_raw: Option<String>,
+    roadmap: Option<String>,
+    dag_file: Option<String>,
+    plan_file: Option<String>,
+    explicit_repo_raw: Option<String>,
+    sem_capacities: BTreeMap<String, u64>,
+    allow_unadmitted: bool,
+    worktrees_dir: Option<String>,
+    base_branch: Option<String>,
+    train_slug_raw: Option<String>,
+    remote: Option<String>,
+    adopt_train: Option<String>,
+    boarded_csv: Option<String>,
+    train_max_issues_raw: Option<String>,
+    train_max_files_raw: Option<String>,
+    train_max_lines_raw: Option<String>,
+    required_reviewers: Vec<String>,
+    no_review_gate: bool,
     json_out: bool,
 }
 
@@ -511,103 +536,124 @@ enum ParseOutcome<T> {
 }
 
 fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> {
-    let mut concert_raw: Option<String> = None;
-    let mut roadmap: Option<String> = None;
-    let mut dag_file: Option<String> = None;
-    let mut plan_file: Option<String> = None;
-    let mut explicit_repo_raw: Option<String> = None;
-    let mut sem_capacities = BTreeMap::new();
-    let mut allow_unadmitted = false;
-    let mut worktrees_dir: Option<String> = None;
-    let mut base_branch: Option<String> = None;
-    let mut train_slug_raw: Option<String> = None;
-    let mut remote: Option<String> = None;
-    let mut adopt_train: Option<String> = None;
-    let mut boarded_csv: Option<String> = None;
-    let mut train_max_issues_raw: Option<String> = None;
-    let mut train_max_files_raw: Option<String> = None;
-    let mut train_max_lines_raw: Option<String> = None;
-    let mut json_out = false;
-
+    let mut raw = RawInitOpts::default();
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
         match arg.as_str() {
-            "--concert" => concert_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--roadmap" => roadmap = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--dag-file" => dag_file = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--plan-file" => plan_file = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--repo" => explicit_repo_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--concert" => raw.concert_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--roadmap" => raw.roadmap = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--dag-file" => raw.dag_file = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--plan-file" => raw.plan_file = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--repo" => {
+                raw.explicit_repo_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
             "--sem-capacity" => {
-                let raw = next_opt_value(arg, args, &mut idx)?;
-                let (name, cap) = parse_semaphore_capacity(raw)?;
-                sem_capacities.insert(name, cap);
+                let (name, cap) = parse_semaphore_capacity(next_opt_value(arg, args, &mut idx)?)?;
+                raw.sem_capacities.insert(name, cap);
             }
             "--allow-unadmitted-dag" => {
-                allow_unadmitted = true;
+                raw.allow_unadmitted = true;
                 idx = idx.saturating_add(1);
             }
-            "--worktrees" => worktrees_dir = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--base" => base_branch = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--train" => train_slug_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--remote" => remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--adopt-train" => adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
-            "--boarded" => boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--worktrees" => {
+                raw.worktrees_dir = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--base" => raw.base_branch = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--train" => raw.train_slug_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--remote" => raw.remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--adopt-train" => {
+                raw.adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--boarded" => raw.boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--train-max-issues" => {
-                train_max_issues_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+                raw.train_max_issues_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
             }
             "--train-max-files" => {
-                train_max_files_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+                raw.train_max_files_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
             }
             "--train-max-lines" => {
-                train_max_lines_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+                raw.train_max_lines_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--require-review" => {
+                raw.required_reviewers
+                    .push(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--no-review-gate" => {
+                raw.no_review_gate = true;
+                idx = idx.saturating_add(1);
             }
             "--json" => {
-                json_out = true;
+                raw.json_out = true;
                 idx = idx.saturating_add(1);
             }
             "--help" | "-h" => return Ok(ParseOutcome::Help(INIT_USAGE)),
             other => return Err(CmdError::usage(format!("init: unknown option: {other}"))),
         }
     }
+    finalize_init_args(raw).map(ParseOutcome::Args)
+}
 
-    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+fn finalize_init_args(raw: RawInitOpts) -> Result<InitArgs, CmdError> {
+    let Some(cid_str) = raw.concert_raw.filter(|s| !s.is_empty()) else {
         return Err(CmdError::usage("init: --concert is required"));
     };
     let concert_id = ConcertId::parse(&cid_str)?;
-    let train_slug = train_slug_raw
+    let train_slug = raw
+        .train_slug_raw
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(TrainSlug::parse)
         .transpose()?;
-    let explicit_repo = explicit_repo_raw
+    let explicit_repo = raw
+        .explicit_repo_raw
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(RepoSlug::parse)
         .transpose()?;
-    validate_dag_plan_file_args("init", dag_file.as_deref(), plan_file.as_deref())?;
+    validate_dag_plan_file_args("init", raw.dag_file.as_deref(), raw.plan_file.as_deref())?;
     let train_limits = resolve_init_train_limits(
-        train_max_issues_raw.as_deref(),
-        train_max_files_raw.as_deref(),
-        train_max_lines_raw.as_deref(),
+        raw.train_max_issues_raw.as_deref(),
+        raw.train_max_files_raw.as_deref(),
+        raw.train_max_lines_raw.as_deref(),
     )?;
+    let review_policy = resolve_init_review_policy(raw.no_review_gate, raw.required_reviewers)?;
 
-    Ok(ParseOutcome::Args(InitArgs {
+    Ok(InitArgs {
         concert_id,
-        roadmap,
-        dag_file,
-        plan_file,
+        roadmap: raw.roadmap,
+        dag_file: raw.dag_file,
+        plan_file: raw.plan_file,
         explicit_repo,
-        sem_capacities,
-        allow_unadmitted,
-        worktrees_dir,
-        base_branch,
+        sem_capacities: raw.sem_capacities,
+        allow_unadmitted: raw.allow_unadmitted,
+        worktrees_dir: raw.worktrees_dir,
+        base_branch: raw.base_branch,
         train_slug,
-        remote,
-        adopt_train,
-        boarded_csv,
+        remote: raw.remote,
+        adopt_train: raw.adopt_train,
+        boarded_csv: raw.boarded_csv,
         train_limits,
-        json_out,
-    }))
+        review_policy,
+        json_out: raw.json_out,
+    })
+}
+
+fn resolve_init_review_policy(
+    no_review_gate: bool,
+    required_reviewers: Vec<String>,
+) -> Result<ReviewPolicy, CmdError> {
+    if no_review_gate {
+        if !required_reviewers.is_empty() {
+            return Err(CmdError::usage(
+                "init: --no-review-gate cannot be combined with --require-review",
+            ));
+        }
+        return Ok(ReviewPolicy::disabled());
+    }
+    if required_reviewers.is_empty() {
+        return Ok(ReviewPolicy::default());
+    }
+    Ok(ReviewPolicy::requiring(required_reviewers)?)
 }
 
 fn resolve_init_train_limits(
@@ -908,6 +954,7 @@ fn execute_locked_init<Out: Write>(
             dag: loaded.dag,
             admission: loaded.admission,
             train_limits: args.train_limits,
+            review_policy: args.review_policy.clone(),
             now,
         },
         &all_claims,
@@ -1050,6 +1097,10 @@ fn write_init_output<Out: Write>(
         out.insert(
             String::from("train_limits"),
             transition.state.effective_train_limits().to_json(),
+        );
+        out.insert(
+            String::from("review_policy"),
+            transition.state.effective_review_policy().to_json(),
         );
         out.insert(
             String::from("merged_tasks"),
@@ -1385,6 +1436,10 @@ fn build_status_state_fields(
     out.insert(
         String::from("train_limits"),
         state.effective_train_limits().to_json(),
+    );
+    out.insert(
+        String::from("review_policy"),
+        state.effective_review_policy().to_json(),
     );
     out.insert(
         String::from("in_flight_trains"),

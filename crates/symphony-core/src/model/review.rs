@@ -6,7 +6,108 @@ use std::fmt;
 use crate::error::{DomainError, UsageError};
 use crate::json::{JsonObject, JsonValue};
 use crate::model::identifiers::Oid;
-use crate::model::state::{opt_non_empty_str, opt_str, req_object, req_str};
+use crate::model::state::{
+    opt_bool, opt_non_empty_str, opt_str, opt_str_vec, req_object, req_str, str_vec_to_json,
+};
+
+/// Default required reviewer when review gating is enabled at `init`.
+pub const DEFAULT_REQUIRED_REVIEWER: &str = "baker-street";
+
+/// Persisted per-concert review gate policy controlling `mark-landed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewPolicy {
+    /// Whether `mark-landed` requires current `READY` attestations for `required_reviewers`.
+    pub enabled: bool,
+    /// Ordered list of reviewer identifiers required to have a current `READY` attestation.
+    pub required_reviewers: Vec<String>,
+}
+
+impl Default for ReviewPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            required_reviewers: vec![DEFAULT_REQUIRED_REVIEWER.to_owned()],
+        }
+    }
+}
+
+impl ReviewPolicy {
+    /// Constructs a disabled review policy (`init --no-review-gate`).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            required_reviewers: Vec::new(),
+        }
+    }
+
+    /// Constructs an enabled review policy requiring every listed reviewer, rejecting blank or
+    /// option-like names and deduplicating repeated entries in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidReviewPolicy`] if `reviewers` is empty or contains an invalid
+    /// reviewer name.
+    pub fn requiring(reviewers: Vec<String>) -> Result<Self, UsageError> {
+        let mut deduped = Vec::new();
+        for raw in reviewers {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(UsageError::InvalidReviewPolicy {
+                    detail: format!("invalid reviewer name '{raw}'"),
+                });
+            }
+            if !deduped.iter().any(|existing: &String| existing == trimmed) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+        if deduped.is_empty() {
+            return Err(UsageError::InvalidReviewPolicy {
+                detail:
+                    "at least one required reviewer must be specified when review gate is enabled"
+                        .to_owned(),
+            });
+        }
+        Ok(Self {
+            enabled: true,
+            required_reviewers: deduped,
+        })
+    }
+
+    /// Decodes a [`ReviewPolicy`] from JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidPayload`] if the value is malformed or enables the review gate
+    /// with an empty/invalid reviewer list.
+    pub fn from_json(value: &JsonValue) -> Result<Self, UsageError> {
+        let obj = req_object(value, "review_policy")?;
+        let enabled = opt_bool(obj, "enabled")?.unwrap_or(true);
+        let raw_reviewers = match obj.get("required_reviewers") {
+            None | Some(JsonValue::Null) if enabled => vec![DEFAULT_REQUIRED_REVIEWER.to_owned()],
+            _ => opt_str_vec(obj, "required_reviewers")?,
+        };
+        if !enabled {
+            return Ok(Self {
+                enabled: false,
+                required_reviewers: raw_reviewers,
+            });
+        }
+        Self::requiring(raw_reviewers).map_err(|err| UsageError::InvalidPayload {
+            detail: err.to_string(),
+        })
+    }
+
+    /// Serializes this [`ReviewPolicy`] to wire-compatible JSON.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = JsonObject::new();
+        map.insert("enabled".to_owned(), JsonValue::from(self.enabled));
+        map.insert(
+            "required_reviewers".to_owned(),
+            str_vec_to_json(&self.required_reviewers),
+        );
+        JsonValue::Object(map)
+    }
+}
 
 /// Canonical Baker Street review verdict for a train review attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

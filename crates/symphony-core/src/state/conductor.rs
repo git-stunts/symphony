@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{CoreError, DomainError, UsageError};
+use crate::error::{CoreError, DomainError, ReviewGateFailure, UsageError};
 use crate::graph::{
     FrontierContext, FrontierEntry, check_prereqs_satisfied, compute_frontier_details,
     compute_impacted_downstream,
@@ -406,6 +406,78 @@ pub fn verify_mark_landed_ancestry<E>(
             unreached,
         }))
     }
+}
+
+/// Validates that `train_slug` (`train_branch`) satisfies the concert's persisted (or fail-closed
+/// default) review gate policy before `mark-landed` advances concert state.
+///
+/// When `review_policy.enabled` is `false`, returns `Ok(())`. Otherwise requires that every
+/// reviewer in `review_policy.required_reviewers` has a latest attestation in
+/// `state.train_reviews[train_slug]` whose commit SHA matches `train_tip_sha` and whose verdict is
+/// [`ReviewVerdict::Ready`].
+///
+/// # Errors
+///
+/// Returns [`DomainError::ReviewGateFailed`] if the train branch tip is missing or any required
+/// reviewer's latest attestation is missing, stale, or non-`READY`.
+pub fn validate_mark_landed_review_gate(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+    train_branch: &str,
+    train_tip_sha: Option<&Oid>,
+) -> Result<(), DomainError> {
+    let policy = state.effective_review_policy();
+    if !policy.enabled {
+        return Ok(());
+    }
+
+    let slug = train_slug.as_str();
+    let Some(tip_sha) = train_tip_sha else {
+        return Err(DomainError::ReviewGateFailed(Box::new(ReviewGateFailure {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: slug.to_owned(),
+            train_branch: train_branch.to_owned(),
+            tip_sha: None,
+            failures: vec![format!(
+                "train branch 'refs/heads/{train_branch}' does not exist locally to verify review attestations"
+            )],
+        })));
+    };
+
+    let reviews = state.train_reviews.get(slug).map_or(&[][..], Vec::as_slice);
+    let mut failures = Vec::new();
+    for reviewer in &policy.required_reviewers {
+        match reviews.iter().rev().find(|r| r.reviewer == *reviewer) {
+            None => failures.push(format!(
+                "reviewer '{reviewer}': missing READY attestation for {}",
+                tip_sha.short()
+            )),
+            Some(latest) if latest.sha != *tip_sha => failures.push(format!(
+                "reviewer '{reviewer}': stale attestation ({} at {}, current train HEAD is {})",
+                latest.verdict,
+                latest.sha.short(),
+                tip_sha.short()
+            )),
+            Some(latest) if latest.verdict != ReviewVerdict::Ready => failures.push(format!(
+                "reviewer '{reviewer}': latest verdict at {} is {} (expected READY)",
+                tip_sha.short(),
+                latest.verdict
+            )),
+            Some(_) => {}
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(DomainError::ReviewGateFailed(Box::new(ReviewGateFailure {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: slug.to_owned(),
+            train_branch: train_branch.to_owned(),
+            tip_sha: Some(tip_sha.as_str().to_owned()),
+            failures,
+        })));
+    }
+
+    Ok(())
 }
 
 /// Applies a pure `mark-landed` transition for either an in-flight train or the active train.

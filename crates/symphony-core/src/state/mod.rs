@@ -18,7 +18,7 @@ pub use conductor::{
     ReconcileInput, ReconcileTransition, RecordReviewInput, RecordReviewTransition, apply_eject,
     apply_flip_train, apply_mark_landed, apply_reconcile, apply_record_review,
     compute_train_review_status, find_reviewable_train, plan_mark_landed_ancestry,
-    validate_eject_boarding, verify_mark_landed_ancestry,
+    validate_eject_boarding, validate_mark_landed_review_gate, verify_mark_landed_ancestry,
 };
 pub use discovery::{
     DiscoveryAddInput, DiscoveryAddTransition, DiscoveryFilter, DiscoveryResolveInput,

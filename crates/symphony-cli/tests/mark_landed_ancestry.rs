@@ -277,6 +277,7 @@ fn mark_landed_succeeds_after_no_ff_merge_into_base_branch() {
             &plan.to_string_lossy(),
             "--worktrees",
             &wt.to_string_lossy(),
+            "--no-review-gate",
             "--json",
         ],
     );
@@ -335,6 +336,7 @@ fn mark_landed_refuses_unmerged_train_without_mutating_state() {
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status
@@ -401,6 +403,7 @@ fn mark_landed_refuses_when_boarded_commit_was_silently_dropped_from_rewritten_b
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status
@@ -503,6 +506,7 @@ fn mark_landed_ignores_ejected_issue_absent_from_base_branch() {
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status
@@ -612,6 +616,7 @@ fn mark_landed_accepts_explicit_base_ref_for_remote_tracking_ref() {
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status
@@ -690,6 +695,7 @@ fn mark_landed_falls_back_to_origin_base_branch_when_local_branch_absent() {
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status
@@ -763,6 +769,7 @@ fn mark_landed_adopted_train_with_null_merge_sha_checks_train_branch_tip() {
             "train/ad1/legacy",
             "--boarded",
             "1",
+            "--no-review-gate",
             "--json",
         ],
     );
@@ -847,6 +854,7 @@ fn mark_landed_help_and_invalid_base_ref_fail_closed() {
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status
@@ -929,6 +937,7 @@ fn mark_landed_verifies_ancestry_in_sha256_repository() {
                 &plan.to_string_lossy(),
                 "--worktrees",
                 &wt.to_string_lossy(),
+                "--no-review-gate",
             ],
         )
         .status

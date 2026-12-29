@@ -73,6 +73,11 @@ pub enum UsageError {
         /// The raw rejected value.
         value: String,
     },
+    /// Invalid review policy configuration (`--require-review` / `--no-review-gate`).
+    InvalidReviewPolicy {
+        /// Human-readable validation failure detail.
+        detail: String,
+    },
     /// Ambiguous bare numeric issue selector matching multiple qualified issues.
     AmbiguousIssueSelector {
         /// The raw selector provided by the caller.
@@ -154,6 +159,9 @@ impl fmt::Display for UsageError {
             Self::InvalidTrainLimit { flag, value } => {
                 write!(f, "invalid {flag}: {value} (expected positive integer)")
             }
+            Self::InvalidReviewPolicy { detail } => {
+                write!(f, "invalid review policy: {detail}")
+            }
             Self::AmbiguousIssueSelector {
                 raw,
                 issue_num,
@@ -209,6 +217,21 @@ impl TrainLimitKind {
             Self::Lines => "train_max_lines",
         }
     }
+}
+
+/// Details of a `mark-landed` review gate refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewGateFailure {
+    /// Concert identifier.
+    pub concert_id: String,
+    /// Train slug.
+    pub slug: String,
+    /// Train branch name.
+    pub train_branch: String,
+    /// Resolved train tip commit OID, if the branch exists.
+    pub tip_sha: Option<String>,
+    /// Human-readable per-reviewer failure reasons.
+    pub failures: Vec<String>,
 }
 
 /// Domain state-machine or admission invariant refusal (exit 1).
@@ -375,13 +398,12 @@ pub enum DomainError {
         /// Human-readable list of every unreached issue and commit SHA / ref.
         unreached: Vec<String>,
     },
+    /// Marking a train landed was refused because the train tip lacks a current `READY`
+    /// review attestation for one or more required reviewers.
+    ReviewGateFailed(Box<ReviewGateFailure>),
 }
 
 impl fmt::Display for DomainError {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exhaustive Display formatting across DomainError variants"
-    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExecutionRepoChanged {
@@ -472,7 +494,8 @@ impl fmt::Display for DomainError {
             | Self::TrainLimitExceeded { .. }
             | Self::InvalidReviewVerdict { .. }
             | Self::ReviewShaMismatch { .. }
-            | Self::TrainCommitsNotLanded { .. } => self.fmt_train_and_review(f),
+            | Self::TrainCommitsNotLanded { .. }
+            | Self::ReviewGateFailed(_) => self.fmt_train_and_review(f),
         }
     }
 }
@@ -517,6 +540,7 @@ impl DomainError {
                 "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
                 unreached.join("; ")
             ),
+            Self::ReviewGateFailed(failure) => fmt_review_gate_failed(failure, f),
             _ => Ok(()),
         }
     }
@@ -554,6 +578,29 @@ fn fmt_train_limit_exceeded(err: &DomainError, f: &mut fmt::Formatter<'_>) -> fm
 
 fn short_sha(sha: &str) -> String {
     sha.chars().take(10).collect()
+}
+
+fn fmt_review_gate_failed(failure: &ReviewGateFailure, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let ReviewGateFailure {
+        concert_id,
+        slug,
+        train_branch,
+        tip_sha,
+        failures,
+    } = failure;
+    let recovery = match tip_sha {
+        Some(sha) => format!(
+            "record a current READY attestation with: git symphony record-review --concert {concert_id} --train {slug} --reviewer <reviewer> --verdict READY --sha {sha}"
+        ),
+        None => format!(
+            "restore train branch '{train_branch}' and record a READY review attestation before running mark-landed"
+        ),
+    };
+    write!(
+        f,
+        "mark-landed: train '{slug}' ({train_branch}) in concert '{concert_id}' failed review gate: {}; {recovery}",
+        failures.join("; ")
+    )
 }
 impl std::error::Error for DomainError {}
 

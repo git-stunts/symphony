@@ -21,7 +21,7 @@ use symphony_core::state::{
     apply_discovery_add, apply_discovery_resolve, apply_eject, apply_flip_train, apply_mark_landed,
     apply_reconcile, apply_record_review, filter_discoveries, find_reviewable_train,
     plan_mark_landed_ancestry, resolve_issue_selector, validate_eject_boarding,
-    verify_mark_landed_ancestry,
+    validate_mark_landed_review_gate, verify_mark_landed_ancestry,
 };
 
 use crate::adapters::{
@@ -34,8 +34,11 @@ const MAX_EVIDENCE_BYTES: u64 = 16_384;
 const USAGE_FLIP_TRAIN: &str =
     "usage: git symphony flip-train --concert <id> [--next <slug>] [--json]\n";
 const USAGE_RECORD_REVIEW: &str = "usage: git symphony record-review --concert <id> --train <slug> --reviewer <name> --verdict <READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED> --sha <commit> [--evidence <ref>] [--json]\n";
-const USAGE_MARK_LANDED: &str =
-    "usage: git symphony mark-landed --concert <id> --train <slug> [--base-ref <ref>] [--json]\n";
+const USAGE_MARK_LANDED: &str = "\
+usage: git symphony mark-landed --concert <id> --train <slug> [--base-ref <ref>] [--json]
+  Requires base-branch ancestry and a current READY review attestation for every required
+  reviewer in review_policy (default: baker-street; opt out only at init via --no-review-gate).
+";
 const USAGE_EJECT: &str = "usage: git symphony eject --concert <id> --train <slug> --issue <owner/repo#N|N> --merge-sha <sha> --reason <text> [--json]\n";
 const USAGE_RECONCILE: &str = "usage: git symphony reconcile --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n";
 const USAGE_DISCOVERIES: &str =
@@ -820,6 +823,21 @@ fn execute_mark_landed(
     verify_mark_landed_ancestry(cid, &plan, &base_ref.display_name, |rev| {
         probe_commit_ancestry(&rt.git, rev, &base_ref.commit_oid)
     })??;
+
+    let train_tip_oid = if state.effective_review_policy().enabled {
+        let train_ref = format!("refs/heads/{}", plan.train_branch);
+        try_resolve_commit(&rt.git, &train_ref)?
+            .map(|sha| Oid::parse(&sha))
+            .transpose()?
+    } else {
+        None
+    };
+    validate_mark_landed_review_gate(
+        &state,
+        &plan.train_slug,
+        &plan.train_branch,
+        train_tip_oid.as_ref(),
+    )?;
 
     let now = rt.clock.now_iso();
     let transition = apply_mark_landed(

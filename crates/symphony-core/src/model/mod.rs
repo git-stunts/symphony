@@ -18,7 +18,9 @@ pub use identifiers::{
     ConcertId, DiscoveryKind, DiscoveryStatus, IssueId, IssueSelector, ObjectFormat, Oid, RefSlug,
     RepoSlug, TrainSlug, normalize_issue_key, parse_semaphore_capacity,
 };
-pub use review::{ReviewVerdict, TrainReviewRecord, TrainReviewStatus};
+pub use review::{
+    DEFAULT_REQUIRED_REVIEWER, ReviewPolicy, ReviewVerdict, TrainReviewRecord, TrainReviewStatus,
+};
 pub use state::{
     ConcertState, DEFAULT_TRAIN_MAX_ISSUES, EjectedTaskRecord, EjectionHold, EjectionHoldStatus,
     ParkedTask, ReconciledTaskRecord, TrainInfo, TrainIssueRecord, TrainLimits,

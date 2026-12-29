@@ -14,8 +14,8 @@ use symphony_core::error::{CoreError, DomainError, TrainLimitKind, UsageError};
 use symphony_core::graph::{AdmissionPolicy, build_admission_from_dag_only};
 use symphony_core::json::parse_json;
 use symphony_core::model::{
-    ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, IssueId, Oid, TaskaliskDag,
-    TrainIssueRecord, TrainLimits, TrainSlug,
+    ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, IssueId, Oid, ReviewPolicy,
+    TaskaliskDag, TrainIssueRecord, TrainLimits, TrainSlug,
 };
 use symphony_core::state::{
     InitInput, MergeToTrainInput, NumstatEntry, TrainDiffSummary, apply_merge_to_train,
@@ -49,6 +49,7 @@ fn minimal_state(limits: Option<TrainLimits>, boarded_count: usize) -> ConcertSt
             dag,
             admission: adm,
             train_limits: limits.unwrap_or_default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T18:00:00Z".to_owned(),
         },
         &[],
@@ -400,6 +401,7 @@ fn apply_merge_to_train_enforces_concert_cap_and_legacy_default_in_pure_state_ma
             dag,
             admission: adm,
             train_limits: TrainLimits::new(1, None, None).expect("max 1"),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T18:00:00Z".to_owned(),
         },
         &[],
