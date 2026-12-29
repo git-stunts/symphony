@@ -134,6 +134,7 @@ test_issue1_three_node_regression_probe() {
     m1=$("$SYMPHONY_BIN" merge-to-train --concert pr2 --issue x/y#1 --branch "$br_1" --json)
     sha1=$(jq -r '.merge_sha' <<<"$m1")
 
+    "$SYMPHONY_BIN" flip-train --concert pr2 >/dev/null
     c2=$("$SYMPHONY_BIN" claim-next --concert pr2 --holder w1 --json)
     wt_2=$(jq -r '.worktree' <<<"$c2")
     br_2=$(jq -r '.branch' <<<"$c2")
@@ -186,6 +187,7 @@ test_issue1_board_ab_eject_a_blocks_c_while_unrelated_proceeds() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejc1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejc1 --issue example/chain#2 --branch "$brb" >/dev/null
 
     # Eject A cleanly while B is still boarded and C is pending.
@@ -246,6 +248,7 @@ test_issue1_held_downstream_claim_cannot_board_and_survives_resume() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejh1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejh1 --issue example/chain#2 --branch "$brb" >/dev/null
 
     # Worker claims C (#3) and commits work BEFORE A is ejected.
@@ -303,7 +306,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert ejl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert ejl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --max-in-flight-trains 2 >/dev/null
 
     # Board A (#1), hold X (#5) aside temporarily so we can board B (#2) and C (#3).
     local ca wta bra ma shaa
@@ -323,6 +326,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejl1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejl1 --issue example/join#2 --branch "$brb" >/dev/null
 
     local cc wtc brc
@@ -331,6 +335,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
     wtc=$(jq -r '.worktree' <<<"$cc")
     brc=$(jq -r '.branch' <<<"$cc")
     commit_file_in_wt "$wtc" "c.txt" "C v1" "implement C"
+    "$SYMPHONY_BIN" flip-train --concert ejl1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejl1 --issue example/join#3 --branch "$brc" >/dev/null
 
     # Release X (#5) so X is still an independent open prerequisite of join D (#4).
@@ -450,6 +455,7 @@ test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_loc
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B" "B"
+    "$SYMPHONY_BIN" flip-train --concert ejcase >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue example/chain#2 --branch "$brb" >/dev/null
 
     local cc wtc brc
@@ -618,7 +624,7 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
   # 1. Held boarded task refuses flip-train (even across DAG case change); reconcile unblocks flip-train.
   (
     cd -- "$repo1"
-    "$SYMPHONY_BIN" init --concert fgheld --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" >/dev/null
+    "$SYMPHONY_BIN" init --concert fgheld --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --max-in-flight-trains 2 >/dev/null
     local ca wta bra ma shaa cu wtu bru cb wtb brb
     ca=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w1 --json)
     wta=$(jq -r '.worktree' <<<"$ca")
@@ -626,6 +632,8 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
     commit_file_in_wt "$wta" "a.txt" "A" "A"
     ma=$("$SYMPHONY_BIN" merge-to-train --concert fgheld --issue example/chain#1 --branch "$bra" --json)
     shaa=$(jq -r '.merge_sha' <<<"$ma")
+
+    "$SYMPHONY_BIN" flip-train --concert fgheld >/dev/null
 
     cu=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w2 --json)
     wtu=$(jq -r '.worktree' <<<"$cu")
@@ -689,13 +697,13 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
     "$SYMPHONY_BIN" reconcile --concert fgheld --issue "EXAMPLE/CHAIN#2" --reason "B verified" >/dev/null
     local flip_ok
     flip_ok=$("$SYMPHONY_BIN" flip-train --concert fgheld --json)
-    assert_jq_eq "$flip_ok" '.active_train.slug' "b" "flip-train succeeds after reconcile"
+    assert_jq_eq "$flip_ok" '.active_train.slug' "c" "flip-train succeeds after reconcile"
   )
 
   # 2. Ejecting held descendant on a non-empty train allows flip-train.
   (
     cd -- "$repo2"
-    "$SYMPHONY_BIN" init --concert fgejdesc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" >/dev/null
+    "$SYMPHONY_BIN" init --concert fgejdesc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --max-in-flight-trains 2 >/dev/null
     local ca wta bra ma shaa cu wtu bru cb wtb brb mb shab
     ca=$("$SYMPHONY_BIN" claim-next --concert fgejdesc --holder w1 --json)
     wta=$(jq -r '.worktree' <<<"$ca")
@@ -703,6 +711,8 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
     commit_file_in_wt "$wta" "a.txt" "A" "A"
     ma=$("$SYMPHONY_BIN" merge-to-train --concert fgejdesc --issue example/chain#1 --branch "$bra" --json)
     shaa=$(jq -r '.merge_sha' <<<"$ma")
+
+    "$SYMPHONY_BIN" flip-train --concert fgejdesc >/dev/null
 
     cu=$("$SYMPHONY_BIN" claim-next --concert fgejdesc --holder w2 --json)
     wtu=$(jq -r '.worktree' <<<"$cu")
@@ -718,11 +728,11 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
     shab=$(jq -r '.merge_sha' <<<"$mb")
 
     "$SYMPHONY_BIN" eject --concert fgejdesc --train a --issue example/chain#1 --merge-sha "$shaa" --reason "A bad" >/dev/null
-    "$SYMPHONY_BIN" eject --concert fgejdesc --train a --issue example/chain#2 --merge-sha "$shab" --reason "drop B" >/dev/null
+    "$SYMPHONY_BIN" eject --concert fgejdesc --train b --issue example/chain#2 --merge-sha "$shab" --reason "drop B" >/dev/null
 
     local flip_ej
     flip_ej=$("$SYMPHONY_BIN" flip-train --concert fgejdesc --json)
-    assert_jq_eq "$flip_ej" '.active_train.slug' "b" "flip-train succeeds after ejecting held descendant"
+    assert_jq_eq "$flip_ej" '.active_train.slug' "c" "flip-train succeeds after ejecting held descendant"
   )
 
   # 3. Hold on claimed-but-unboarded task does not block departure when boarded tasks are clean.

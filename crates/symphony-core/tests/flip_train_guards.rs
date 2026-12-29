@@ -87,7 +87,9 @@ fn init_chain_concert(
             receipt: None,
             dag,
             admission: adm,
-            train_limits: TrainLimits::default(),
+            train_limits: TrainLimits::default()
+                .with_max_in_flight_trains(2)
+                .expect("valid max_in_flight_trains"),
             review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
@@ -216,6 +218,16 @@ fn apply_flip_train_refuses_held_boarded_task_and_succeeds_after_reconcile() {
     // Oracle: Issue #11 Acceptance 2 & 3 — held boarded issue blocks departure; reconcile unblocks.
     let (dag, state, disc) = init_chain_concert("heldrec", false, Vec::new());
     let (state, i1) = claim_and_board_next(&dag, &state, "w1", '1', "2026-12-29T00:01:00Z");
+    // Flip a -> b before boarding Wave 1 #2 (Issue #25 anti-chain wave boundary).
+    let state = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:01:30Z".to_owned(),
+        },
+    )
+    .expect("flip a -> b")
+    .state;
     let (state, i9) = claim_and_board_next(&dag, &state, "w2", '9', "2026-12-29T00:02:00Z");
     let (state, i2) = claim_and_board_next(&dag, &state, "w1", '2', "2026-12-29T00:03:00Z");
     assert_eq!(
@@ -255,7 +267,7 @@ fn apply_flip_train_refuses_held_boarded_task_and_succeeds_after_reconcile() {
             ref slug,
             ref held_issues,
         }) if concert_id == "heldrec"
-            && slug == "a"
+            && slug == "b"
             && held_issues == &vec!["example/chain#2".to_owned()]
     ));
     assert!(err.to_string().contains("example/chain#2"));
@@ -295,7 +307,7 @@ fn apply_flip_train_refuses_held_boarded_task_and_succeeds_after_reconcile() {
         },
     )
     .expect("flip-train must succeed after reconcile");
-    assert_eq!(flipped.new_active_train.slug.as_str(), "b");
+    assert_eq!(flipped.new_active_train.slug.as_str(), "c");
 }
 
 #[test]
@@ -303,6 +315,15 @@ fn apply_flip_train_succeeds_after_ejecting_held_descendant_on_non_empty_train()
     // Oracle: Issue #11 Acceptance 3 — ejecting held descendant leaves clean boarded work -> allowed.
     let (dag, state, disc) = init_chain_concert("ejdesc", false, Vec::new());
     let (state, _) = claim_and_board_next(&dag, &state, "w1", '1', "2026-12-29T00:01:00Z");
+    let state = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:01:30Z".to_owned(),
+        },
+    )
+    .expect("flip a -> b")
+    .state;
     let (state, _) = claim_and_board_next(&dag, &state, "w2", '9', "2026-12-29T00:02:00Z");
     let (state, _) = claim_and_board_next(&dag, &state, "w1", '2', "2026-12-29T00:03:00Z");
 
@@ -338,7 +359,7 @@ fn apply_flip_train_succeeds_after_ejecting_held_descendant_on_non_empty_train()
         &ej1.discoveries,
         &[],
         &EjectInput {
-            train_slug: TrainSlug::parse("a").expect("a"),
+            train_slug: TrainSlug::parse("b").expect("b"),
             issue: IssueId::parse("example/chain#2").expect("id"),
             merge_sha: sha1('2'),
             revert_sha: sha1('d'),
@@ -356,7 +377,7 @@ fn apply_flip_train_succeeds_after_ejecting_held_descendant_on_non_empty_train()
         },
     )
     .expect("flip-train succeeds once held descendant is ejected and #9 remains boarded");
-    assert_eq!(flipped.new_active_train.slug.as_str(), "b");
+    assert_eq!(flipped.new_active_train.slug.as_str(), "c");
 }
 
 #[test]

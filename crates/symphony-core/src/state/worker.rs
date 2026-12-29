@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use crate::error::{CoreError, DomainError};
 use crate::graph::{
     FrontierContext, FrontierEntry, check_prereqs_satisfied, compute_frontier_details,
+    find_wave_boundary_blockers,
 };
 use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::normalize_issue_key;
@@ -303,11 +304,13 @@ pub fn validate_verified_tip(
 /// 1. The claim belongs to `target_concert`.
 /// 2. The issue carries no active ejection hold (matched case-insensitively).
 /// 3. All direct and transitive prerequisites are satisfied and hold-free.
+/// 4. No direct or transitive prerequisite is currently boarded on `state.active_train`
+///    (anti-chain wave-boundary invariant).
 ///
 /// # Errors
 ///
-/// Returns [`DomainError::ClaimConcertMismatch`], [`DomainError::EjectionHoldActive`], or
-/// [`DomainError::PrerequisitesUnsatisfied`].
+/// Returns [`DomainError::ClaimConcertMismatch`], [`DomainError::EjectionHoldActive`],
+/// [`DomainError::PrerequisitesUnsatisfied`], or [`DomainError::WaveBoundary`].
 pub fn validate_board_preconditions(
     dag_container: &DagContainer,
     state: &ConcertState,
@@ -344,6 +347,20 @@ pub fn validate_board_preconditions(
         return Err(DomainError::PrerequisitesUnsatisfied {
             issue: canonical_issue.as_str().to_owned(),
             unsatisfied: prereq.unsatisfied,
+        });
+    }
+
+    let active_slug = state.active_train.slug.as_str();
+    let active_issues = state
+        .train_issues
+        .get(active_slug)
+        .map_or(&[][..], Vec::as_slice);
+    let blocking_boarded_issues =
+        find_wave_boundary_blockers(dag_container, active_issues, canonical_issue.as_str());
+    if !blocking_boarded_issues.is_empty() {
+        return Err(DomainError::WaveBoundary {
+            active_train: state.active_train.branch.clone(),
+            blocking_boarded_issues,
         });
     }
 

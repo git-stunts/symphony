@@ -40,6 +40,8 @@ const CLAIM_NEXT_USAGE: &str =
 const MERGE_TO_TRAIN_USAGE: &str = "\
 usage: git symphony merge-to-train --concert <id> --issue <owner/repo#N|N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]
   Note: --train-max <n> (or SYMPHONY_TRAIN_MAX) may only tighten, never bypass, the concert's persisted train_limits.max_issues cap.
+  Refuses with exit 1 (reason: wave_boundary) if any direct or transitive prerequisite is already
+  boarded on the active train; run 'git symphony flip-train --concert <id>' before boarding the next wave.
 ";
 const PARK_USAGE: &str = "usage: git symphony park --concert <id> --issue <owner/repo#N|N> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--evidence <file>] [--remote <name>] [--json]\n";
 const UNPARK_USAGE: &str = "usage: git symphony unpark --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n";
@@ -192,7 +194,7 @@ pub fn cmd_merge_to_train(args: &[String], stdout: &mut dyn Write, stderr: &mut 
         };
         let cwd = current_working_dir()?;
         let rt = WorkerRuntime::init(&cwd)?;
-        let verified = pre_boarding_verify(&rt, &opts)?;
+        let verified = pre_boarding_verify(&rt, &opts, stdout)?;
         let req = LockRequest {
             note: format!("merge-to-train {} {}", opts.concert_id, opts.issue_raw),
             keys: vec![
@@ -1290,6 +1292,7 @@ fn render_claim_next_output(
 fn pre_boarding_verify(
     rt: &WorkerRuntime,
     opts: &MergeToTrainOpts,
+    stdout: &mut dyn Write,
 ) -> Result<Option<VerifiedTipEvidence>, CmdError> {
     let loaded = load_concert(&rt.git, &opts.concert_id)?;
     let Some(verify_cmd) = loaded
@@ -1325,6 +1328,8 @@ fn pre_boarding_verify(
         &canonical,
         &branch,
         &task_wt,
+        opts.json_out,
+        stdout,
     )?;
 
     let (task_wt_path, tip_sha) =
@@ -1543,6 +1548,8 @@ fn locked_merge_to_train(
         &canonical,
         &branch,
         &task_wt,
+        opts.json_out,
+        stdout,
     )?;
 
     let train_wt =
@@ -1837,6 +1844,10 @@ fn format_train_limit_error(
     ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "precondition refusal formatting needs claim, train, and output context"
+)]
 fn validate_merge_preconditions(
     loaded: &LoadedConcert,
     claim: &ClaimPayload,
@@ -1844,6 +1855,8 @@ fn validate_merge_preconditions(
     canonical: &IssueId,
     branch: &str,
     task_wt: &str,
+    json_out: bool,
+    stdout: &mut dyn Write,
 ) -> Result<(), CmdError> {
     match validate_board_preconditions(&loaded.dag, &loaded.state, claim, concert_id, canonical) {
         Ok(()) => Ok(()),
@@ -1856,6 +1869,49 @@ fn validate_merge_preconditions(
             Err(CmdError::domain_raw(format!(
                 "{PROGRAM_NAME}: refusing to board {issue}: unsatisfied or held prerequisite(s): {}\n  Your claim, branch ({branch}), and worktree ({task_wt}) have been preserved.\n",
                 unsatisfied.join(", ")
+            )))
+        }
+        Err(DomainError::WaveBoundary {
+            active_train,
+            blocking_boarded_issues,
+        }) => {
+            if json_out {
+                let mut obj = JsonObject::new();
+                obj.insert(String::from("event"), JsonValue::from("merge-to-train"));
+                obj.insert(String::from("ok"), JsonValue::from(false));
+                obj.insert(String::from("reason"), JsonValue::from("wave_boundary"));
+                obj.insert(
+                    String::from("concert_id"),
+                    JsonValue::from(concert_id.as_str()),
+                );
+                obj.insert(String::from("issue"), JsonValue::from(canonical.as_str()));
+                obj.insert(
+                    String::from("train"),
+                    JsonValue::from(loaded.state.active_train.slug.as_str()),
+                );
+                obj.insert(
+                    String::from("active_train"),
+                    JsonValue::from(active_train.as_str()),
+                );
+                obj.insert(
+                    String::from("blocking_boarded_issues"),
+                    JsonValue::Array(
+                        blocking_boarded_issues
+                            .iter()
+                            .map(|id| JsonValue::from(id.as_str()))
+                            .collect(),
+                    ),
+                );
+                obj.insert(String::from("train_ready_to_depart"), JsonValue::from(true));
+                obj.insert(String::from("claim_preserved"), JsonValue::from(true));
+                obj.insert(String::from("branch"), JsonValue::from(branch));
+                obj.insert(String::from("worktree"), JsonValue::from(task_wt));
+                let text = format!("{}\n", JsonValue::Object(obj).to_pretty_string());
+                write_out(stdout, &text)?;
+            }
+            Err(CmdError::domain_raw(format!(
+                "{PROGRAM_NAME}: refusing to board {canonical} onto {active_train} (wave_boundary): prerequisite(s) already boarded on active_train: {}\n  Your claim, branch ({branch}), and worktree ({task_wt}) have been preserved.\n  Recovery: run 'git symphony flip-train --concert {concert_id}' to start the next stacked train, then retry merge-to-train (train_ready_to_depart: true).\n",
+                blocking_boarded_issues.join(", ")
             )))
         }
         Err(other) => Err(other.into()),

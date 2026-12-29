@@ -150,6 +150,8 @@ impl CliFixture {
                 self.plan.to_str().expect("utf8 plan"),
                 "--worktrees",
                 self.wt.to_str().expect("utf8 wt"),
+                "--max-in-flight-trains",
+                "2",
                 "--json",
             ],
         );
@@ -443,21 +445,32 @@ fn flip_train_refuses_train_emptied_after_ejecting_all_boarded_issues() {
     assert_eq!(snapshot_repo(&fx.repo, "fgejempty"), before);
 }
 
+fn assert_flip_ok(repo: &Path, concert: &str) {
+    let out = run_cli(repo, &["flip-train", "--concert", concert]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "flip-train stderr: {}",
+        stderr_str(&out)
+    );
+}
+
 #[test]
 fn flip_train_refuses_held_boarded_task_including_case_mismatch_then_succeeds_after_reconcile() {
     // Oracle: Issue #11 Acceptance 2 & 3 + Known failure mode (case mismatch on issue key).
     let fx = CliFixture::new("held-reconcile");
     fx.init_concert("fgheld");
 
-    // Board #1 (A), #9 (U), and #2 (B depends on A).
+    // Board #1 (A) on train a, flip a -> b (Issue #25 wave boundary), then board #9 (U) and #2 (B) on train b.
     let (i1, sha1) = fx.claim_and_board("fgheld", "w1", "a.txt", "A\n");
     assert_eq!(i1, "example/chain#1");
+    assert_flip_ok(&fx.repo, "fgheld");
     let (i9, _) = fx.claim_and_board("fgheld", "w2", "u.txt", "U\n");
     assert_eq!(i9, "example/chain#9");
     let (i2, _) = fx.claim_and_board("fgheld", "w1", "b.txt", "B\n");
     assert_eq!(i2, "example/chain#2");
 
-    // Eject #1 -> #2 is boarded on train a and now carries an active ejection_hold.
+    // Eject #1 from train a -> #2 is boarded on active train b and now carries an active ejection_hold.
     let ej = run_cli(
         &fx.repo,
         &[
@@ -490,7 +503,7 @@ fn flip_train_refuses_held_boarded_task_including_case_mismatch_then_succeeds_af
         "expected held issue named in stderr: {blocked_err}"
     );
     assert_eq!(snapshot_repo(&fx.repo, "fgheld"), before);
-    assert!(!fx.wt.join("fgheld/train-b").exists());
+    assert!(!fx.wt.join("fgheld/train-c").exists());
 
     // Refresh DAG with UPPERCASE repo casing; train_issues still holds lowercase #2 vs uppercase DAG.
     fx.refresh_uppercase_dag("fgheld");
@@ -553,9 +566,9 @@ fn flip_train_refuses_held_boarded_task_including_case_mismatch_then_succeeds_af
             .get("active_train")
             .and_then(|v| v.get("slug"))
             .and_then(JsonValue::as_str),
-        Some("b")
+        Some("c")
     );
-    assert!(fx.wt.join("fgheld/train-b").is_dir());
+    assert!(fx.wt.join("fgheld/train-c").is_dir());
 }
 
 #[test]
@@ -565,6 +578,7 @@ fn flip_train_succeeds_after_ejecting_held_descendant_on_non_empty_train() {
     fx.init_concert("fgejdesc");
 
     let (_, sha1) = fx.claim_and_board("fgejdesc", "w1", "a.txt", "A\n");
+    assert_flip_ok(&fx.repo, "fgejdesc");
     let (_, _) = fx.claim_and_board("fgejdesc", "w2", "u.txt", "U\n");
     let (_, sha2) = fx.claim_and_board("fgejdesc", "w1", "b.txt", "B\n");
 
@@ -586,12 +600,12 @@ fn flip_train_succeeds_after_ejecting_held_descendant_on_non_empty_train() {
     );
     assert_eq!(ej1.status.code(), Some(0));
 
-    // Held #2 blocks departure.
+    // Held #2 blocks departure of active train b.
     let blocked = run_cli(&fx.repo, &["flip-train", "--concert", "fgejdesc"]);
     assert_eq!(blocked.status.code(), Some(1));
     assert!(stderr_str(&blocked).contains("example/chain#2"));
 
-    // Eject #2 -> #9 remains cleanly boarded on train a -> flip-train succeeds.
+    // Eject #2 from train b -> #9 remains cleanly boarded on train b -> flip-train succeeds.
     let ej2 = run_cli(
         &fx.repo,
         &[
@@ -599,7 +613,7 @@ fn flip_train_succeeds_after_ejecting_held_descendant_on_non_empty_train() {
             "--concert",
             "fgejdesc",
             "--train",
-            "a",
+            "b",
             "--issue",
             "example/chain#2",
             "--merge-sha",

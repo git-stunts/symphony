@@ -416,6 +416,14 @@ pub enum DomainError {
         /// Human-readable list of every unreached issue and commit SHA / ref.
         unreached: Vec<String>,
     },
+    /// Boarding refused because one or more direct or transitive prerequisites are already
+    /// boarded on `active_train` (anti-chain wave-boundary invariant).
+    WaveBoundary {
+        /// Active train branch name (e.g. `train/sym1/a`).
+        active_train: String,
+        /// Sorted canonical IDs of blocking prerequisites currently boarded on `active_train`.
+        blocking_boarded_issues: Vec<String>,
+    },
     /// Marking a train landed was refused because the train tip lacks a current `READY`
     /// review attestation for one or more required reviewers.
     ReviewGateFailed(Box<ReviewGateFailure>),
@@ -523,6 +531,7 @@ impl fmt::Display for DomainError {
             | Self::InvalidReviewVerdict { .. }
             | Self::ReviewShaMismatch { .. }
             | Self::TrainCommitsNotLanded { .. }
+            | Self::WaveBoundary { .. }
             | Self::ReviewGateFailed(_)
             | Self::MaxInFlightTrainsReached { .. }
             | Self::VerifyTipMismatch { .. } => self.fmt_train_and_review(f),
@@ -579,6 +588,14 @@ impl DomainError {
                 f,
                 "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
                 unreached.join("; ")
+            ),
+            Self::WaveBoundary {
+                active_train,
+                blocking_boarded_issues,
+            } => write!(
+                f,
+                "refusing to board onto {active_train} (wave_boundary): prerequisite(s) already boarded on active train: {}",
+                blocking_boarded_issues.join(", ")
             ),
             Self::ReviewGateFailed(failure) => fmt_review_gate_failed(failure, f),
             Self::VerifyTipMismatch {

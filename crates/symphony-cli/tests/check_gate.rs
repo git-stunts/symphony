@@ -564,9 +564,16 @@ fn check_gate_refuses_empty_train_and_active_ejection_holds() {
     let ej = parse_stdout_json(&empty_out);
     assert_eq!(refusal_codes(&ej), vec!["train_empty"]);
 
-    // 2. Board #1, then #2 (which depends on #1), then eject #1 -> #2 has active ejection hold!
+    // 2. Board #1 and #3 on train a, flip a -> b (Issue #25 wave boundary), board #2 on train b,
+    //    then eject #1 from train a -> #2 on train b has an active ejection hold!
     let (i1, sha1) = claim_and_board(&repo, "gh1", "w1", "one.txt");
     let (_i3, _sha3) = claim_and_board(&repo, "gh1", "w2", "three.txt");
+    assert_eq!(
+        run_cli(&repo, &["flip-train", "--concert", "gh1"])
+            .status
+            .code(),
+        Some(0)
+    );
     let (_i2, _sha2) = claim_and_board(&repo, "gh1", "w3", "two.txt");
     let eject = run_cli(
         &repo,
@@ -591,12 +598,12 @@ fn check_gate_refuses_empty_train_and_active_ejection_holds() {
         stderr_str(&eject)
     );
 
-    let post_eject_head = run_git_ok(&repo, &["rev-parse", "refs/heads/train/gh1/a"]);
-    record_review(&repo, "gh1", "a", "baker-street", "READY", &post_eject_head);
+    let train_b_head = run_git_ok(&repo, &["rev-parse", "refs/heads/train/gh1/b"]);
+    record_review(&repo, "gh1", "b", "baker-street", "READY", &train_b_head);
 
     let held_out = run_cli(
         &repo,
-        &["check-gate", "--concert", "gh1", "--train", "a", "--json"],
+        &["check-gate", "--concert", "gh1", "--train", "b", "--json"],
     );
     assert_eq!(held_out.status.code(), Some(1));
     let hj = parse_stdout_json(&held_out);
