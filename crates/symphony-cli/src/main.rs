@@ -6,6 +6,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use symphony_cli::commands::conductor;
 use symphony_core::metadata::{PROGRAM_NAME, version_banner};
 
 const EXIT_USAGE: u8 = 2;
@@ -15,6 +16,15 @@ git-symphony — Git-native rolling-frontier merge train orchestrator for Taskal
 
 Usage:
   git symphony <command> [options]
+
+Conductor & Dispatcher commands:
+  flip-train         Create stacked next train off active train; mark prior train in-flight
+  mark-landed        Mark a train as landed on main
+  eject              Cleanly revert (-m 1) a boarded merge and hold impacted downstream tasks
+  reconcile          Clear an ejection hold on an impacted task once its prerequisites are restored
+  discoveries        Read the durable FIFO discovery queue
+  discovery-add      Append a discovery ticket without parking a task
+  discovery-resolve  Resolve a discovery ticket (alias: discovery-ack)
 
 General:
   version, --version Print version
@@ -45,10 +55,21 @@ where
             }
             ExitCode::SUCCESS
         }
-        unknown => {
+        subcmd => {
+            let rest: Vec<String> = args.collect();
+            let cwd = match env::current_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{PROGRAM_NAME}: failed to read current dir: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(code) = conductor::dispatch(subcmd, &rest, &cwd, stdout, stderr) {
+                return ExitCode::from(code);
+            }
             let _ = writeln!(
                 stderr,
-                "{PROGRAM_NAME}: unknown command: {unknown} (run 'git symphony --help')"
+                "{PROGRAM_NAME}: unknown command: {subcmd} (run 'git symphony --help')"
             );
             ExitCode::from(EXIT_USAGE)
         }
