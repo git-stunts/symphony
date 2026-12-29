@@ -102,8 +102,18 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
     state_after=$(git rev-parse refs/symphony/concerts/rev2/state)
     assert_eq "$state_before" "$state_after" "refusals must not mutate concert state"
 
-    # Flip train a -> b, remove train a branch ref -> missing branch fails closed with exit 1.
+    # Board one issue so train a is non-empty for flip-train (#11), flip a -> b,
+    # merge train/rev2/a to main for mark-landed (#13), then remove train a branch ref.
+    local c1 wt1 br1
+    c1=$("$SYMPHONY_BIN" claim-next --concert rev2 --holder w1 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt1" "boarded.txt" "boarded" "implement #1"
+    "$SYMPHONY_BIN" merge-to-train --concert rev2 --issue 1 --branch "$br1" >/dev/null
+    train_head=$(git -C "$train_wt" rev-parse --verify HEAD)
+
     "$SYMPHONY_BIN" flip-train --concert rev2 >/dev/null
+    git merge --no-ff -m "land train a" train/rev2/a >/dev/null
     git worktree remove --force "$train_wt"
     git branch -D train/rev2/a >/dev/null
     if "$SYMPHONY_BIN" record-review --concert rev2 --train a --reviewer baker-street \

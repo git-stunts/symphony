@@ -41,7 +41,7 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--remote <name>]
+                         [--adopt-train <branch>] [--boarded <csv>] [--verify-cmd <cmd>] [--remote <name>]
                          [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>] [--json]
 ";
 const STATUS_USAGE: &str = "usage: git symphony status --concert <id> [--json]\n";
@@ -501,6 +501,7 @@ struct InitArgs {
     remote: Option<String>,
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
+    verify_cmd: Option<String>,
     train_limits: TrainLimits,
     json_out: bool,
 }
@@ -510,6 +511,10 @@ enum ParseOutcome<T> {
     Args(T),
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI option parser covers all init flags in a single linear loop"
+)]
 fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> {
     let mut concert_raw: Option<String> = None;
     let mut roadmap: Option<String> = None;
@@ -524,6 +529,7 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
     let mut remote: Option<String> = None;
     let mut adopt_train: Option<String> = None;
     let mut boarded_csv: Option<String> = None;
+    let mut verify_cmd_raw: Option<String> = None;
     let mut train_max_issues_raw: Option<String> = None;
     let mut train_max_files_raw: Option<String> = None;
     let mut train_max_lines_raw: Option<String> = None;
@@ -552,6 +558,9 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
             "--remote" => remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--adopt-train" => adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--boarded" => boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--verify-cmd" => {
+                verify_cmd_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
             "--train-max-issues" => {
                 train_max_issues_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
             }
@@ -585,6 +594,13 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         .map(RepoSlug::parse)
         .transpose()?;
     validate_dag_plan_file_args("init", dag_file.as_deref(), plan_file.as_deref())?;
+    let verify_cmd = match verify_cmd_raw {
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(CmdError::usage("init: --verify-cmd must not be empty"));
+        }
+        Some(raw) => Some(raw),
+        None => None,
+    };
     let train_limits = resolve_init_train_limits(
         train_max_issues_raw.as_deref(),
         train_max_files_raw.as_deref(),
@@ -605,6 +621,7 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         remote,
         adopt_train,
         boarded_csv,
+        verify_cmd,
         train_limits,
         json_out,
     }))
@@ -898,6 +915,7 @@ fn execute_locked_init<Out: Write>(
             worktrees_dir: worktrees_dir.to_owned(),
             remote: args.remote.clone(),
             base_branch: base_branch.to_owned(),
+            verify_cmd: args.verify_cmd.clone(),
             train_slug: train.slug.clone(),
             train_branch: train.branch.clone(),
             train_worktree: train.worktree.clone(),
@@ -1377,6 +1395,10 @@ fn build_status_state_fields(
     out.insert(
         String::from("remote"),
         JsonValue::from(state.remote.as_deref()),
+    );
+    out.insert(
+        String::from("verify_cmd"),
+        JsonValue::from(state.verify_cmd.as_deref()),
     );
     out.insert(
         String::from("active_train"),

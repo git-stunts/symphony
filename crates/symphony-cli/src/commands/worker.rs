@@ -17,9 +17,10 @@ use symphony_core::model::{
 };
 use symphony_core::state::{
     ClaimNextInput, MergeToTrainInput, ParkInput, ReclaimInput, TrainDiffSummary, UnparkInput,
-    apply_merge_to_train, apply_park, apply_reclaim, apply_unpark, parse_numstat_z,
-    parse_positive_train_limit, plan_claim_next, resolve_issue_selector, summarize_cumulative_diff,
-    train_caps_reached, validate_board_preconditions, validate_train_limits,
+    VerifiedTipEvidence, apply_merge_to_train, apply_park, apply_reclaim, apply_unpark,
+    parse_numstat_z, parse_positive_train_limit, plan_claim_next, resolve_issue_selector,
+    summarize_cumulative_diff, train_caps_reached, validate_board_preconditions,
+    validate_train_limits, validate_verified_tip,
 };
 
 use crate::adapters::{
@@ -29,6 +30,7 @@ use crate::adapters::{
 
 const EXIT_OK: u8 = 0;
 const MAX_EVIDENCE_BYTES: u64 = 16_384;
+const MAX_VERIFY_OUTPUT_CHARS: usize = 4_096;
 const REMOTE_CLAIM_MAX_ATTEMPTS: usize = 10;
 const REMOTE_ADMISSION_RELEASE_ATTEMPTS: usize = 5;
 const ADMISSION_REF: &str = "refs/symphony/admission";
@@ -190,6 +192,7 @@ pub fn cmd_merge_to_train(args: &[String], stdout: &mut dyn Write, stderr: &mut 
         };
         let cwd = current_working_dir()?;
         let rt = WorkerRuntime::init(&cwd)?;
+        let verified = pre_boarding_verify(&rt, &opts)?;
         let req = LockRequest {
             note: format!("merge-to-train {} {}", opts.concert_id, opts.issue_raw),
             keys: vec![
@@ -198,8 +201,9 @@ pub fn cmd_merge_to_train(args: &[String], stdout: &mut dyn Write, stderr: &mut 
                 format!("symphony/concerts/{}/state", opts.concert_id),
             ],
         };
-        rt.locks
-            .with_lock(&req, |_| locked_merge_to_train(&rt, &opts, stdout, err_out))?
+        rt.locks.with_lock(&req, |_| {
+            locked_merge_to_train(&rt, &opts, verified.as_ref(), stdout, err_out)
+        })?
     })
 }
 
@@ -1283,9 +1287,231 @@ fn render_claim_next_output(
 // merge-to-train
 // ============================================================================
 
+fn pre_boarding_verify(
+    rt: &WorkerRuntime,
+    opts: &MergeToTrainOpts,
+) -> Result<Option<VerifiedTipEvidence>, CmdError> {
+    let loaded = load_concert(&rt.git, &opts.concert_id)?;
+    let Some(verify_cmd) = loaded
+        .state
+        .verify_cmd
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+
+    let effective_remote = opts.remote.as_deref().or(loaded.state.remote.as_deref());
+    let before_claims = list_all_claims(&rt.git, effective_remote)?;
+    let canonical = resolve_issue_selector(
+        &loaded.dag,
+        Some(&loaded.state),
+        &before_claims,
+        &opts.issue_selector,
+    )?;
+    let active_claim = find_claim_ref_for_issue(&rt.git, &canonical)?
+        .ok_or_else(|| CmdError::domain(format!("issue '{canonical}' is not currently claimed")))?;
+    let branch = opts
+        .branch
+        .clone()
+        .unwrap_or_else(|| active_claim.payload.branch.clone());
+    let task_wt = active_claim.payload.worktree.clone();
+
+    validate_merge_preconditions(
+        &loaded,
+        &active_claim.payload,
+        &opts.concert_id,
+        &canonical,
+        &branch,
+        &task_wt,
+    )?;
+
+    let (task_wt_path, tip_sha) =
+        resolve_task_worktree_for_verify(&rt.git, &branch, &task_wt, opts.branch.is_some())?;
+    ensure_clean_task_worktree(
+        &rt.git,
+        &task_wt_path,
+        &canonical,
+        &branch,
+        "before running verify_cmd",
+    )?;
+    run_verify_subprocess(
+        &verify_cmd,
+        &task_wt_path,
+        &opts.concert_id,
+        &canonical,
+        &branch,
+        &tip_sha,
+    )?;
+    ensure_clean_task_worktree(
+        &rt.git,
+        &task_wt_path,
+        &canonical,
+        &branch,
+        "after running verify_cmd",
+    )?;
+
+    Ok(Some(VerifiedTipEvidence {
+        issue: canonical,
+        branch,
+        tip_sha: Oid::parse(&tip_sha)?,
+        verify_cmd,
+    }))
+}
+
+fn resolve_task_worktree_for_verify(
+    git: &GitAdapter,
+    branch: &str,
+    claim_worktree: &str,
+    branch_overridden: bool,
+) -> Result<(PathBuf, String), CmdError> {
+    if !git.branch_exists(branch)? {
+        return Err(CmdError::domain(format!(
+            "merge-to-train: branch does not exist: {branch}"
+        )));
+    }
+    let tip_sha = git.resolve_commit(&format!("refs/heads/{branch}"), None)?;
+    let claimed_path = PathBuf::from(claim_worktree);
+    let wt_path = if !branch_overridden && claimed_path.is_dir() {
+        claimed_path
+    } else if let Some(found) = git.find_worktree_for_branch(branch)? {
+        found
+    } else if claimed_path.is_dir() {
+        claimed_path
+    } else {
+        return Err(CmdError::domain(format!(
+            "merge-to-train: task worktree missing at {claim_worktree} (cannot run verify_cmd)"
+        )));
+    };
+    let wt_head = git.resolve_commit("HEAD", Some(&wt_path))?;
+    if wt_head != tip_sha {
+        return Err(CmdError::domain(format!(
+            "merge-to-train: task worktree {} HEAD ({wt_head}) does not match refs/heads/{branch} ({tip_sha})",
+            wt_path.display()
+        )));
+    }
+    Ok((wt_path, tip_sha))
+}
+
+fn ensure_clean_task_worktree(
+    git: &GitAdapter,
+    task_wt: &Path,
+    canonical: &IssueId,
+    branch: &str,
+    phase: &str,
+) -> Result<(), CmdError> {
+    let dirty = git.worktree_dirty_entries(task_wt)?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let preview: Vec<&str> = dirty.iter().take(5).map(String::as_str).collect();
+    Err(CmdError::domain_raw(format!(
+        "{PROGRAM_NAME}: merge-to-train: refusing to board {canonical} ({branch}): task worktree {} has uncommitted changes {phase}: {}\n  Your claim, branch ({branch}), and worktree ({}) have been preserved.\n",
+        task_wt.display(),
+        preview.join(", "),
+        task_wt.display()
+    )))
+}
+
+fn run_verify_subprocess(
+    verify_cmd: &str,
+    task_wt: &Path,
+    concert_id: &ConcertId,
+    canonical: &IssueId,
+    branch: &str,
+    tip_sha: &str,
+) -> Result<(), CmdError> {
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(verify_cmd)
+        .current_dir(task_wt)
+        .env("SYMPHONY_CONCERT_ID", concert_id.as_str())
+        .env("SYMPHONY_ISSUE", canonical.as_str())
+        .env("SYMPHONY_BRANCH", branch)
+        .env("SYMPHONY_TASK_TIP_SHA", tip_sha)
+        .env("SYMPHONY_TASK_WORKTREE", task_wt)
+        .output()
+        .map_err(|err| {
+            CmdError::domain(format!(
+                "merge-to-train: failed to spawn verify_cmd via bash: {err}"
+            ))
+        })?;
+    if out.status.success() {
+        return Ok(());
+    }
+
+    let status_desc = out.status.code().map_or_else(
+        || String::from("terminated by signal"),
+        |code| format!("exit status {code}"),
+    );
+    let stderr_text = String::from_utf8_lossy(&out.stderr);
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    let mut detail = String::new();
+    if !stderr_text.trim().is_empty() {
+        detail.push_str(stderr_text.trim());
+    }
+    if !stdout_text.trim().is_empty() {
+        if !detail.is_empty() {
+            detail.push('\n');
+        }
+        detail.push_str(stdout_text.trim());
+    }
+    let clipped: String = detail.chars().take(MAX_VERIFY_OUTPUT_CHARS).collect();
+    let output_section = if clipped.is_empty() {
+        String::new()
+    } else {
+        format!("  Output:\n  {clipped}\n")
+    };
+
+    Err(CmdError::domain_raw(format!(
+        "{PROGRAM_NAME}: merge-to-train: pre-boarding verify_cmd failed ({status_desc}) for {canonical} at {tip_sha}\n  Command: {verify_cmd}\n{output_section}  Your claim, branch ({branch}), and worktree ({}) have been preserved.\n",
+        task_wt.display()
+    )))
+}
+
+struct LockedVerifyContext<'a> {
+    canonical: &'a IssueId,
+    branch: &'a str,
+    task_wt: &'a str,
+    branch_overridden: bool,
+    task_tip_sha: &'a str,
+}
+
+fn verify_locked_tip_and_cleanliness(
+    git: &GitAdapter,
+    state: &ConcertState,
+    ctx: &LockedVerifyContext<'_>,
+    verified: Option<&VerifiedTipEvidence>,
+) -> Result<(), CmdError> {
+    let task_tip_oid = Oid::parse(ctx.task_tip_sha)?;
+    validate_verified_tip(state, ctx.canonical, ctx.branch, &task_tip_oid, verified)?;
+    if state
+        .verify_cmd
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        let (verify_wt, _) =
+            resolve_task_worktree_for_verify(git, ctx.branch, ctx.task_wt, ctx.branch_overridden)?;
+        ensure_clean_task_worktree(
+            git,
+            &verify_wt,
+            ctx.canonical,
+            ctx.branch,
+            "under merge lock",
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "locked merge-to-train coordinates preconditions, limits, verified tip, merge, persistence, and reporting"
+)]
 fn locked_merge_to_train(
     rt: &WorkerRuntime,
     opts: &MergeToTrainOpts,
+    verified: Option<&VerifiedTipEvidence>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), CmdError> {
@@ -1335,6 +1561,18 @@ fn locked_merge_to_train(
     let task_tip_sha = rt
         .git
         .resolve_commit(&format!("refs/heads/{branch}"), None)?;
+    verify_locked_tip_and_cleanliness(
+        &rt.git,
+        &loaded.state,
+        &LockedVerifyContext {
+            canonical: &canonical,
+            branch: &branch,
+            task_wt: &task_wt,
+            branch_overridden: opts.branch.is_some(),
+            task_tip_sha: &task_tip_sha,
+        },
+        verified,
+    )?;
     let pending_ref = canonical.pending_merge_ref(&opts.concert_id);
     let merge_msg = format!(
         "symphony({}): board {canonical} ({branch})",
