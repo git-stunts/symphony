@@ -12,11 +12,12 @@ pub use concert::{
     apply_refresh_dag, init_concert, resolve_issue_selector,
 };
 pub use conductor::{
-    EjectInput, EjectTransition, FlipTrainInput, FlipTrainTransition, MarkLandedInput,
-    MarkLandedTransition, ReconcileInput, ReconcileTransition, RecordReviewInput,
-    RecordReviewTransition, apply_eject, apply_flip_train, apply_mark_landed, apply_reconcile,
-    apply_record_review, compute_train_review_status, find_reviewable_train,
-    validate_eject_boarding,
+    AncestryProbe, BoardedCommitCheck, EjectInput, EjectTransition, FlipTrainInput,
+    FlipTrainTransition, MarkLandedAncestryPlan, MarkLandedInput, MarkLandedTransition,
+    ReconcileInput, ReconcileTransition, RecordReviewInput, RecordReviewTransition, apply_eject,
+    apply_flip_train, apply_mark_landed, apply_reconcile, apply_record_review,
+    compute_train_review_status, find_reviewable_train, plan_mark_landed_ancestry,
+    validate_eject_boarding, verify_mark_landed_ancestry,
 };
 pub use discovery::{
     DiscoveryAddInput, DiscoveryAddTransition, DiscoveryFilter, DiscoveryResolveInput,

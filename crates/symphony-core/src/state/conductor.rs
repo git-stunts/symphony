@@ -51,6 +51,43 @@ pub struct MarkLandedTransition {
     pub state: ConcertState,
 }
 
+/// Single boarded issue entry requiring commit-ancestry verification on `mark-landed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardedCommitCheck {
+    /// Canonical issue identifier (e.g. `owner/repo#1`).
+    pub issue: String,
+    /// Recorded merge commit SHA on the train.
+    pub merge_sha: String,
+}
+
+/// Pure plan of Git ancestry checks required before marking a train landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkLandedAncestryPlan {
+    /// Train slug being marked landed.
+    pub train_slug: TrainSlug,
+    /// Train branch name (`train/<cid>/<slug>` or adopted branch).
+    pub train_branch: String,
+    /// Non-ejected boarded entries with a recorded `merge_sha`.
+    pub commit_checks: Vec<BoardedCommitCheck>,
+    /// Legacy adopted entries without a recorded `merge_sha` (requiring train branch tip check).
+    pub adopted_without_sha: Vec<String>,
+}
+
+/// Outcome of probing whether a commit or ref is an ancestor of the target base ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AncestryProbe {
+    /// Candidate resolved to a commit and is an ancestor of the target base ref.
+    Ancestor,
+    /// Candidate resolved to a commit that is not an ancestor of the target base ref.
+    NotAncestor {
+        /// Resolved commit OID when available (used in diagnostics for branch refs).
+        resolved_oid: Option<String>,
+    },
+    /// Candidate commit or ref does not exist in the Git object database.
+    MissingCommit,
+}
+
 /// Input for ejecting a boarded issue from a train (`eject`).
 #[derive(Debug, Clone)]
 pub struct EjectInput {
@@ -200,6 +237,126 @@ pub fn apply_flip_train(
         new_active_train,
         state: next_state,
     })
+}
+
+/// Plans the Git ancestry checks required before marking `train_slug` landed.
+///
+/// Validates that `train_slug` is not already landed and exists in `in_flight_trains` or
+/// `active_train`, then collects every non-ejected entry in `state.train_issues[slug]`:
+/// entries with a recorded `merge_sha` are checked individually, while legacy adopted entries
+/// without `merge_sha` require checking `refs/heads/<train_branch>`.
+///
+/// # Errors
+///
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already in `landed_trains`.
+/// - Returns [`DomainError::TrainNotFound`] if the train slug does not exist in `state`.
+pub fn plan_mark_landed_ancestry(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+) -> Result<MarkLandedAncestryPlan, DomainError> {
+    if state.landed_trains.iter().any(|t| t.slug == *train_slug) {
+        return Err(DomainError::TrainAlreadyLanded {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        });
+    }
+
+    let train = find_active_or_inflight_train(state, train_slug).ok_or_else(|| {
+        DomainError::TrainNotFound {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        }
+    })?;
+
+    let mut commit_checks = Vec::new();
+    let mut adopted_without_sha = Vec::new();
+    if let Some(entries) = state.train_issues.get(train_slug.as_str()) {
+        for entry in entries {
+            if let Some(sha) = entry
+                .merge_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                commit_checks.push(BoardedCommitCheck {
+                    issue: entry.issue.clone(),
+                    merge_sha: sha.to_owned(),
+                });
+            } else {
+                adopted_without_sha.push(entry.issue.clone());
+            }
+        }
+    }
+
+    Ok(MarkLandedAncestryPlan {
+        train_slug: train_slug.clone(),
+        train_branch: train.branch,
+        commit_checks,
+        adopted_without_sha,
+    })
+}
+
+/// Evaluates every ancestry check in `plan` using the caller-supplied `probe` callback.
+///
+/// Collects all unreached or missing entries so callers receive a complete report rather than
+/// failing on only the first missing commit.
+///
+/// # Errors
+///
+/// Propagates any transport/adapter error `E` returned by `probe`. Domain ancestry failures are
+/// returned in the inner `Result` as [`DomainError::TrainCommitsNotLanded`].
+pub fn verify_mark_landed_ancestry<E>(
+    concert_id: &crate::model::ConcertId,
+    plan: &MarkLandedAncestryPlan,
+    base_ref: &str,
+    mut probe: impl FnMut(&str) -> Result<AncestryProbe, E>,
+) -> Result<Result<(), DomainError>, E> {
+    let mut unreached = Vec::new();
+
+    for check in &plan.commit_checks {
+        match probe(&check.merge_sha)? {
+            AncestryProbe::Ancestor => {}
+            AncestryProbe::NotAncestor { .. } => {
+                unreached.push(format!("{} ({})", check.issue, check.merge_sha));
+            }
+            AncestryProbe::MissingCommit => {
+                unreached.push(format!(
+                    "{} ({}: commit not found in git)",
+                    check.issue, check.merge_sha
+                ));
+            }
+        }
+    }
+
+    if !plan.adopted_without_sha.is_empty() {
+        let tip_ref = format!("refs/heads/{}", plan.train_branch);
+        let issues_csv = plan.adopted_without_sha.join(", ");
+        match probe(&tip_ref)? {
+            AncestryProbe::Ancestor => {}
+            AncestryProbe::NotAncestor {
+                resolved_oid: Some(tip_oid),
+            } => {
+                unreached.push(format!("{issues_csv} (train tip {tip_ref} at {tip_oid})"));
+            }
+            AncestryProbe::NotAncestor { resolved_oid: None } => {
+                unreached.push(format!("{issues_csv} (train tip {tip_ref})"));
+            }
+            AncestryProbe::MissingCommit => {
+                unreached.push(format!("{issues_csv} (train branch {tip_ref} not found)"));
+            }
+        }
+    }
+
+    if unreached.is_empty() {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(DomainError::TrainCommitsNotLanded {
+            concert_id: concert_id.as_str().to_owned(),
+            slug: plan.train_slug.as_str().to_owned(),
+            base_ref: base_ref.to_owned(),
+            unreached,
+        }))
+    }
 }
 
 /// Applies a pure `mark-landed` transition for either an in-flight train or the active train.
