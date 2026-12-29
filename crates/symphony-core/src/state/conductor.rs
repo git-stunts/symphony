@@ -1,0 +1,709 @@
+//! Pure conductor state transitions: `flip-train`, `mark-landed`, `eject`, and `reconcile`.
+
+use std::collections::BTreeSet;
+
+use crate::error::{CoreError, DomainError};
+use crate::graph::{
+    FrontierContext, FrontierEntry, check_prereqs_satisfied, compute_frontier_details,
+    compute_impacted_downstream,
+};
+use crate::model::identifiers::normalize_issue_key;
+use crate::model::{
+    ClaimPayload, ConcertState, DagContainer, DiscoveriesContainer, DiscoveryKind, DiscoveryStatus,
+    DiscoveryTicket, EjectedTaskRecord, EjectionHold, EjectionHoldStatus, IssueId, Oid, ParkedTask,
+    ReconciledTaskRecord, TrainInfo, TrainIssueRecord, TrainSlug,
+};
+
+/// Input for flipping the active train (`flip-train`).
+#[derive(Debug, Clone)]
+pub struct FlipTrainInput {
+    /// Explicit next train slug (`None` derives via [`TrainSlug::next_slug`]).
+    pub next_slug: Option<TrainSlug>,
+    /// Deterministic UTC ISO-8601 timestamp.
+    pub now: String,
+}
+
+/// Output of [`apply_flip_train`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlipTrainTransition {
+    /// Previous active train moved into `in_flight_trains`.
+    pub previous_train: TrainInfo,
+    /// Newly created active train.
+    pub new_active_train: TrainInfo,
+    /// Updated concert state with incremented epoch.
+    pub state: ConcertState,
+}
+
+/// Input for marking a train landed (`mark-landed`).
+#[derive(Debug, Clone)]
+pub struct MarkLandedInput {
+    /// Normalized slug of the train that landed on the base branch.
+    pub train_slug: TrainSlug,
+    /// Deterministic UTC ISO-8601 timestamp.
+    pub now: String,
+}
+
+/// Output of [`apply_mark_landed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkLandedTransition {
+    /// Updated concert state with the train recorded in `landed_trains` and epoch incremented.
+    pub state: ConcertState,
+}
+
+/// Input for ejecting a boarded issue from a train (`eject`).
+#[derive(Debug, Clone)]
+pub struct EjectInput {
+    /// Train slug from which the issue was reverted.
+    pub train_slug: TrainSlug,
+    /// Canonical issue identifier being ejected.
+    pub issue: IssueId,
+    /// Verified full merge commit OID that was reverted.
+    pub merge_sha: Oid,
+    /// Verified full revert commit OID created on the train.
+    pub revert_sha: Oid,
+    /// Operator-supplied ejection reason.
+    pub reason: String,
+    /// Deterministic UTC ISO-8601 timestamp.
+    pub now: String,
+}
+
+/// Output of [`apply_eject`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EjectTransition {
+    /// Updated concert state with `ejection_holds`, `parked_tasks`, `ejected_tasks`, and epoch.
+    pub state: ConcertState,
+    /// Updated discoveries queue with ejection ticket appended.
+    pub discoveries: DiscoveriesContainer,
+    /// Created discovery ticket.
+    pub ticket: DiscoveryTicket,
+    /// Train branch name from which the issue was ejected.
+    pub train_branch: String,
+    /// Impacted downstream tasks (merged + self-concert claimed).
+    pub impacted_downstream: Vec<String>,
+    /// Impacted downstream tasks currently merged on trains.
+    pub impacted_merged: Vec<String>,
+    /// Impacted downstream tasks claimed by this concert (recorded in `ejection_holds`).
+    pub impacted_claimed: Vec<String>,
+    /// Impacted downstream tasks claimed by foreign concerts (reported separately, NOT stored in
+    /// local `ejection_holds`).
+    pub impacted_foreign_claimed: Vec<String>,
+}
+
+/// Input for reconciling an ejection hold (`reconcile`).
+#[derive(Debug, Clone)]
+pub struct ReconcileInput {
+    /// Canonical issue whose ejection hold is being cleared.
+    pub issue: IssueId,
+    /// Optional operator reconciliation note.
+    pub reason: Option<String>,
+    /// Deterministic UTC ISO-8601 timestamp.
+    pub now: String,
+}
+
+/// Output of [`apply_reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileTransition {
+    /// Updated concert state with hold removed, audit record appended, and epoch incremented.
+    pub state: ConcertState,
+    /// Newly eligible frontier tasks unlocked by clearing this hold.
+    pub newly_unlocked: Vec<FrontierEntry>,
+    /// Number of eligible tasks remaining on the frontier.
+    pub frontier_remaining: usize,
+    /// Remaining active ejection hold keys.
+    pub remaining_ejection_holds: Vec<String>,
+}
+
+/// Applies a pure `flip-train` transition.
+///
+/// # Errors
+///
+/// - Returns [`CoreError::Usage`] if deriving the next slug fails validation.
+/// - Returns [`DomainError::TrainSlugAlreadyExists`] if the target slug is already used by
+///   `active_train`, `in_flight_trains`, or `landed_trains`.
+pub fn apply_flip_train(
+    state: &ConcertState,
+    input: &FlipTrainInput,
+) -> Result<FlipTrainTransition, CoreError> {
+    let next_slug = match &input.next_slug {
+        Some(slug) => slug.clone(),
+        None => state.active_train.slug.next_slug()?,
+    };
+
+    let already_used = state.active_train.slug == next_slug
+        || state.in_flight_trains.iter().any(|t| t.slug == next_slug)
+        || state.landed_trains.iter().any(|t| t.slug == next_slug);
+    if already_used {
+        return Err(DomainError::TrainSlugAlreadyExists {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: next_slug.as_str().to_owned(),
+        }
+        .into());
+    }
+
+    let mut previous_train = state.active_train.clone();
+    previous_train.flipped_at = Some(input.now.clone());
+
+    let new_active_train = TrainInfo {
+        slug: next_slug.clone(),
+        branch: next_slug.branch_name(&state.concert_id),
+        worktree: next_slug.worktree_path(&state.worktrees_dir, &state.concert_id),
+        base_ref: state.active_train.branch.clone(),
+        adopted: false,
+        created_at: input.now.clone(),
+        flipped_at: None,
+        landed_at: None,
+    };
+
+    let mut next_state = state.clone();
+    next_state.epoch = next_state.epoch.saturating_add(1);
+    next_state.updated_at.clone_from(&input.now);
+    next_state.in_flight_trains.push(previous_train.clone());
+    next_state.active_train = new_active_train.clone();
+    next_state
+        .train_issues
+        .insert(next_slug.as_str().to_owned(), Vec::new());
+
+    Ok(FlipTrainTransition {
+        previous_train,
+        new_active_train,
+        state: next_state,
+    })
+}
+
+/// Applies a pure `mark-landed` transition for either an in-flight train or the active train.
+///
+/// # Errors
+///
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already in `landed_trains`.
+/// - Returns [`DomainError::TrainNotFound`] if the train slug does not exist in `state`.
+pub fn apply_mark_landed(
+    state: &ConcertState,
+    input: &MarkLandedInput,
+) -> Result<MarkLandedTransition, DomainError> {
+    if state
+        .landed_trains
+        .iter()
+        .any(|t| t.slug == input.train_slug)
+    {
+        return Err(DomainError::TrainAlreadyLanded {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: input.train_slug.as_str().to_owned(),
+        });
+    }
+
+    let mut next_state = state.clone();
+    if let Some(pos) = next_state
+        .in_flight_trains
+        .iter()
+        .position(|t| t.slug == input.train_slug)
+    {
+        let mut landed = next_state.in_flight_trains.remove(pos);
+        landed.landed_at = Some(input.now.clone());
+        next_state.landed_trains.push(landed);
+    } else if next_state.active_train.slug == input.train_slug {
+        next_state.active_train.landed_at = Some(input.now.clone());
+        next_state
+            .landed_trains
+            .push(next_state.active_train.clone());
+    } else {
+        return Err(DomainError::TrainNotFound {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: input.train_slug.as_str().to_owned(),
+        });
+    }
+
+    next_state.epoch = next_state.epoch.saturating_add(1);
+    next_state.updated_at.clone_from(&input.now);
+
+    Ok(MarkLandedTransition { state: next_state })
+}
+
+/// Validates that `(concert, train_slug, issue, merge_sha)` uniquely identifies a single current
+/// boarding record on `train_slug` before any Git revert or state mutation occurs.
+///
+/// Matches Bash `locked_eject` boarding validation in `lib/symphony/conductor.sh`.
+///
+/// # Errors
+///
+/// Returns [`DomainError::TrainNotFound`] or [`DomainError::EjectValidationFailed`].
+pub fn validate_eject_boarding(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+    canonical_issue: &IssueId,
+    merge_sha: &Oid,
+) -> Result<(TrainInfo, TrainIssueRecord), DomainError> {
+    let train_info = find_active_or_inflight_train(state, train_slug).ok_or_else(|| {
+        DomainError::TrainNotFound {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        }
+    })?;
+
+    let empty = Vec::new();
+    let train_entries = state
+        .train_issues
+        .get(train_slug.as_str())
+        .unwrap_or(&empty);
+    let record = find_unique_boarding_record(state, train_slug, canonical_issue, train_entries)?;
+    verify_boarding_merge_sha(
+        train_slug,
+        canonical_issue,
+        merge_sha,
+        record,
+        train_entries,
+    )?;
+    Ok((train_info, record.clone()))
+}
+
+fn find_unique_boarding_record<'a>(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+    canonical_issue: &IssueId,
+    train_entries: &'a [TrainIssueRecord],
+) -> Result<&'a TrainIssueRecord, DomainError> {
+    let norm = canonical_issue.normalized();
+    let matching: Vec<&TrainIssueRecord> = train_entries
+        .iter()
+        .filter(|entry| normalize_issue_key(&entry.issue) == norm)
+        .collect();
+
+    if matching.is_empty() {
+        let mut other_trains: Vec<&str> = state
+            .train_issues
+            .iter()
+            .filter(|(slug, entries)| {
+                slug.as_str() != train_slug.as_str()
+                    && entries
+                        .iter()
+                        .any(|e| normalize_issue_key(&e.issue) == norm)
+            })
+            .map(|(slug, _)| slug.as_str())
+            .collect();
+        other_trains.sort_unstable();
+        let detail = if other_trains.is_empty() {
+            format!(
+                "issue '{}' has no current boarding record on train '{}' in concert '{}'",
+                canonical_issue.as_str(),
+                train_slug.as_str(),
+                state.concert_id.as_str()
+            )
+        } else {
+            format!(
+                "issue '{}' has no current boarding record on train '{}' in concert '{}' (found on train: {})",
+                canonical_issue.as_str(),
+                train_slug.as_str(),
+                state.concert_id.as_str(),
+                other_trains.join(", ")
+            )
+        };
+        return Err(DomainError::EjectValidationFailed { detail });
+    }
+
+    if matching.len() > 1 {
+        return Err(DomainError::EjectValidationFailed {
+            detail: format!(
+                "ambiguous boarding records ({} entries) for '{}' on train '{}' in concert '{}'",
+                matching.len(),
+                canonical_issue.as_str(),
+                train_slug.as_str(),
+                state.concert_id.as_str()
+            ),
+        });
+    }
+
+    matching
+        .into_iter()
+        .next()
+        .ok_or_else(|| DomainError::EjectValidationFailed {
+            detail: "missing boarding record".to_owned(),
+        })
+}
+
+fn verify_boarding_merge_sha(
+    train_slug: &TrainSlug,
+    canonical_issue: &IssueId,
+    merge_sha: &Oid,
+    record: &TrainIssueRecord,
+    train_entries: &[TrainIssueRecord],
+) -> Result<(), DomainError> {
+    let Some(recorded_sha) = record.merge_sha.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(DomainError::EjectValidationFailed {
+            detail: format!(
+                "boarding record for '{}' on train '{}' has no recorded merge_sha (for example, an adopted entry) and cannot be verified",
+                canonical_issue.as_str(),
+                train_slug.as_str()
+            ),
+        });
+    };
+
+    if !recorded_sha.eq_ignore_ascii_case(merge_sha.as_str()) {
+        let owners: Vec<&str> = train_entries
+            .iter()
+            .filter(|e| {
+                e.merge_sha
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(merge_sha.as_str()))
+            })
+            .map(|e| e.issue.as_str())
+            .collect();
+        let expected_short: String = recorded_sha.chars().take(10).collect();
+        let detail = if owners.is_empty() {
+            format!(
+                "merge commit {} does not match current boarding of '{}' on train '{}' (expected {expected_short})",
+                merge_sha.short(),
+                canonical_issue.as_str(),
+                train_slug.as_str()
+            )
+        } else {
+            format!(
+                "merge commit {} belongs to {} on train '{}', not '{}' (expected {expected_short})",
+                merge_sha.short(),
+                owners.join(", "),
+                train_slug.as_str(),
+                canonical_issue.as_str()
+            )
+        };
+        return Err(DomainError::EjectValidationFailed { detail });
+    }
+
+    let sha_match_count = train_entries
+        .iter()
+        .filter(|e| {
+            e.merge_sha
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(merge_sha.as_str()))
+        })
+        .count();
+    if sha_match_count != 1 {
+        return Err(DomainError::EjectValidationFailed {
+            detail: format!(
+                "ambiguous merge commit {} matches {sha_match_count} boarding entries on train '{}'",
+                merge_sha.short(),
+                train_slug.as_str()
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Applies a pure `eject` transition after the merge commit has been validated and reverted.
+///
+/// Records durable `ejection_holds` for all `impacted_merged` and self-concert `impacted_claimed`
+/// descendants while reporting foreign-concert claims separately under `impacted_foreign_claimed`.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] if boarding identity validation fails.
+pub fn apply_eject(
+    dag_container: &DagContainer,
+    state: &ConcertState,
+    discoveries: &DiscoveriesContainer,
+    all_claims: &[ClaimPayload],
+    input: &EjectInput,
+) -> Result<EjectTransition, DomainError> {
+    let (train_info, record) =
+        validate_eject_boarding(state, &input.train_slug, &input.issue, &input.merge_sha)?;
+
+    let (self_claims, foreign_claims): (Vec<ClaimPayload>, Vec<ClaimPayload>) = all_claims
+        .iter()
+        .cloned()
+        .partition(|c| c.concert_id == state.concert_id.as_str());
+
+    let self_impact = compute_impacted_downstream(
+        dag_container,
+        &state.merged_tasks,
+        &self_claims,
+        input.issue.as_str(),
+    );
+    let foreign_impact = compute_impacted_downstream(
+        dag_container,
+        &state.merged_tasks,
+        &foreign_claims,
+        input.issue.as_str(),
+    );
+
+    let orig_branch = record.branch.filter(|b| !b.is_empty());
+    let ticket = build_eject_ticket(
+        discoveries.next_ticket_id(),
+        &train_info.branch,
+        orig_branch.clone(),
+        input,
+        &self_impact.impacted,
+        &self_impact.impacted_merged,
+        &self_impact.impacted_claimed,
+        &foreign_impact.impacted_claimed,
+    );
+
+    let mut next_disc = discoveries.clone();
+    next_disc.next_seq = next_disc.next_seq.saturating_add(1);
+    next_disc.tickets.push(ticket.clone());
+
+    let next_state = build_post_eject_state(
+        state,
+        input,
+        &ticket.id,
+        orig_branch,
+        &self_impact.impacted,
+        &self_impact.impacted_merged,
+        &self_impact.impacted_claimed,
+        &foreign_impact.impacted_claimed,
+    );
+
+    Ok(EjectTransition {
+        state: next_state,
+        discoveries: next_disc,
+        ticket,
+        train_branch: train_info.branch,
+        impacted_downstream: self_impact.impacted,
+        impacted_merged: self_impact.impacted_merged,
+        impacted_claimed: self_impact.impacted_claimed,
+        impacted_foreign_claimed: foreign_impact.impacted_claimed,
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure ticket builder avoids extra wrapper allocation"
+)]
+fn build_eject_ticket(
+    ticket_id: String,
+    train_branch: &str,
+    orig_branch: Option<String>,
+    input: &EjectInput,
+    impacted_downstream: &[String],
+    impacted_merged: &[String],
+    impacted_claimed: &[String],
+    impacted_foreign_claimed: &[String],
+) -> DiscoveryTicket {
+    DiscoveryTicket {
+        id: ticket_id,
+        issue: Some(input.issue.as_str().to_owned()),
+        issue_num: Some(input.issue.number()),
+        kind: DiscoveryKind::Failed,
+        reason: format!(
+            "ejected from {train_branch} ({} -> revert {}): {}",
+            input.merge_sha.short(),
+            input.revert_sha.short(),
+            input.reason
+        ),
+        evidence: None,
+        branch: orig_branch,
+        impacted_downstream: Some(impacted_downstream.to_vec()),
+        impacted_merged: Some(impacted_merged.to_vec()),
+        impacted_claimed: Some(impacted_claimed.to_vec()),
+        impacted_foreign_claimed: Some(impacted_foreign_claimed.to_vec()),
+        status: DiscoveryStatus::Open,
+        created_at: input.now.clone(),
+        resolved_at: None,
+        resolution: None,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure state builder splits apply_eject cleanly"
+)]
+fn build_post_eject_state(
+    state: &ConcertState,
+    input: &EjectInput,
+    ticket_id: &str,
+    orig_branch: Option<String>,
+    impacted_downstream: &[String],
+    impacted_merged: &[String],
+    impacted_claimed: &[String],
+    impacted_foreign_claimed: &[String],
+) -> ConcertState {
+    let norm = input.issue.normalized();
+    let mut next_state = state.clone();
+    next_state.epoch = next_state.epoch.saturating_add(1);
+    next_state.updated_at.clone_from(&input.now);
+    next_state
+        .merged_tasks
+        .retain(|id| normalize_issue_key(id) != norm);
+    if let Some(list) = next_state.train_issues.get_mut(input.train_slug.as_str()) {
+        list.retain(|entry| normalize_issue_key(&entry.issue) != norm);
+    }
+    next_state
+        .ejection_holds
+        .retain(|k, _| normalize_issue_key(k) != norm);
+
+    for desc in impacted_merged {
+        upsert_ejection_hold(
+            &mut next_state,
+            desc,
+            EjectionHoldStatus::Merged,
+            input.issue.as_str(),
+            ticket_id,
+            &input.reason,
+            &input.now,
+        );
+    }
+    for desc in impacted_claimed {
+        upsert_ejection_hold(
+            &mut next_state,
+            desc,
+            EjectionHoldStatus::Claimed,
+            input.issue.as_str(),
+            ticket_id,
+            &input.reason,
+            &input.now,
+        );
+    }
+
+    next_state.parked_tasks.insert(
+        input.issue.as_str().to_owned(),
+        ParkedTask {
+            issue: input.issue.as_str().to_owned(),
+            issue_num: input.issue.number(),
+            kind: DiscoveryKind::Failed,
+            reason: input.reason.clone(),
+            branch: orig_branch,
+            worktree: None,
+            ticket_id: ticket_id.to_owned(),
+            parked_at: input.now.clone(),
+        },
+    );
+
+    next_state.ejected_tasks.push(EjectedTaskRecord {
+        issue: input.issue.as_str().to_owned(),
+        train: input.train_slug.as_str().to_owned(),
+        merge_sha: input.merge_sha.as_str().to_owned(),
+        revert_sha: input.revert_sha.as_str().to_owned(),
+        reason: input.reason.clone(),
+        ejected_at: input.now.clone(),
+        impacted_downstream: impacted_downstream.to_vec(),
+        impacted_merged: impacted_merged.to_vec(),
+        impacted_claimed: impacted_claimed.to_vec(),
+        impacted_foreign_claimed: impacted_foreign_claimed.to_vec(),
+    });
+    next_state
+}
+
+/// Applies a pure `reconcile` transition, verifying that the issue carries an active ejection hold
+/// and that every prerequisite is now transitively satisfied and hold-free.
+///
+/// # Errors
+///
+/// - Returns [`DomainError::NoActiveEjectionHold`] if `input.issue` has no active hold.
+/// - Returns [`DomainError::PrerequisitesUnsatisfied`] if any prerequisite is still unsatisfied or
+///   held.
+pub fn apply_reconcile(
+    dag_container: &DagContainer,
+    state: &ConcertState,
+    all_claims: &[ClaimPayload],
+    other_concerts_merged: &[String],
+    input: &ReconcileInput,
+) -> Result<ReconcileTransition, DomainError> {
+    let norm = input.issue.normalized();
+    if !state
+        .ejection_holds
+        .keys()
+        .any(|k| normalize_issue_key(k) == norm)
+    {
+        return Err(DomainError::NoActiveEjectionHold {
+            concert_id: state.concert_id.as_str().to_owned(),
+            issue: input.issue.as_str().to_owned(),
+        });
+    }
+
+    let prereq = check_prereqs_satisfied(
+        dag_container,
+        &FrontierContext::from_state(state),
+        input.issue.as_str(),
+    );
+    if !prereq.ok {
+        return Err(DomainError::PrerequisitesUnsatisfied {
+            issue: input.issue.as_str().to_owned(),
+            unsatisfied: prereq.unsatisfied,
+        });
+    }
+
+    let before_details = compute_frontier_details(
+        dag_container,
+        &FrontierContext::from_state(state),
+        all_claims,
+        other_concerts_merged,
+    );
+    let before_ids: BTreeSet<String> = before_details
+        .eligible
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+
+    let mut next_state = state.clone();
+    next_state.epoch = next_state.epoch.saturating_add(1);
+    next_state.updated_at.clone_from(&input.now);
+    next_state
+        .ejection_holds
+        .retain(|k, _| normalize_issue_key(k) != norm);
+    next_state.reconciled_tasks.push(ReconciledTaskRecord {
+        issue: input.issue.as_str().to_owned(),
+        reason: input.reason.clone().filter(|s| !s.is_empty()),
+        reconciled_at: input.now.clone(),
+    });
+
+    let after_details = compute_frontier_details(
+        dag_container,
+        &FrontierContext::from_state(&next_state),
+        all_claims,
+        other_concerts_merged,
+    );
+    let newly_unlocked: Vec<FrontierEntry> = after_details
+        .eligible
+        .iter()
+        .filter(|e| !before_ids.contains(&e.id))
+        .cloned()
+        .collect();
+    let remaining_ejection_holds: Vec<String> = next_state.ejection_holds.keys().cloned().collect();
+
+    Ok(ReconcileTransition {
+        state: next_state,
+        newly_unlocked,
+        frontier_remaining: after_details.eligible.len(),
+        remaining_ejection_holds,
+    })
+}
+
+fn find_active_or_inflight_train(state: &ConcertState, slug: &TrainSlug) -> Option<TrainInfo> {
+    if state.active_train.slug == *slug {
+        return Some(state.active_train.clone());
+    }
+    state
+        .in_flight_trains
+        .iter()
+        .find(|t| t.slug == *slug)
+        .cloned()
+}
+
+fn upsert_ejection_hold(
+    state: &mut ConcertState,
+    descendant: &str,
+    status: EjectionHoldStatus,
+    ejected_issue: &str,
+    ticket_id: &str,
+    reason: &str,
+    now: &str,
+) {
+    let mut prereqs = state
+        .ejection_holds
+        .get(descendant)
+        .map_or_default(|h| h.ejected_prerequisites.clone());
+    if !prereqs.iter().any(|p| p == ejected_issue) {
+        prereqs.push(ejected_issue.to_owned());
+        prereqs.sort();
+    }
+    state.ejection_holds.insert(
+        descendant.to_owned(),
+        EjectionHold {
+            issue: descendant.to_owned(),
+            status,
+            ejected_prerequisites: prereqs,
+            reason: format!(
+                "prerequisite {ejected_issue} was ejected (ticket {ticket_id}): {reason}"
+            ),
+            ticket_id: ticket_id.to_owned(),
+            held_at: now.to_owned(),
+        },
+    );
+}
