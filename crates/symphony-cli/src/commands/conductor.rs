@@ -16,10 +16,11 @@ use symphony_core::model::{
     IssueId, IssueSelector, Oid, TrainInfo, TrainSlug, normalize_issue_key,
 };
 use symphony_core::state::{
-    DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput, FlipTrainInput,
-    MarkLandedInput, ReconcileInput, apply_discovery_add, apply_discovery_resolve, apply_eject,
-    apply_flip_train, apply_mark_landed, apply_reconcile, filter_discoveries,
-    resolve_issue_selector, validate_eject_boarding,
+    AncestryProbe, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput,
+    FlipTrainInput, MarkLandedInput, ReconcileInput, apply_discovery_add, apply_discovery_resolve,
+    apply_eject, apply_flip_train, apply_mark_landed, apply_reconcile, filter_discoveries,
+    plan_mark_landed_ancestry, resolve_issue_selector, validate_eject_boarding,
+    verify_mark_landed_ancestry,
 };
 
 use crate::adapters::{
@@ -32,7 +33,7 @@ const MAX_EVIDENCE_BYTES: u64 = 16_384;
 const USAGE_FLIP_TRAIN: &str =
     "usage: git symphony flip-train --concert <id> [--next <slug>] [--json]\n";
 const USAGE_MARK_LANDED: &str =
-    "usage: git symphony mark-landed --concert <id> --train <slug> [--json]\n";
+    "usage: git symphony mark-landed --concert <id> --train <slug> [--base-ref <ref>] [--json]\n";
 const USAGE_EJECT: &str = "usage: git symphony eject --concert <id> --train <slug> --issue <owner/repo#N|N> --merge-sha <sha> --reason <text> [--json]\n";
 const USAGE_RECONCILE: &str = "usage: git symphony reconcile --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n";
 const USAGE_DISCOVERIES: &str =
@@ -418,12 +419,14 @@ fn execute_flip_train(
 struct MarkLandedArgs {
     concert_id: ConcertId,
     train_slug: TrainSlug,
+    base_ref: Option<String>,
     json_out: bool,
 }
 
 fn parse_mark_landed_args(args: &[String]) -> Result<Option<MarkLandedArgs>, CmdError> {
     let mut concert_raw: Option<&str> = None;
     let mut train_raw: Option<&str> = None;
+    let mut base_ref_raw: Option<&str> = None;
     let mut json_out = false;
 
     let mut idx = 0usize;
@@ -431,6 +434,7 @@ fn parse_mark_landed_args(args: &[String]) -> Result<Option<MarkLandedArgs>, Cmd
         match arg.as_str() {
             "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
             "--train" => train_raw = Some(next_opt_value(args, &mut idx, "--train")?),
+            "--base-ref" => base_ref_raw = Some(next_opt_value(args, &mut idx, "--base-ref")?),
             "--json" => {
                 json_out = true;
                 idx = idx.saturating_add(1);
@@ -450,13 +454,172 @@ fn parse_mark_landed_args(args: &[String]) -> Result<Option<MarkLandedArgs>, Cmd
     let Some(train_str) = train_raw.filter(|s| !s.is_empty()) else {
         return Err(CmdError::usage("mark-landed: --train is required"));
     };
+    let base_ref = match base_ref_raw {
+        Some(raw) if raw.trim().is_empty() || raw.starts_with('-') => {
+            return Err(CmdError::usage(format!(
+                "mark-landed: invalid --base-ref value: {raw}"
+            )));
+        }
+        Some(raw) => Some(raw.to_owned()),
+        None => None,
+    };
     let concert_id = ConcertId::parse(cid_str)?;
     let train_slug = TrainSlug::normalize(&concert_id, train_str)?;
     Ok(Some(MarkLandedArgs {
         concert_id,
         train_slug,
+        base_ref,
         json_out,
     }))
+}
+
+struct ResolvedBaseRef {
+    display_name: String,
+    commit_oid: String,
+}
+
+fn try_resolve_commit(git: &GitAdapter, rev: &str) -> Result<Option<String>, CmdError> {
+    match git.resolve_commit(rev, None) {
+        Ok(oid) => Ok(Some(oid)),
+        Err(GitError::CommandFailed { .. }) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn resolve_mark_landed_base_ref(
+    git: &GitAdapter,
+    state: &ConcertState,
+    explicit_base_ref: Option<&str>,
+) -> Result<ResolvedBaseRef, CmdError> {
+    if let Some(raw) = explicit_base_ref {
+        let Some(oid) = try_resolve_commit(git, raw)? else {
+            return Err(CmdError::domain(format!(
+                "mark-landed: cannot resolve --base-ref '{raw}' to a commit"
+            )));
+        };
+        return Ok(ResolvedBaseRef {
+            display_name: raw.to_owned(),
+            commit_oid: oid,
+        });
+    }
+
+    let base_branch = state.base_branch.trim();
+    if base_branch.is_empty() {
+        return Err(CmdError::domain(format!(
+            "mark-landed: concert '{}' has no base_branch configured; pass --base-ref <ref>",
+            state.concert_id
+        )));
+    }
+
+    let local_head = format!("refs/heads/{base_branch}");
+    if let Some(oid) = try_resolve_commit(git, &local_head)? {
+        return Ok(ResolvedBaseRef {
+            display_name: base_branch.to_owned(),
+            commit_oid: oid,
+        });
+    }
+
+    if !base_branch.starts_with('-')
+        && let Some(oid) = try_resolve_commit(git, base_branch)?
+    {
+        return Ok(ResolvedBaseRef {
+            display_name: base_branch.to_owned(),
+            commit_oid: oid,
+        });
+    }
+
+    if let Some(remote) = state.remote.as_deref().filter(|r| !r.is_empty()) {
+        let remote_ref = format!("refs/remotes/{remote}/{base_branch}");
+        if let Some(oid) = try_resolve_commit(git, &remote_ref)? {
+            return Ok(ResolvedBaseRef {
+                display_name: format!("{remote}/{base_branch}"),
+                commit_oid: oid,
+            });
+        }
+    }
+
+    let origin_ref = format!("refs/remotes/origin/{base_branch}");
+    if let Some(oid) = try_resolve_commit(git, &origin_ref)? {
+        return Ok(ResolvedBaseRef {
+            display_name: format!("origin/{base_branch}"),
+            commit_oid: oid,
+        });
+    }
+
+    Err(CmdError::domain(format!(
+        "mark-landed: cannot resolve base ref '{base_branch}' (or 'origin/{base_branch}') to a commit"
+    )))
+}
+
+fn probe_commit_ancestry(
+    git: &GitAdapter,
+    candidate_rev: &str,
+    target_oid: &str,
+) -> Result<AncestryProbe, CmdError> {
+    if candidate_rev.is_empty() || candidate_rev.starts_with('-') {
+        return Ok(AncestryProbe::MissingCommit);
+    }
+    let Some(resolved_oid) = try_resolve_commit(git, candidate_rev)? else {
+        return Ok(AncestryProbe::MissingCommit);
+    };
+    if git.is_ancestor(&resolved_oid, target_oid, None)? {
+        Ok(AncestryProbe::Ancestor)
+    } else {
+        Ok(AncestryProbe::NotAncestor {
+            resolved_oid: Some(resolved_oid),
+        })
+    }
+}
+
+fn execute_mark_landed(
+    rt: &RuntimeEnv,
+    parsed: &MarkLandedArgs,
+) -> Result<(String, u64), CmdError> {
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+    let state_ref = cid.state_ref();
+    let (state_oid, state_json) =
+        read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+    let state = ConcertState::from_json_str(&state_json)?;
+
+    let plan = plan_mark_landed_ancestry(&state, slug).map_err(|err| match err {
+        DomainError::TrainNotFound { concert_id, slug } => CmdError::domain(format!(
+            "mark-landed: train '{slug}' not found in concert '{concert_id}'"
+        )),
+        other => CmdError::from(other),
+    })?;
+
+    let base_ref = resolve_mark_landed_base_ref(&rt.git, &state, parsed.base_ref.as_deref())?;
+    verify_mark_landed_ancestry(cid, &plan, &base_ref.display_name, |rev| {
+        probe_commit_ancestry(&rt.git, rev, &base_ref.commit_oid)
+    })??;
+
+    let now = rt.clock.now_iso();
+    let transition = apply_mark_landed(
+        &state,
+        &MarkLandedInput {
+            train_slug: slug.clone(),
+            now: now.clone(),
+        },
+    )
+    .map_err(|err| match err {
+        DomainError::TrainNotFound { concert_id, slug } => CmdError::domain(format!(
+            "mark-landed: train '{slug}' not found in concert '{concert_id}'"
+        )),
+        other => CmdError::from(other),
+    })?;
+
+    let commit_msg = format!(
+        "symphony({cid}): mark-landed train {slug} epoch={}",
+        transition.state.epoch
+    );
+    rt.git.ref_write_json_cas(
+        &state_ref,
+        &transition.state.to_json_pretty(),
+        state_oid.as_deref(),
+        &commit_msg,
+    )?;
+    Ok((now, transition.state.epoch))
 }
 
 fn run_mark_landed(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
@@ -471,37 +634,7 @@ fn run_mark_landed(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Resul
         &rt.locks,
         format!("mark-landed {cid}/{slug}"),
         vec![format!("symphony/concerts/{cid}/state")],
-        || {
-            let state_ref = cid.state_ref();
-            let (state_oid, state_json) =
-                read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
-            let state = ConcertState::from_json_str(&state_json)?;
-            let now = rt.clock.now_iso();
-            let transition = apply_mark_landed(
-                &state,
-                &MarkLandedInput {
-                    train_slug: slug.clone(),
-                    now: now.clone(),
-                },
-            )
-            .map_err(|err| match err {
-                DomainError::TrainNotFound { concert_id, slug } => CmdError::domain(format!(
-                    "mark-landed: train '{slug}' not found in concert '{concert_id}'"
-                )),
-                other => CmdError::from(other),
-            })?;
-            let commit_msg = format!(
-                "symphony({cid}): mark-landed train {slug} epoch={}",
-                transition.state.epoch
-            );
-            rt.git.ref_write_json_cas(
-                &state_ref,
-                &transition.state.to_json_pretty(),
-                state_oid.as_deref(),
-                &commit_msg,
-            )?;
-            Ok((now, transition.state.epoch))
-        },
+        || execute_mark_landed(&rt, &parsed),
     )?;
 
     if parsed.json_out {

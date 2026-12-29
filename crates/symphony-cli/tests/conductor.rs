@@ -396,6 +396,18 @@ impl SeededConcert {
         merge_sha
     }
 
+    fn merge_into_main(&self, branch: &str) {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args(["merge", "--no-ff", "-m", &format!("land {branch}"), branch])
+                .status()
+                .expect("git merge into main")
+                .success()
+        );
+    }
+
     fn seed_claim(&self, concert_id: &str, issue: &str, issue_num: u64, holder: &str) {
         let parsed = symphony_core::model::IssueId::parse(issue).expect("qualified issue");
         let claim_ref = parsed.claim_ref();
@@ -619,6 +631,7 @@ fn mark_landed_supports_short_and_full_train_names_and_rejects_invalid_targets()
             .code(),
         Some(0)
     );
+    seeded.merge_into_main("train/land1/a");
 
     // Land in-flight train 'a' using bare slug (JSON mode)
     let land_a = run_cli_with_env(
