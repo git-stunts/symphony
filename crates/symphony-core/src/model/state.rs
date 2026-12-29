@@ -6,7 +6,9 @@ use crate::error::UsageError;
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::{ConcertId, DiscoveryKind, RepoSlug, TrainSlug};
-use crate::model::review::{TrainReviewRecord, parse_train_reviews_map, train_reviews_to_json};
+use crate::model::review::{
+    ReviewPolicy, TrainReviewRecord, parse_train_reviews_map, train_reviews_to_json,
+};
 
 /// Default hard maximum number of issues boarded per integration train.
 pub const DEFAULT_TRAIN_MAX_ISSUES: u64 = 5;
@@ -662,6 +664,9 @@ pub struct ConcertState {
     pub ejected_tasks: Vec<EjectedTaskRecord>,
     /// Optional persisted hard train boarding limits (`None` in legacy concert states).
     pub train_limits: Option<TrainLimits>,
+    /// Optional persisted review gate policy (`None` in legacy concert states; defaults fail-closed
+    /// to requiring a current `READY` attestation from `baker-street`).
+    pub review_policy: Option<ReviewPolicy>,
 }
 
 impl ConcertState {
@@ -698,6 +703,10 @@ impl ConcertState {
             None | Some(JsonValue::Null) => None,
             Some(val) => Some(TrainLimits::from_json(val)?),
         };
+        let review_policy = match obj.get("review_policy") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(ReviewPolicy::from_json(val)?),
+        };
 
         Ok(Self {
             schema_version,
@@ -726,6 +735,7 @@ impl ConcertState {
             train_reviews: parse_train_reviews_map(obj.get("train_reviews"))?,
             ejected_tasks: parse_vec(obj.get("ejected_tasks"), EjectedTaskRecord::from_json)?,
             train_limits,
+            review_policy,
         })
     }
 
@@ -734,6 +744,13 @@ impl ConcertState {
     /// `max_in_flight_trains: 1`) for legacy concert states without a persisted `train_limits`.
     pub fn effective_train_limits(&self) -> TrainLimits {
         self.train_limits.unwrap_or_default()
+    }
+
+    /// Returns the effective review gate policy for this concert, failing closed to
+    /// [`ReviewPolicy::default`] (`enabled: true`, `required_reviewers: ["baker-street"]`) when
+    /// absent in legacy concert states.
+    pub fn effective_review_policy(&self) -> ReviewPolicy {
+        self.review_policy.clone().unwrap_or_default()
     }
 
     /// Returns the configured maximum number of unlanded in-flight trains before `flip-train`
@@ -841,6 +858,9 @@ impl ConcertState {
         );
         if let Some(train_limits) = &self.train_limits {
             map.insert("train_limits".to_owned(), train_limits.to_json());
+        }
+        if let Some(review_policy) = &self.review_policy {
+            map.insert("review_policy".to_owned(), review_policy.to_json());
         }
     }
 

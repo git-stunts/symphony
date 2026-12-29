@@ -64,6 +64,7 @@ fn base_state(cid: &str, active_slug: &str) -> ConcertState {
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
         train_limits: None,
+        review_policy: None,
     }
 }
 

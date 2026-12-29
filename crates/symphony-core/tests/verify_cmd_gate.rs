@@ -57,6 +57,7 @@ fn state_with_verify_cmd(verify_cmd: Option<&str>) -> ConcertState {
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
         train_limits: None,
+        review_policy: None,
     }
 }
 

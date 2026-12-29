@@ -71,6 +71,7 @@ fn sample_state_with_boarded() -> ConcertState {
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
         train_limits: None,
+        review_policy: None,
     }
 }
 

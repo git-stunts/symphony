@@ -137,6 +137,10 @@ test_flip_train_and_mark_landed() {
 
     git merge --no-ff -m "land train a" train/flip1/a >/dev/null
 
+    local train_a_tip
+    train_a_tip=$(git rev-parse --verify refs/heads/train/flip1/a)
+    "$SYMPHONY_BIN" record-review --concert flip1 --train a --reviewer baker-street --verdict READY --sha "$train_a_tip" >/dev/null
+
     local land_out
     land_out=$("$SYMPHONY_BIN" mark-landed --concert flip1 --train a --json)
     assert_jq_eq "$land_out" '.train' "a" "landed train slug"
@@ -1301,7 +1305,7 @@ test_issue13_mark_landed_verifies_base_ancestry() {
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert anc1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert anc1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --no-review-gate >/dev/null
 
     local c1 wt1 br1 b1 sha1 c3 wt3 br3 b3 sha3
     c1=$("$SYMPHONY_BIN" claim-next --concert anc1 --holder w1 --json)
@@ -1403,7 +1407,7 @@ test_issue26_max_in_flight_trains_backpressure() {
     done
 
     local init_out
-    init_out=$("$SYMPHONY_BIN" init --concert bp1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --json)
+    init_out=$("$SYMPHONY_BIN" init --concert bp1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --no-review-gate --json)
     assert_jq_eq "$init_out" '.train_limits.max_in_flight_trains' "1" "default max_in_flight_trains is 1"
 
     local c1 wt_c1 br_c1 c3 wt_c3 br_c3
@@ -1460,7 +1464,7 @@ test_issue26_max_in_flight_trains_backpressure() {
   (
     cd -- "$repo2"
     local init2
-    init2=$("$SYMPHONY_BIN" init --concert bp2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --max-in-flight-trains 2 --json)
+    init2=$("$SYMPHONY_BIN" init --concert bp2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --max-in-flight-trains 2 --no-review-gate --json)
     assert_jq_eq "$init2" '.train_limits.max_in_flight_trains' "2" "custom max_in_flight_trains persisted"
 
     local c1 w1 b1 c3 w3 b3 c2 w2 b2

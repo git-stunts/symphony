@@ -76,16 +76,16 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert rev2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert rev2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --no-review-gate >/dev/null
 
     local train_wt="${wt}/rev2/train-a"
-    local main_head train_head state_before c1 wt_c1 br_c1
+    local main_head train_head state_before c1 wt1 br1
     main_head=$(git rev-parse --verify refs/heads/main)
     c1=$("$SYMPHONY_BIN" claim-next --concert rev2 --holder w1 --json)
-    wt_c1=$(jq -r '.worktree' <<<"$c1")
-    br_c1=$(jq -r '.branch' <<<"$c1")
-    commit_file_in_wt "$wt_c1" "work.txt" "v1" "train commit"
-    "$SYMPHONY_BIN" merge-to-train --concert rev2 --issue 1 --branch "$br_c1" >/dev/null
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt1" "work.txt" "v1" "train commit"
+    "$SYMPHONY_BIN" merge-to-train --concert rev2 --issue 1 --branch "$br1" >/dev/null
     train_head=$(git -C "$train_wt" rev-parse --verify HEAD)
     state_before=$(git rev-parse refs/symphony/concerts/rev2/state)
 
