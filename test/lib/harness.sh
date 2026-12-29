@@ -142,6 +142,15 @@ assert_file_exists() {
   assert_eq "$expected" "$actual" "$label"
 }
 
+assert_path_exists() {
+  local path=$1 expected=$2 label=$3
+  local actual="false"
+  if [[ -e $path ]]; then
+    actual="true"
+  fi
+  assert_eq "$expected" "$actual" "$label"
+}
+
 assert_contains() {
   local haystack=$1 needle=$2 label=$3
   if [[ $haystack != *"$needle"* ]]; then

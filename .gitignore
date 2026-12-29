@@ -26,3 +26,6 @@ Icon?
 
 # npm
 node_modules/
+
+# rust
+/target/

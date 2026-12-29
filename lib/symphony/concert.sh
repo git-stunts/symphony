@@ -74,6 +74,54 @@ cmd_init() {
     -- init "$concert_id" "$roadmap" "$dag_file" "$plan_file" "$explicit_repo" "$sem_caps_json" "$allow_unadmitted" "$worktrees_dir" "$base_branch" "$train_slug" "$remote" "$adopt_train" "$boarded_csv" "$json_out"
 }
 
+_symphony_init_committed=1
+_symphony_init_rb_dag_ref=""
+_symphony_init_rb_dag_oid=""
+_symphony_init_rb_disc_ref=""
+_symphony_init_rb_disc_oid=""
+_symphony_init_rb_state_ref=""
+_symphony_init_rb_state_oid=""
+_symphony_init_rb_worktree=""
+_symphony_init_rb_branch=""
+_symphony_init_rb_concert_dir=""
+
+_symphony_init_rollback() {
+  local rc=$?
+  if ((_symphony_init_committed == 1)); then
+    return "$rc"
+  fi
+
+  if [[ -n $_symphony_init_rb_state_ref && -n $_symphony_init_rb_state_oid ]]; then
+    git update-ref -d "$_symphony_init_rb_state_ref" "$_symphony_init_rb_state_oid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $_symphony_init_rb_disc_ref && -n $_symphony_init_rb_disc_oid ]]; then
+    git update-ref -d "$_symphony_init_rb_disc_ref" "$_symphony_init_rb_disc_oid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $_symphony_init_rb_dag_ref && -n $_symphony_init_rb_dag_oid ]]; then
+    git update-ref -d "$_symphony_init_rb_dag_ref" "$_symphony_init_rb_dag_oid" >/dev/null 2>&1 || true
+  fi
+
+  if [[ -n $_symphony_init_rb_worktree ]]; then
+    if [[ -d $_symphony_init_rb_worktree ]]; then
+      git worktree remove --force "$_symphony_init_rb_worktree" >/dev/null 2>&1 || true
+      rmdir -- "$_symphony_init_rb_worktree" >/dev/null 2>&1 || true
+    fi
+    git worktree prune >/dev/null 2>&1 || true
+  fi
+
+  if [[ -n $_symphony_init_rb_branch ]]; then
+    if git show-ref --verify --quiet "refs/heads/${_symphony_init_rb_branch}"; then
+      git branch -D "$_symphony_init_rb_branch" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if [[ -n $_symphony_init_rb_concert_dir && -d $_symphony_init_rb_concert_dir ]]; then
+    rmdir -- "$_symphony_init_rb_concert_dir" >/dev/null 2>&1 || true
+  fi
+
+  return "$rc"
+}
+
 locked_init() {
   local concert_id=$1 roadmap=$2 dag_file=$3 plan_file=$4 explicit_repo=$5
   local sem_caps_json=$6 allow_unadmitted=$7 worktrees_dir=$8 base_branch=$9
@@ -167,7 +215,7 @@ locked_init() {
     done
   fi
 
-  local train_branch="" train_wt="" adopted_flag="false"
+  local train_branch="" train_wt="" adopted_flag="false" need_wt_create=0
   if [[ -n $adopt_train ]]; then
     adopted_flag="true"
     train_branch=$adopt_train
@@ -180,9 +228,8 @@ locked_init() {
     if [[ -n $existing_wt ]]; then
       train_wt=$existing_wt
     else
-      mkdir -p -- "${worktrees_dir}/${concert_id}"
       train_wt="${worktrees_dir}/${concert_id}/train-${train_slug}"
-      git worktree add --quiet "$train_wt" "$adopt_train"
+      need_wt_create=1
     fi
   else
     train_slug=${train_slug:-a}
@@ -190,9 +237,8 @@ locked_init() {
     if git show-ref --verify --quiet "refs/heads/${train_branch}"; then
       die "init: train branch already exists: ${train_branch}" 1
     fi
-    mkdir -p -- "${worktrees_dir}/${concert_id}"
     train_wt="${worktrees_dir}/${concert_id}/train-${train_slug}"
-    git worktree add --quiet -b "$train_branch" "$train_wt" "$base_branch"
+    need_wt_create=1
   fi
 
   local discoveries_json
@@ -244,10 +290,55 @@ locked_init() {
       ejected_tasks: []
     }')
 
+  _symphony_init_committed=0
+  _symphony_init_rb_dag_ref=""
+  _symphony_init_rb_dag_oid=""
+  _symphony_init_rb_disc_ref=""
+  _symphony_init_rb_disc_oid=""
+  _symphony_init_rb_state_ref=""
+  _symphony_init_rb_state_oid=""
+  _symphony_init_rb_worktree=""
+  _symphony_init_rb_branch=""
+  _symphony_init_rb_concert_dir=""
+  trap _symphony_init_rollback EXIT
+
   local dag_oid disc_oid state_oid
   dag_oid=$(ref_write_json_cas "$dag_ref" "$dag_container" "$SYMPHONY_ZERO_OID" "symphony(${concert_id}): init dag")
+  _symphony_init_rb_dag_ref=$dag_ref
+  _symphony_init_rb_dag_oid=$dag_oid
   disc_oid=$(ref_write_json_cas "$disc_ref" "$discoveries_json" "$SYMPHONY_ZERO_OID" "symphony(${concert_id}): init discoveries")
+  _symphony_init_rb_disc_ref=$disc_ref
+  _symphony_init_rb_disc_oid=$disc_oid
   state_oid=$(ref_write_json_cas "$state_ref" "$state_json" "$SYMPHONY_ZERO_OID" "symphony(${concert_id}): init state epoch=1")
+  _symphony_init_rb_state_ref=$state_ref
+  _symphony_init_rb_state_oid=$state_oid
+
+  if ((need_wt_create)); then
+    local concert_wt_dir="${worktrees_dir}/${concert_id}"
+    if [[ ! -d $concert_wt_dir ]]; then
+      mkdir -p -- "$concert_wt_dir"
+      _symphony_init_rb_concert_dir=$concert_wt_dir
+    fi
+    local wt_path_existed=0
+    if [[ -e $train_wt ]]; then
+      wt_path_existed=1
+    fi
+    if [[ $adopted_flag == "true" ]]; then
+      if ((wt_path_existed == 0)); then
+        _symphony_init_rb_worktree=$train_wt
+      fi
+      git worktree add --quiet "$train_wt" "$adopt_train"
+    else
+      _symphony_init_rb_branch=$train_branch
+      if ((wt_path_existed == 0)); then
+        _symphony_init_rb_worktree=$train_wt
+      fi
+      git worktree add --quiet -b "$train_branch" "$train_wt" "$base_branch"
+    fi
+  fi
+
+  _symphony_init_committed=1
+  trap - EXIT
 
   local all_claims other_merged details_json frontier_json withheld_json
   all_claims=$(list_all_claims_json "$remote")

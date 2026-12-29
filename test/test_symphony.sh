@@ -1017,6 +1017,275 @@ test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
   )
 }
 
+test_issue9_init_cas_failure_leaves_no_orphaned_train_and_allows_retry() {
+  local tmp repo1 wt1 repo2 wt2 repo3 wt3 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  repo3="${tmp}/repo3"
+  wt3="${tmp}/wt3"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # (a) CAS failure on first ref (dag) due to pre-existing stale dag ref.
+  setup_repo "$repo1"
+  (
+    cd -- "$repo1"
+    local head_sha
+    head_sha=$(git rev-parse HEAD)
+    git update-ref refs/symphony/concerts/casdag/dag "$head_sha"
+
+    local err_file="${tmp}/casdag.err" rc=0
+    if "$SYMPHONY_BIN" init --concert casdag --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --json >/dev/null 2>"$err_file"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "init must fail when dag CAS fails"
+    local err_text
+    err_text=$(cat -- "$err_file")
+    assert_contains "$err_text" "atomic CAS update failed" "dag CAS error reported"
+    assert_ref_exists "refs/heads/train/casdag/a" "false" "no orphaned train branch after dag CAS failure"
+    assert_path_exists "${wt1}/casdag/train-a" "false" "no orphaned train worktree after dag CAS failure"
+    assert_ref_exists "refs/symphony/concerts/casdag/discoveries" "false" "discoveries ref not left behind"
+    assert_ref_exists "refs/symphony/concerts/casdag/state" "false" "state ref not left behind"
+    assert_ref_exists "refs/symphony/concerts/casdag/dag" "true" "pre-existing stale dag ref not deleted by rollback"
+
+    # Clear failure condition and retry with the exact same concert ID.
+    git update-ref -d refs/symphony/concerts/casdag/dag "$head_sha"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert casdag --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --json)
+    assert_jq_eq "$init_out" '.active_train.branch' "train/casdag/a" "retry init succeeds with same concert id"
+  )
+
+  # (b) CAS failure on second ref (discoveries) rolls back newly created dag ref and leaves no train branch.
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    local head_sha
+    head_sha=$(git rev-parse HEAD)
+    git update-ref refs/symphony/concerts/casdisc/discoveries "$head_sha"
+
+    local err_file="${tmp}/casdisc.err" rc=0
+    if "$SYMPHONY_BIN" init --concert casdisc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --json >/dev/null 2>"$err_file"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "init must fail when discoveries CAS fails"
+    local err_text
+    err_text=$(cat -- "$err_file")
+    assert_contains "$err_text" "atomic CAS update failed" "discoveries CAS error reported"
+    assert_ref_exists "refs/heads/train/casdisc/a" "false" "no orphaned train branch after discoveries CAS failure"
+    assert_path_exists "${wt2}/casdisc/train-a" "false" "no orphaned train worktree after discoveries CAS failure"
+    assert_ref_exists "refs/symphony/concerts/casdisc/dag" "false" "newly created dag ref rolled back"
+    assert_ref_exists "refs/symphony/concerts/casdisc/state" "false" "state ref not left behind"
+    assert_ref_exists "refs/symphony/concerts/casdisc/discoveries" "true" "pre-existing stale discoveries ref not deleted by rollback"
+
+    git update-ref -d refs/symphony/concerts/casdisc/discoveries "$head_sha"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert casdisc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --json)
+    assert_jq_eq "$init_out" '.active_train.branch' "train/casdisc/a" "retry init succeeds after discoveries rollback"
+  )
+
+  # (c) CAS failure on third ref (state) via git ref lock rolls back both dag and discoveries refs and leaves no train branch.
+  setup_repo "$repo3"
+  (
+    cd -- "$repo3"
+    mkdir -p -- ".git/refs/symphony/concerts/casstate"
+    : >".git/refs/symphony/concerts/casstate/state.lock"
+
+    local rc=0
+    if "$SYMPHONY_BIN" init --concert casstate --dag-file "$dag" --plan-file "$plan" --worktrees "$wt3" --json >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "init must fail when state ref update fails"
+    assert_ref_exists "refs/heads/train/casstate/a" "false" "no orphaned train branch after state CAS failure"
+    assert_path_exists "${wt3}/casstate/train-a" "false" "no orphaned train worktree after state CAS failure"
+    assert_ref_exists "refs/symphony/concerts/casstate/dag" "false" "dag ref rolled back on state failure"
+    assert_ref_exists "refs/symphony/concerts/casstate/discoveries" "false" "discoveries ref rolled back on state failure"
+    assert_ref_exists "refs/symphony/concerts/casstate/state" "false" "state ref absent"
+
+    local doctor_out
+    doctor_out=$(GIT_LOCKS_STORE=self git-locks doctor)
+    assert_jq_eq "$doctor_out" '.healthy' "true" "git-locks remains healthy after failed init"
+
+    rm -f -- ".git/refs/symphony/concerts/casstate/state.lock"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert casstate --dag-file "$dag" --plan-file "$plan" --worktrees "$wt3" --json)
+    assert_jq_eq "$init_out" '.active_train.branch' "train/casstate/a" "retry init succeeds after state rollback"
+  )
+}
+
+test_issue9_init_rollback_never_deletes_adopted_train_branch_or_worktree() {
+  local tmp repo1 wt1 repo2 wt2 existing_wt dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  existing_wt="${tmp}/existing-wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # (a) --adopt-train without an existing worktree: adopted branch survives CAS failure, no orphan worktree left.
+  setup_repo "$repo1"
+  (
+    cd -- "$repo1"
+    git checkout -q -b train/adopted
+    printf 'adopted commit\n' >adopted.txt
+    git add adopted.txt
+    git commit -qm "adopted work"
+    local adopted_sha
+    adopted_sha=$(git rev-parse refs/heads/train/adopted)
+    git checkout -q main
+
+    local head_sha
+    head_sha=$(git rev-parse HEAD)
+    git update-ref refs/symphony/concerts/adfail1/discoveries "$head_sha"
+
+    local rc=0
+    if "$SYMPHONY_BIN" init --concert adfail1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --adopt-train train/adopted --json >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "adopt-train init fails on discoveries CAS conflict"
+    assert_ref_exists "refs/heads/train/adopted" "true" "adopted train branch MUST NOT be deleted on rollback"
+    local adopted_sha_after
+    adopted_sha_after=$(git rev-parse refs/heads/train/adopted)
+    assert_eq "$adopted_sha" "$adopted_sha_after" "adopted train branch SHA unchanged"
+    assert_path_exists "${wt1}/adfail1/train-adopted" "false" "no orphaned adopt worktree left behind"
+    assert_ref_exists "refs/symphony/concerts/adfail1/dag" "false" "dag ref rolled back on adopt-train failure"
+
+    git update-ref -d refs/symphony/concerts/adfail1/discoveries "$head_sha"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert adfail1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --adopt-train train/adopted --json)
+    assert_jq_eq "$init_out" '.active_train.branch' "train/adopted" "retry adopt-train init succeeds"
+  )
+
+  # (b) --adopt-train with a pre-existing worktree: both adopted branch and pre-existing worktree survive CAS failure.
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    git worktree add --quiet -b train/adopted-wt "$existing_wt" main
+    commit_file_in_wt "$existing_wt" "keep.txt" "preserve me" "adopted wt commit"
+    local adopted_sha
+    adopted_sha=$(git rev-parse refs/heads/train/adopted-wt)
+
+    local head_sha
+    head_sha=$(git rev-parse HEAD)
+    git update-ref refs/symphony/concerts/adfail2/discoveries "$head_sha"
+
+    local rc=0
+    if "$SYMPHONY_BIN" init --concert adfail2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/adopted-wt --json >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "adopt-train with existing worktree fails on discoveries CAS conflict"
+    assert_ref_exists "refs/heads/train/adopted-wt" "true" "adopted branch preserved"
+    local adopted_sha_after
+    adopted_sha_after=$(git rev-parse refs/heads/train/adopted-wt)
+    assert_eq "$adopted_sha" "$adopted_sha_after" "adopted branch SHA unchanged"
+    assert_file_exists "${existing_wt}/keep.txt" "true" "pre-existing worktree preserved untouched"
+    assert_ref_exists "refs/symphony/concerts/adfail2/dag" "false" "dag ref rolled back"
+
+    git update-ref -d refs/symphony/concerts/adfail2/discoveries "$head_sha"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert adfail2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/adopted-wt --json)
+    assert_jq_eq "$init_out" '.active_train.worktree' "$existing_wt" "retry reuses pre-existing worktree"
+  )
+}
+
+test_issue9_init_worktree_failure_rolls_back_created_refs_and_preserves_existing_path() {
+  local tmp repo1 wt1 repo2 wt2 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  # (a) Fresh init where target worktree path already exists as a file.
+  setup_repo "$repo1"
+  (
+    cd -- "$repo1"
+    mkdir -p -- "${wt1}/wtfail"
+    printf 'existing occupant\n' >"${wt1}/wtfail/train-a"
+
+    local rc=0
+    if "$SYMPHONY_BIN" init --concert wtfail --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --json >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    local failed="false"
+    if ((rc != 0)); then failed="true"; fi
+    assert_eq "true" "$failed" "init must fail when target worktree path is occupied"
+    assert_ref_exists "refs/heads/train/wtfail/a" "false" "no orphaned train branch after worktree failure"
+    assert_ref_exists "refs/symphony/concerts/wtfail/dag" "false" "dag ref rolled back after worktree failure"
+    assert_ref_exists "refs/symphony/concerts/wtfail/discoveries" "false" "discoveries ref rolled back after worktree failure"
+    assert_ref_exists "refs/symphony/concerts/wtfail/state" "false" "state ref rolled back after worktree failure"
+    assert_file_exists "${wt1}/wtfail/train-a" "true" "pre-existing colliding file preserved"
+
+    rm -f -- "${wt1}/wtfail/train-a"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert wtfail --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --json)
+    assert_jq_eq "$init_out" '.active_train.branch' "train/wtfail/a" "retry init succeeds after clearing colliding path"
+  )
+
+  # (b) --adopt-train where target worktree path already exists as a file: adopted branch and refs handled safely.
+  setup_repo "$repo2"
+  (
+    cd -- "$repo2"
+    git checkout -q -b train/adwtfail
+    printf 'adopted file\n' >ad.txt
+    git add ad.txt
+    git commit -qm "adopted commit"
+    local adopted_sha
+    adopted_sha=$(git rev-parse refs/heads/train/adwtfail)
+    git checkout -q main
+
+    mkdir -p -- "${wt2}/adwtfail"
+    printf 'occupant\n' >"${wt2}/adwtfail/train-adwtfail"
+
+    local rc=0
+    if "$SYMPHONY_BIN" init --concert adwtfail --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/adwtfail --json >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    local failed="false"
+    if ((rc != 0)); then failed="true"; fi
+    assert_eq "true" "$failed" "adopt-train init must fail when target worktree path is occupied"
+    assert_ref_exists "refs/heads/train/adwtfail" "true" "adopted branch MUST NOT be deleted after worktree failure"
+    local adopted_sha_after
+    adopted_sha_after=$(git rev-parse refs/heads/train/adwtfail)
+    assert_eq "$adopted_sha" "$adopted_sha_after" "adopted branch SHA unchanged"
+    assert_ref_exists "refs/symphony/concerts/adwtfail/dag" "false" "dag ref rolled back"
+    assert_ref_exists "refs/symphony/concerts/adwtfail/discoveries" "false" "discoveries ref rolled back"
+    assert_ref_exists "refs/symphony/concerts/adwtfail/state" "false" "state ref rolled back"
+    assert_file_exists "${wt2}/adwtfail/train-adwtfail" "true" "pre-existing colliding file preserved"
+
+    rm -f -- "${wt2}/adwtfail/train-adwtfail"
+    local init_out
+    init_out=$("$SYMPHONY_BIN" init --concert adwtfail --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/adwtfail --json)
+    assert_jq_eq "$init_out" '.active_train.branch' "train/adwtfail" "retry adopt-train succeeds after clearing colliding path"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -1039,5 +1308,8 @@ run_test test_issue5_eject_swapped_pair_refused_in_both_directions
 run_test test_issue5_eject_invalid_identities_inherited_stale_and_adopted
 run_test test_issue5_eject_valid_pair_and_duplicate_retry
 run_test test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject
+run_test test_issue9_init_cas_failure_leaves_no_orphaned_train_and_allows_retry
+run_test test_issue9_init_rollback_never_deletes_adopted_train_branch_or_worktree
+run_test test_issue9_init_worktree_failure_rolls_back_created_refs_and_preserves_existing_path
 
 finish_suite "test_symphony.sh"
