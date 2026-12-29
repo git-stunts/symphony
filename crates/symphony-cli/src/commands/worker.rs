@@ -8,24 +8,29 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use symphony_core::error::{CoreError, DomainError};
-use symphony_core::graph::{FrontierContext, compute_frontier_details};
+use symphony_core::graph::{
+    ClaimViolation, ClaimViolationRule, FrontierContext, InadmissibleQuery,
+    compute_frontier_details, explain_inadmissible,
+};
 use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::{
     AdmissionLedger, ClaimPayload, ConcertId, ConcertState, DagContainer, DiscoveriesContainer,
     DiscoveryKind, IssueId, IssueSelector, Oid, PendingMergeIntent, TrainLimits,
+    normalize_issue_key,
 };
 use symphony_core::state::{
     ClaimNextInput, MergeToTrainInput, ParkInput, ReclaimInput, TrainDiffSummary, UnparkInput,
     VerifiedTipEvidence, apply_merge_to_train, apply_park, apply_reclaim, apply_unpark,
-    parse_numstat_z, parse_positive_train_limit, plan_claim_next, resolve_issue_selector,
-    summarize_cumulative_diff, train_caps_reached, validate_board_preconditions,
-    validate_train_limits, validate_verified_tip,
+    build_claim_transition, parse_numstat_z, parse_positive_train_limit, plan_claim_next,
+    resolve_issue_selector, summarize_cumulative_diff, train_caps_reached,
+    validate_board_preconditions, validate_train_limits, validate_verified_tip,
 };
 
 use crate::adapters::{
-    ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitError, LockAdapter,
-    LockConfig, LockError, LockRequest, RemoteCasUpdate, WorktreeAddSpec, WorktreeRemoveMode,
+    ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitEnvOverrides,
+    GitError, LockAdapter, LockConfig, LockError, LockRequest, RemoteCasUpdate, WorktreeAddSpec,
+    WorktreeRemoveMode,
 };
 
 const EXIT_OK: u8 = 0;
@@ -35,8 +40,7 @@ const REMOTE_CLAIM_MAX_ATTEMPTS: usize = 10;
 const REMOTE_ADMISSION_RELEASE_ATTEMPTS: usize = 5;
 const ADMISSION_REF: &str = "refs/symphony/admission";
 
-const CLAIM_NEXT_USAGE: &str =
-    "usage: git symphony claim-next --concert <id> [--holder <id>] [--remote <name>] [--json]\n";
+const CLAIM_NEXT_USAGE: &str = "usage: git symphony claim-next --concert <id> [--issue <owner/repo#N|N>] [--holder <id>] [--remote <name>] [--json]\n";
 const MERGE_TO_TRAIN_USAGE: &str = "\
 usage: git symphony merge-to-train --concert <id> --issue <owner/repo#N|N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]
   Note: --train-max <n> (or SYMPHONY_TRAIN_MAX) may only tighten, never bypass, the concert's persisted train_limits.max_issues cap.
@@ -163,6 +167,27 @@ impl WorkerRuntime {
         locks.check_available()?;
         Ok(Self { clock, git, locks })
     }
+
+    /// Initializes the runtime bound to the stable main repository root (or common git dir
+    /// for a bare repo) and moves the process cwd there before taking `git-locks`.
+    ///
+    /// Commands that delete worktrees (`merge-to-train`, `reclaim`) use this so child `git`
+    /// and `git-locks` invocations never fail after removing the caller's worktree.
+    fn init_stable(cwd: &Path) -> Result<Self, CmdError> {
+        let clock = ClockAdapter::from_env()?;
+        let git = GitAdapter::discover(cwd, clock.clone())?.into_stable_root()?;
+        let stable_root = git.repo_dir().to_path_buf();
+        env::set_current_dir(&stable_root).map_err(|err| {
+            CmdError::domain(format!(
+                "cannot enter repository root {}: {err}",
+                stable_root.display()
+            ))
+        })?;
+        let lock_cfg = LockConfig::from_env()?;
+        let locks = LockAdapter::new(&stable_root, lock_cfg).with_git_env(git.git_env().clone());
+        locks.check_available()?;
+        Ok(Self { clock, git, locks })
+    }
 }
 
 /// Dispatches `claim-next` and returns the CLI exit code (`0`, `1`, or `2`).
@@ -193,7 +218,7 @@ pub fn cmd_merge_to_train(args: &[String], stdout: &mut dyn Write, stderr: &mut 
             return Ok(());
         };
         let cwd = current_working_dir()?;
-        let rt = WorkerRuntime::init(&cwd)?;
+        let rt = WorkerRuntime::init_stable(&cwd)?;
         let verified = pre_boarding_verify(&rt, &opts, stdout)?;
         let req = LockRequest {
             note: format!("merge-to-train {} {}", opts.concert_id, opts.issue_raw),
@@ -255,7 +280,7 @@ pub fn cmd_reclaim(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             return Ok(());
         };
         let cwd = current_working_dir()?;
-        let rt = WorkerRuntime::init(&cwd)?;
+        let rt = WorkerRuntime::init_stable(&cwd)?;
         let req = LockRequest {
             note: format!("reclaim {} {}", opts.concert_id, opts.issue_raw),
             keys: vec![
@@ -321,6 +346,7 @@ fn default_claim_holder() -> String {
 
 struct ClaimNextOpts {
     concert_id: ConcertId,
+    issue_selector: Option<IssueSelector>,
     holder: String,
     remote: Option<String>,
     json_out: bool,
@@ -331,6 +357,7 @@ fn parse_claim_next_args(
     stdout: &mut dyn Write,
 ) -> Result<Option<ClaimNextOpts>, CmdError> {
     let mut concert_raw: Option<String> = None;
+    let mut issue_selector: Option<IssueSelector> = None;
     let mut holder: Option<String> = None;
     let mut remote: Option<String> = None;
     let mut json_out = false;
@@ -340,6 +367,13 @@ fn parse_claim_next_args(
         match arg.as_str() {
             "--concert" => {
                 concert_raw = Some(require_arg_value(args, idx, "--concert")?.to_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--issue" => {
+                // Validate immediately so an empty or malformed value is always a usage error
+                // (exit 2), never a fallback to claiming the top-ranked task.
+                let val = require_arg_value(args, idx, "--issue")?;
+                issue_selector = Some(IssueSelector::parse(val)?);
                 idx = idx.saturating_add(2);
             }
             "--holder" => {
@@ -374,6 +408,7 @@ fn parse_claim_next_args(
 
     Ok(Some(ClaimNextOpts {
         concert_id,
+        issue_selector,
         holder,
         remote,
         json_out,
@@ -1052,11 +1087,37 @@ fn locked_claim_next(
         1
     };
 
+    // For named `--issue` claims, resolve against the loaded DAG, state, and local claims
+    // before contacting any remote so ambiguous or unresolved selectors fail closed with
+    // exit 2 before any mirror ref can change. Also snapshot existing remote mirrors so any
+    // refusal (exit 1) or remote-induced ambiguity leaves all local refs untouched.
+    if let Some(selector) = &opts.issue_selector {
+        let local_claims = list_all_claims(&rt.git, None)?;
+        let _ = resolve_issue_selector(&loaded.dag, Some(&loaded.state), &local_claims, selector)?;
+    }
+    let mut mirror_guard = match (&opts.issue_selector, effective_remote) {
+        (Some(_), Some(remote)) => Some(RemoteMirrorGuard::capture(&rt.git, remote)?),
+        _ => None,
+    };
+
     let mut outcome: Option<ClaimOutcome> = None;
+    let mut last_named_issue: Option<IssueId> = None;
     for _ in 0..max_attempts {
-        let attempt = try_claim_attempt(rt, &loaded, opts, effective_remote, &other_merged, &now)?;
+        let attempt = try_claim_attempt(
+            rt,
+            &loaded,
+            opts,
+            effective_remote,
+            &other_merged,
+            &now,
+            &mut last_named_issue,
+            stdout,
+        )?;
         match attempt {
             ClaimAttempt::Claimed(claimed) => {
+                if let Some(guard) = mirror_guard.as_mut() {
+                    guard.disarm();
+                }
                 outcome = Some(*claimed);
                 break;
             }
@@ -1066,6 +1127,21 @@ fn locked_claim_next(
     }
 
     let Some(claimed) = outcome else {
+        if let Some(named_issue) = last_named_issue {
+            let violations = [ClaimViolation {
+                rule: ClaimViolationRule::ClaimContention,
+                detail: String::from(
+                    "another worker or clone changed the claim or admission refs concurrently; retry",
+                ),
+            }];
+            return refuse_named_claim(
+                &opts.concert_id,
+                named_issue.as_str(),
+                &violations,
+                opts.json_out,
+                stdout,
+            );
+        }
         return Err(CmdError::domain(format!(
             "all frontier candidates were claimed concurrently for concert '{}'",
             opts.concert_id
@@ -1075,12 +1151,121 @@ fn locked_claim_next(
     render_claim_next_output(&claimed, opts.json_out, stdout)
 }
 
+/// Refuses `claim-next --issue` with exit 1, emitting one structured JSON object on stdout
+/// when `--json` is set and summarizing every violated rule on stderr.
+fn refuse_named_claim(
+    concert_id: &ConcertId,
+    issue: &str,
+    violations: &[ClaimViolation],
+    json_out: bool,
+    stdout: &mut dyn Write,
+) -> Result<(), CmdError> {
+    let summary = violations
+        .iter()
+        .map(|v| format!("{} ({})", v.rule, v.detail))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if json_out {
+        let primary_rule = violations
+            .first()
+            .map_or("not-on-frontier", |v| v.rule.as_str());
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("claim-refused"));
+        obj.insert(
+            String::from("concert_id"),
+            JsonValue::from(concert_id.as_str()),
+        );
+        obj.insert(String::from("issue"), JsonValue::from(issue));
+        obj.insert(String::from("rule"), JsonValue::from(primary_rule));
+        obj.insert(
+            String::from("violations"),
+            JsonValue::Array(violations.iter().map(ClaimViolation::to_json).collect()),
+        );
+        let text = format!("{}\n", JsonValue::Object(obj).to_pretty_string());
+        write_out(stdout, &text)?;
+    }
+    Err(CmdError::domain(format!(
+        "claim-next refused for {issue} in concert '{concert_id}': {summary}"
+    )))
+}
+
+/// Snapshots `refs/symphony/remote/<remote>/{claims/*,admission}` before a named
+/// `claim-next --issue --remote` check and restores them on drop unless disarmed after
+/// a successful claim, ensuring refused or usage-error named claims leave zero ref diffs.
+struct RemoteMirrorGuard<'a> {
+    git: &'a GitAdapter,
+    claims_prefix: String,
+    admission_ref: String,
+    snapshot: BTreeMap<String, String>,
+    armed: bool,
+}
+
+impl<'a> RemoteMirrorGuard<'a> {
+    fn capture(git: &'a GitAdapter, remote: &str) -> Result<Self, CmdError> {
+        let claims_prefix = format!("refs/symphony/remote/{remote}/claims/");
+        let admission_ref = remote_admission_mirror_ref(remote);
+        let mut snapshot = BTreeMap::new();
+        for entry in git.list_refs(&[&claims_prefix, &admission_ref])? {
+            snapshot.insert(entry.reference, entry.oid);
+        }
+        Ok(Self {
+            git,
+            claims_prefix,
+            admission_ref,
+            snapshot,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoteMirrorGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let current: BTreeMap<String, String> = self
+            .git
+            .list_refs(&[&self.claims_prefix, &self.admission_ref])
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.reference, e.oid))
+            .collect();
+
+        // Delete newly created mirror refs and revert modified ones.
+        for (refname, cur_oid) in &current {
+            match self.snapshot.get(refname) {
+                None => {
+                    let _ = self.git.ref_delete_cas(refname, cur_oid);
+                }
+                Some(old_oid) if old_oid != cur_oid => {
+                    let _ = self.git.ref_update_oid_cas(refname, old_oid, Some(cur_oid));
+                }
+                Some(_) => {}
+            }
+        }
+        // Recreate any previously existing mirror refs that were pruned during fetch.
+        for (refname, old_oid) in &self.snapshot {
+            if !current.contains_key(refname) {
+                let _ = self.git.ref_update_oid_cas(refname, old_oid, None);
+            }
+        }
+    }
+}
+
 enum ClaimAttempt {
     Claimed(Box<ClaimOutcome>),
     RemoteConflict,
     AllClaimedConcurrently,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "claim attempt coordinates remote fetch, frontier evaluation, named selector refusal, and CAS claim"
+)]
 fn try_claim_attempt(
     rt: &WorkerRuntime,
     loaded: &LoadedConcert,
@@ -1088,6 +1273,8 @@ fn try_claim_attempt(
     effective_remote: Option<&str>,
     other_merged: &[String],
     now: &str,
+    last_named_issue: &mut Option<IssueId>,
+    stdout: &mut dyn Write,
 ) -> Result<ClaimAttempt, CmdError> {
     let rem_adm_oid = if let Some(remote) = effective_remote {
         // Fetch admission ledger BEFORE claims so claims published prior to this OID are visible.
@@ -1105,6 +1292,23 @@ fn try_claim_attempt(
         &all_claims,
         other_merged,
     );
+
+    if let Some(selector) = &opts.issue_selector {
+        return try_claim_named_attempt(
+            rt,
+            loaded,
+            opts,
+            selector,
+            effective_remote,
+            rem_adm_oid.as_deref(),
+            &all_claims,
+            other_merged,
+            &details,
+            now,
+            last_named_issue,
+            stdout,
+        );
+    }
 
     if details.eligible.is_empty() {
         let withheld_summary = if details.withheld.is_empty() {
@@ -1181,6 +1385,101 @@ fn try_claim_attempt(
     }
 
     Ok(ClaimAttempt::AllClaimedConcurrently)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "named claim attempt enforces frontier admissibility and remote admission CAS on the exact selected issue"
+)]
+fn try_claim_named_attempt(
+    rt: &WorkerRuntime,
+    loaded: &LoadedConcert,
+    opts: &ClaimNextOpts,
+    selector: &IssueSelector,
+    effective_remote: Option<&str>,
+    rem_adm_oid: Option<&str>,
+    all_claims: &[ClaimPayload],
+    other_merged: &[String],
+    details: &symphony_core::graph::FrontierDetails,
+    now: &str,
+    last_named_issue: &mut Option<IssueId>,
+    stdout: &mut dyn Write,
+) -> Result<ClaimAttempt, CmdError> {
+    let named_issue =
+        resolve_issue_selector(&loaded.dag, Some(&loaded.state), all_claims, selector)?;
+    *last_named_issue = Some(named_issue.clone());
+
+    let named_key = named_issue.normalized();
+    let eligible_entry = details
+        .eligible
+        .iter()
+        .find(|entry| normalize_issue_key(&entry.id) == named_key)
+        .cloned();
+
+    let Some(entry) = eligible_entry else {
+        let query = InadmissibleQuery {
+            dag_container: &loaded.dag,
+            state: &loaded.state,
+            all_claims,
+            other_concerts_merged: other_merged,
+            details,
+        };
+        let violations = explain_inadmissible(&query, named_issue.as_str());
+        refuse_named_claim(
+            &opts.concert_id,
+            named_issue.as_str(),
+            &violations,
+            opts.json_out,
+            stdout,
+        )?;
+        return Ok(ClaimAttempt::AllClaimedConcurrently);
+    };
+
+    if find_claim_ref_for_issue(&rt.git, &named_issue)?.is_some() {
+        return Ok(if effective_remote.is_some() {
+            ClaimAttempt::RemoteConflict
+        } else {
+            ClaimAttempt::AllClaimedConcurrently
+        });
+    }
+
+    let transition = build_claim_transition(&loaded.state, entry, &opts.holder, now)?;
+    let cref = transition
+        .claim
+        .claim_ref
+        .clone()
+        .unwrap_or_else(|| named_issue.claim_ref());
+    let claim_json = transition.claim.to_json().to_pretty_string();
+    let claim_msg = format!(
+        "symphony({}): claim {} by {}",
+        opts.concert_id, transition.claim.issue, opts.holder
+    );
+
+    let claim_oid = match rt
+        .git
+        .ref_try_create_json_cas(&cref, &claim_json, &claim_msg)
+    {
+        Ok(oid) => oid,
+        Err(GitError::CasConflict { .. }) => {
+            return Ok(if effective_remote.is_some() {
+                ClaimAttempt::RemoteConflict
+            } else {
+                ClaimAttempt::AllClaimedConcurrently
+            });
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    finalize_claimed_candidate(
+        rt,
+        loaded,
+        opts,
+        effective_remote,
+        rem_adm_oid,
+        &cref,
+        &claim_oid,
+        transition,
+    )
 }
 
 #[allow(
@@ -1463,21 +1762,21 @@ fn run_verify_subprocess(
     branch: &str,
     tip_sha: &str,
 ) -> Result<(), CmdError> {
-    let out = Command::new("bash")
-        .arg("-c")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(verify_cmd)
         .current_dir(task_wt)
         .env("SYMPHONY_CONCERT_ID", concert_id.as_str())
         .env("SYMPHONY_ISSUE", canonical.as_str())
         .env("SYMPHONY_BRANCH", branch)
         .env("SYMPHONY_TASK_TIP_SHA", tip_sha)
-        .env("SYMPHONY_TASK_WORKTREE", task_wt)
-        .output()
-        .map_err(|err| {
-            CmdError::domain(format!(
-                "merge-to-train: failed to spawn verify_cmd via bash: {err}"
-            ))
-        })?;
+        .env("SYMPHONY_TASK_WORKTREE", task_wt);
+    GitEnvOverrides::clear_for_other_worktree(&mut cmd);
+    let out = cmd.output().map_err(|err| {
+        CmdError::domain(format!(
+            "merge-to-train: failed to spawn verify_cmd via bash: {err}"
+        ))
+    })?;
     if out.status.success() {
         return Ok(());
     }
@@ -2231,11 +2530,12 @@ fn verify_two_parent_merge(
                 .ref_update_oid_cas("HEAD", target, Some(merge_sha))
                 .is_ok()
         {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(train_wt)
-                .args(["read-tree", "--reset", "-u", "HEAD"])
-                .output();
+            let mut reset_cmd = Command::new("git");
+            reset_cmd
+                .current_dir(train_wt)
+                .args(["read-tree", "--reset", "-u", "HEAD"]);
+            GitEnvOverrides::clear_for_other_worktree(&mut reset_cmd);
+            let _ = reset_cmd.output();
         }
     }
 

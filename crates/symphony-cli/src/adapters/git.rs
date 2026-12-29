@@ -170,12 +170,84 @@ pub struct RemoteCasUpdate {
     pub expected_remote_oid: Option<String>,
 }
 
+/// Resolved absolute `GIT_*` path overrides passed to child `git` and `git-locks`
+/// processes when entering the stable repository root, preserving relative inherited
+/// `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` paths and explicit bare repository
+/// selection under `safe.bareRepository=explicit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitEnvOverrides {
+    /// Resolved absolute `GIT_DIR` override.
+    pub git_dir: Option<OsString>,
+    /// Resolved absolute `GIT_WORK_TREE` override.
+    pub git_work_tree: Option<OsString>,
+    /// Resolved absolute `GIT_INDEX_FILE` override.
+    pub git_index_file: Option<OsString>,
+}
+
+impl GitEnvOverrides {
+    /// Resolves any inherited relative `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_INDEX_FILE`
+    /// environment variables against `original_cwd`.
+    #[must_use]
+    pub fn resolve_inherited(original_cwd: &Path) -> Self {
+        Self {
+            git_dir: resolve_inherited_git_path("GIT_DIR", original_cwd),
+            git_work_tree: resolve_inherited_git_path("GIT_WORK_TREE", original_cwd),
+            git_index_file: resolve_inherited_git_path("GIT_INDEX_FILE", original_cwd),
+        }
+    }
+
+    /// Applies any configured overrides to a child process `Command`.
+    pub fn apply(&self, cmd: &mut Command) {
+        if let Some(val) = &self.git_dir {
+            cmd.env("GIT_DIR", val);
+        }
+        if let Some(val) = &self.git_work_tree {
+            cmd.env("GIT_WORK_TREE", val);
+        }
+        if let Some(val) = &self.git_index_file {
+            cmd.env("GIT_INDEX_FILE", val);
+        }
+    }
+
+    /// Applies only the resolved `GIT_DIR` override and removes `GIT_WORK_TREE` /
+    /// `GIT_INDEX_FILE`, for `git worktree add`/`remove` commands whose internal status
+    /// and checkout helpers must inspect the target worktree rather than the main index.
+    pub fn apply_git_dir_only(&self, cmd: &mut Command) {
+        if let Some(val) = &self.git_dir {
+            cmd.env("GIT_DIR", val);
+        }
+        cmd.env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE");
+    }
+
+    /// Clears `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` on `cmd` so commands
+    /// targeting a separate linked worktree discover that worktree's own `.git`.
+    pub fn clear_for_other_worktree(cmd: &mut Command) {
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE");
+    }
+}
+
+fn resolve_inherited_git_path(var: &str, original_cwd: &Path) -> Option<OsString> {
+    let val = std::env::var_os(var)?;
+    if val.is_empty() {
+        return None;
+    }
+    let path = Path::new(&val);
+    if path.is_relative() {
+        Some(canonicalize_best_effort(&original_cwd.join(path)).into_os_string())
+    } else {
+        Some(val)
+    }
+}
+
 /// Git CLI process adapter.
 #[derive(Debug, Clone)]
 pub struct GitAdapter {
     repo_dir: PathBuf,
     git_bin: OsString,
     path_env: Option<OsString>,
+    git_env: GitEnvOverrides,
     object_format: ObjectFormat,
     clock: ClockAdapter,
 }
@@ -208,6 +280,7 @@ impl GitAdapter {
             repo_dir: repo_dir.clone(),
             git_bin,
             path_env,
+            git_env: GitEnvOverrides::default(),
             object_format: ObjectFormat::Sha1,
             clock,
         };
@@ -230,6 +303,12 @@ impl GitAdapter {
     #[must_use]
     pub fn repo_dir(&self) -> &Path {
         &self.repo_dir
+    }
+
+    /// Returns the resolved `GIT_*` environment overrides bound to this adapter.
+    #[must_use]
+    pub const fn git_env(&self) -> &GitEnvOverrides {
+        &self.git_env
     }
 
     /// Returns the detected repository object format (`Sha1` or `Sha256`).
@@ -263,6 +342,68 @@ impl GitAdapter {
             return Ok(parent.to_path_buf());
         }
         Ok(canonical)
+    }
+
+    /// Rebinds this adapter to the stable main repository root (the main worktree root,
+    /// or `--git-common-dir` for a bare repository) so subsequent Git commands never run
+    /// from a linked worktree that gets deleted mid-command.
+    ///
+    /// Resolves any inherited relative `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE`
+    /// environment variables against the original working directory and explicitly pins
+    /// `GIT_DIR` to the bare repository path when the stable root is bare (preserving
+    /// `safe.bareRepository=explicit`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] if resolving the main repository root fails.
+    pub fn into_stable_root(mut self) -> Result<Self, GitError> {
+        let mut overrides = GitEnvOverrides::resolve_inherited(&self.repo_dir);
+        let raw_common =
+            self.run_stdout_trimmed(&self.repo_dir, &["rev-parse", "--git-common-dir"])?;
+        let common_path = if Path::new(&raw_common).is_absolute() {
+            PathBuf::from(&raw_common)
+        } else {
+            self.repo_dir.join(&raw_common)
+        };
+        let common_dir = canonicalize_best_effort(&common_path);
+        let is_bare = self.is_bare_git_dir(&common_dir)?;
+
+        if is_bare {
+            self.repo_dir.clone_from(&common_dir);
+            if overrides.git_dir.is_none() {
+                overrides.git_dir = Some(common_dir.into_os_string());
+            }
+        } else if common_dir.file_name() == Some(OsStr::new(".git"))
+            && let Some(parent) = common_dir.parent()
+        {
+            self.repo_dir = parent.to_path_buf();
+        } else {
+            self.repo_dir = common_dir;
+        }
+        self.git_env = overrides;
+        Ok(self)
+    }
+
+    fn is_bare_git_dir(&self, git_dir: &Path) -> Result<bool, GitError> {
+        let mut cmd = Command::new(&self.git_bin);
+        cmd.arg("--git-dir")
+            .arg(git_dir)
+            .args(["rev-parse", "--is-bare-repository"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(path_env) = &self.path_env {
+            cmd.env("PATH", path_env);
+        }
+        let out = cmd.output().map_err(|err| map_spawn_error(err, "git"))?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let text = decode_utf8_trimmed(&out.stdout, "is-bare-repository")?;
+        Ok(text == "true")
     }
 
     /// Resolves the default base branch (`main` if present, otherwise current symbolic `HEAD`).
@@ -1445,6 +1586,11 @@ impl GitAdapter {
         if let Some(path_env) = &self.path_env {
             cmd.env("PATH", path_env);
         }
+        if dir == self.repo_dir {
+            self.git_env.apply_git_dir_only(&mut cmd);
+        } else {
+            GitEnvOverrides::clear_for_other_worktree(&mut cmd);
+        }
         let out = cmd.output().map_err(|err| map_spawn_error(err, "git"))?;
         if out.status.success() {
             return Ok(out);
@@ -1473,6 +1619,11 @@ impl GitAdapter {
             .stderr(Stdio::piped());
         if let Some(path_env) = &self.path_env {
             cmd.env("PATH", path_env);
+        }
+        if dir == self.repo_dir {
+            self.git_env.apply(&mut cmd);
+        } else {
+            GitEnvOverrides::clear_for_other_worktree(&mut cmd);
         }
         for (key, val) in extra_env {
             cmd.env(key, val);

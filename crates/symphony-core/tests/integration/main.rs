@@ -1,6 +1,7 @@
 //! Consolidated integration test harness for `symphony-core`.
 
 mod admission_and_frontier;
+mod claim_issue_selector;
 mod flip_train_backpressure;
 mod flip_train_guards;
 mod gate_evaluation;

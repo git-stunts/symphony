@@ -9,7 +9,8 @@ pub use admission::{
     extract_plan_admission, resolve_execution_repo,
 };
 pub use frontier::{
-    DownstreamImpact, FrontierContext, FrontierDetails, FrontierEntry, PrereqCheck, WithheldEntry,
-    check_prereqs_satisfied, compute_frontier_details, compute_impacted_downstream,
+    ClaimViolation, ClaimViolationRule, DownstreamImpact, FrontierContext, FrontierDetails,
+    FrontierEntry, InadmissibleQuery, PrereqCheck, WithheldEntry, check_prereqs_satisfied,
+    compute_frontier_details, compute_impacted_downstream, explain_inadmissible,
     find_wave_boundary_blockers, hold_conflicts,
 };

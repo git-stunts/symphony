@@ -17,8 +17,8 @@ pub use error::{
     UsageOrEnvError,
 };
 pub use git::{
-    GitAdapter, JsonRefEntry, ObjectFormat, RefEntry, RemoteCasUpdate, WorktreeAddSpec,
-    WorktreeCheckout, WorktreeInfo, WorktreeRemoveMode,
+    GitAdapter, GitEnvOverrides, JsonRefEntry, ObjectFormat, RefEntry, RemoteCasUpdate,
+    WorktreeAddSpec, WorktreeCheckout, WorktreeInfo, WorktreeRemoveMode,
 };
 pub use locks::{LockAdapter, LockConfig, LockGuard, LockRequest};
 pub use taskalisk::{TaskaliskAdapter, TaskaliskPlanOutput, TaskaliskPlanRequest};

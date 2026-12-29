@@ -32,5 +32,5 @@ pub use worker::{
     ClaimNextInput, ClaimTransition, MergeToTrainInput, MergeToTrainTransition, ParkInput,
     ParkTransition, ReclaimInput, ReclaimTransition, UnparkInput, UnparkTransition,
     VerifiedTipEvidence, apply_merge_to_train, apply_park, apply_reclaim, apply_unpark,
-    plan_claim_next, validate_board_preconditions, validate_verified_tip,
+    build_claim_transition, plan_claim_next, validate_board_preconditions, validate_verified_tip,
 };

@@ -217,6 +217,20 @@ pub fn plan_claim_next(
         .into());
     };
 
+    build_claim_transition(state, selected, &input.holder, &input.now)
+}
+
+/// Builds a [`ClaimTransition`] for an already-selected eligible [`FrontierEntry`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Usage`] if `selected.id` is not a valid qualified [`IssueId`].
+pub fn build_claim_transition(
+    state: &ConcertState,
+    selected: FrontierEntry,
+    holder: &str,
+    now: &str,
+) -> Result<ClaimTransition, CoreError> {
     let issue_id = IssueId::parse(&selected.id)?;
     let claim_ref = issue_id.claim_ref();
     let branch = issue_id.branch_name(&state.concert_id);
@@ -228,19 +242,19 @@ pub fn plan_claim_next(
         issue_num: selected.issue_num,
         title: selected.title.clone(),
         concert_id: state.concert_id.as_str().to_owned(),
-        holder: input.holder.clone(),
+        holder: holder.to_owned(),
         claim_ref: Some(claim_ref),
         branch,
         worktree,
         holds: selected.holds.clone(),
         meters: selected.meters.clone(),
-        claimed_at: input.now.clone(),
+        claimed_at: now.to_owned(),
         base_train: state.active_train.branch.clone(),
     };
 
     let mut next_state = state.clone();
     next_state.epoch = next_state.epoch.saturating_add(1);
-    next_state.updated_at.clone_from(&input.now);
+    now.clone_into(&mut next_state.updated_at);
 
     Ok(ClaimTransition {
         selected,

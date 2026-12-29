@@ -111,6 +111,8 @@ git symphony claim-next --concert "$CONCERT_ID" --holder "$WORKER_ID" --json
 
 _Listing 5. Illustrative worker task claim. `claim-next` returns the task's `branch` and isolated `worktree` path._
 
+   When a coordinator assigned you a specific task, add `--issue "$ISSUE_ID"` (`owner/repo#N`). The command then claims exactly that task, or exits `1` with the violated rule on stderr and, with `--json`, in `.rule` on stdout (for example `prerequisites`, `already-claimed`, `holds-conflict`, or `parked`). Report a refusal to the coordinator; do not claim a different task instead. Retry only when `.rule` is `claim-contention`.
+
 2. Implement RED to GREEN strictly inside the returned `worktree` on `branch`: write a failing test observing the contract, implement the fix or feature, run focused checks until green, commit verified changes cleanly on `branch`, and leave the task worktree clean (required by concert `--verify-cmd` checks).
 
 3. Board the verified branch onto the active train with the illustrative command in Listing 6. Handle each refusal cleanly because `merge-to-train` preserves your claim, branch, and worktree on every exit `1`:
@@ -129,6 +131,8 @@ git symphony merge-to-train --concert "$CONCERT_ID" --issue "$ISSUE_NUM" --branc
 ```
 
 _Listing 6. Illustrative merge onto the active train. Boarding runs any concert `--verify-cmd`, enforces wave-boundary and hard size caps, and refreshes the rolling frontier immediately on success._
+
+   `merge-to-train` is safe to run from inside the task worktree, but it removes that worktree when it is clean. Change to a directory that still exists (such as the main checkout) before the next command.
 
 4. Park immediately on any blocker or DAG defect using the illustrative command in Listing 7. `park` preserves the branch, enqueues a durable ticket in `discoveries`, and releases the claim so you loop immediately to Step 1.
 
