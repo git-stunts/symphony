@@ -289,6 +289,7 @@ pub fn init_concert(
         ejection_holds: BTreeMap::new(),
         reconciled_tasks: Vec::new(),
         train_issues,
+        train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
         train_limits: Some(input.train_limits),
     };

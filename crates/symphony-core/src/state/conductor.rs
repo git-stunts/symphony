@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::error::{CoreError, DomainError};
+use crate::error::{CoreError, DomainError, UsageError};
 use crate::graph::{
     FrontierContext, FrontierEntry, check_prereqs_satisfied, compute_frontier_details,
     compute_impacted_downstream,
@@ -11,7 +11,8 @@ use crate::model::identifiers::normalize_issue_key;
 use crate::model::{
     ClaimPayload, ConcertState, DagContainer, DiscoveriesContainer, DiscoveryKind, DiscoveryStatus,
     DiscoveryTicket, EjectedTaskRecord, EjectionHold, EjectionHoldStatus, IssueId, Oid, ParkedTask,
-    ReconciledTaskRecord, TrainInfo, TrainIssueRecord, TrainSlug,
+    ReconciledTaskRecord, ReviewVerdict, TrainInfo, TrainIssueRecord, TrainReviewRecord,
+    TrainReviewStatus, TrainSlug,
 };
 
 /// Input for flipping the active train (`flip-train`).
@@ -48,6 +49,43 @@ pub struct MarkLandedInput {
 pub struct MarkLandedTransition {
     /// Updated concert state with the train recorded in `landed_trains` and epoch incremented.
     pub state: ConcertState,
+}
+
+/// Single boarded issue entry requiring commit-ancestry verification on `mark-landed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardedCommitCheck {
+    /// Canonical issue identifier (e.g. `owner/repo#1`).
+    pub issue: String,
+    /// Recorded merge commit SHA on the train.
+    pub merge_sha: String,
+}
+
+/// Pure plan of Git ancestry checks required before marking a train landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkLandedAncestryPlan {
+    /// Train slug being marked landed.
+    pub train_slug: TrainSlug,
+    /// Train branch name (`train/<cid>/<slug>` or adopted branch).
+    pub train_branch: String,
+    /// Non-ejected boarded entries with a recorded `merge_sha`.
+    pub commit_checks: Vec<BoardedCommitCheck>,
+    /// Legacy adopted entries without a recorded `merge_sha` (requiring train branch tip check).
+    pub adopted_without_sha: Vec<String>,
+}
+
+/// Outcome of probing whether a commit or ref is an ancestor of the target base ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AncestryProbe {
+    /// Candidate resolved to a commit and is an ancestor of the target base ref.
+    Ancestor,
+    /// Candidate resolved to a commit that is not an ancestor of the target base ref.
+    NotAncestor {
+        /// Resolved commit OID when available (used in diagnostics for branch refs).
+        resolved_oid: Option<String>,
+    },
+    /// Candidate commit or ref does not exist in the Git object database.
+    MissingCommit,
 }
 
 /// Input for ejecting a boarded issue from a train (`eject`).
@@ -113,6 +151,37 @@ pub struct ReconcileTransition {
     pub remaining_ejection_holds: Vec<String>,
 }
 
+/// Input for recording a commit-SHA-bound review attestation (`record-review`).
+#[derive(Debug, Clone)]
+pub struct RecordReviewInput {
+    /// Target active or in-flight train slug.
+    pub train_slug: TrainSlug,
+    /// Reviewer identifier (e.g. `baker-street`).
+    pub reviewer: String,
+    /// Canonical Baker Street verdict.
+    pub verdict: ReviewVerdict,
+    /// Full resolved commit OID supplied by `--sha`.
+    pub sha: Oid,
+    /// Live resolved commit OID of `refs/heads/<train_branch>`.
+    pub train_head_sha: Oid,
+    /// Optional evidence reference (URL, receipt ID, path, etc.).
+    pub evidence: Option<String>,
+    /// Deterministic UTC ISO-8601 timestamp.
+    pub now: String,
+}
+
+/// Output of [`apply_record_review`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordReviewTransition {
+    /// Target train metadata (`active_train` or matching `in_flight_trains` entry).
+    pub train: TrainInfo,
+    /// Newly appended review attestation record.
+    pub review: TrainReviewRecord,
+    /// Updated concert state with the attestation appended under `train_reviews[slug]` and epoch
+    /// incremented.
+    pub state: ConcertState,
+}
+
 /// Applies a pure `flip-train` transition.
 ///
 /// # Errors
@@ -168,6 +237,126 @@ pub fn apply_flip_train(
         new_active_train,
         state: next_state,
     })
+}
+
+/// Plans the Git ancestry checks required before marking `train_slug` landed.
+///
+/// Validates that `train_slug` is not already landed and exists in `in_flight_trains` or
+/// `active_train`, then collects every non-ejected entry in `state.train_issues[slug]`:
+/// entries with a recorded `merge_sha` are checked individually, while legacy adopted entries
+/// without `merge_sha` require checking `refs/heads/<train_branch>`.
+///
+/// # Errors
+///
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already in `landed_trains`.
+/// - Returns [`DomainError::TrainNotFound`] if the train slug does not exist in `state`.
+pub fn plan_mark_landed_ancestry(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+) -> Result<MarkLandedAncestryPlan, DomainError> {
+    if state.landed_trains.iter().any(|t| t.slug == *train_slug) {
+        return Err(DomainError::TrainAlreadyLanded {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        });
+    }
+
+    let train = find_active_or_inflight_train(state, train_slug).ok_or_else(|| {
+        DomainError::TrainNotFound {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        }
+    })?;
+
+    let mut commit_checks = Vec::new();
+    let mut adopted_without_sha = Vec::new();
+    if let Some(entries) = state.train_issues.get(train_slug.as_str()) {
+        for entry in entries {
+            if let Some(sha) = entry
+                .merge_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                commit_checks.push(BoardedCommitCheck {
+                    issue: entry.issue.clone(),
+                    merge_sha: sha.to_owned(),
+                });
+            } else {
+                adopted_without_sha.push(entry.issue.clone());
+            }
+        }
+    }
+
+    Ok(MarkLandedAncestryPlan {
+        train_slug: train_slug.clone(),
+        train_branch: train.branch,
+        commit_checks,
+        adopted_without_sha,
+    })
+}
+
+/// Evaluates every ancestry check in `plan` using the caller-supplied `probe` callback.
+///
+/// Collects all unreached or missing entries so callers receive a complete report rather than
+/// failing on only the first missing commit.
+///
+/// # Errors
+///
+/// Propagates any transport/adapter error `E` returned by `probe`. Domain ancestry failures are
+/// returned in the inner `Result` as [`DomainError::TrainCommitsNotLanded`].
+pub fn verify_mark_landed_ancestry<E>(
+    concert_id: &crate::model::ConcertId,
+    plan: &MarkLandedAncestryPlan,
+    base_ref: &str,
+    mut probe: impl FnMut(&str) -> Result<AncestryProbe, E>,
+) -> Result<Result<(), DomainError>, E> {
+    let mut unreached = Vec::new();
+
+    for check in &plan.commit_checks {
+        match probe(&check.merge_sha)? {
+            AncestryProbe::Ancestor => {}
+            AncestryProbe::NotAncestor { .. } => {
+                unreached.push(format!("{} ({})", check.issue, check.merge_sha));
+            }
+            AncestryProbe::MissingCommit => {
+                unreached.push(format!(
+                    "{} ({}: commit not found in git)",
+                    check.issue, check.merge_sha
+                ));
+            }
+        }
+    }
+
+    if !plan.adopted_without_sha.is_empty() {
+        let tip_ref = format!("refs/heads/{}", plan.train_branch);
+        let issues_csv = plan.adopted_without_sha.join(", ");
+        match probe(&tip_ref)? {
+            AncestryProbe::Ancestor => {}
+            AncestryProbe::NotAncestor {
+                resolved_oid: Some(tip_oid),
+            } => {
+                unreached.push(format!("{issues_csv} (train tip {tip_ref} at {tip_oid})"));
+            }
+            AncestryProbe::NotAncestor { resolved_oid: None } => {
+                unreached.push(format!("{issues_csv} (train tip {tip_ref})"));
+            }
+            AncestryProbe::MissingCommit => {
+                unreached.push(format!("{issues_csv} (train branch {tip_ref} not found)"));
+            }
+        }
+    }
+
+    if unreached.is_empty() {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(DomainError::TrainCommitsNotLanded {
+            concert_id: concert_id.as_str().to_owned(),
+            slug: plan.train_slug.as_str().to_owned(),
+            base_ref: base_ref.to_owned(),
+            unreached,
+        }))
+    }
 }
 
 /// Applies a pure `mark-landed` transition for either an in-flight train or the active train.
@@ -663,6 +852,110 @@ pub fn apply_reconcile(
         frontier_remaining: after_details.eligible.len(),
         remaining_ejection_holds,
     })
+}
+
+/// Locates an active or in-flight train eligible for review attestation.
+///
+/// Rejects trains that have already been marked landed (including an active train marked landed
+/// directly) before returning a match.
+///
+/// # Errors
+///
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already landed.
+/// - Returns [`DomainError::TrainNotFound`] if the train slug does not exist in `state`.
+pub fn find_reviewable_train(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+) -> Result<TrainInfo, DomainError> {
+    let is_landed = state.landed_trains.iter().any(|t| t.slug == *train_slug)
+        || (state.active_train.slug == *train_slug && state.active_train.landed_at.is_some());
+    if is_landed {
+        return Err(DomainError::TrainAlreadyLanded {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        });
+    }
+    find_active_or_inflight_train(state, train_slug).ok_or_else(|| DomainError::TrainNotFound {
+        concert_id: state.concert_id.as_str().to_owned(),
+        slug: train_slug.as_str().to_owned(),
+    })
+}
+
+/// Applies a pure `record-review` transition, binding a canonical Baker Street verdict to the
+/// live HEAD commit OID of an active or in-flight train.
+///
+/// # Errors
+///
+/// - Returns [`CoreError::Usage`] if `input.reviewer` is empty or whitespace-only.
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already landed.
+/// - Returns [`DomainError::TrainNotFound`] if the train does not exist in `state`.
+/// - Returns [`DomainError::ReviewShaMismatch`] if `input.sha != input.train_head_sha`.
+pub fn apply_record_review(
+    state: &ConcertState,
+    input: &RecordReviewInput,
+) -> Result<RecordReviewTransition, CoreError> {
+    let reviewer = input.reviewer.trim();
+    if reviewer.is_empty() {
+        return Err(UsageError::InvalidPayload {
+            detail: "reviewer must not be empty".to_owned(),
+        }
+        .into());
+    }
+
+    let train = find_reviewable_train(state, &input.train_slug)?;
+    if input.sha != input.train_head_sha {
+        return Err(DomainError::ReviewShaMismatch {
+            train_slug: train.slug.as_str().to_owned(),
+            provided_sha: input.sha.as_str().to_owned(),
+            train_head_sha: input.train_head_sha.as_str().to_owned(),
+        }
+        .into());
+    }
+
+    let review = TrainReviewRecord {
+        reviewer: reviewer.to_owned(),
+        verdict: input.verdict,
+        sha: input.sha.clone(),
+        evidence: input.evidence.clone().filter(|s| !s.is_empty()),
+        recorded_at: input.now.clone(),
+    };
+
+    let mut next_state = state.clone();
+    next_state.epoch = next_state.epoch.saturating_add(1);
+    next_state.updated_at.clone_from(&input.now);
+    next_state
+        .train_reviews
+        .entry(train.slug.as_str().to_owned())
+        .or_default()
+        .push(review.clone());
+
+    Ok(RecordReviewTransition {
+        train,
+        review,
+        state: next_state,
+    })
+}
+
+/// Computes live review status for `train_slug` by comparing the latest recorded attestation's
+/// `sha` against the live `refs/heads/<branch>` commit OID (`None` when the branch ref is absent).
+pub fn compute_train_review_status(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+    live_head_sha: Option<&Oid>,
+) -> TrainReviewStatus {
+    let latest_review = state
+        .train_reviews
+        .get(train_slug.as_str())
+        .and_then(|records| records.last())
+        .cloned();
+    let review_current = match (&latest_review, live_head_sha) {
+        (Some(review), Some(head)) => review.sha == *head,
+        _ => false,
+    };
+    TrainReviewStatus {
+        latest_review,
+        review_current,
+    }
 }
 
 fn find_active_or_inflight_train(state: &ConcertState, slug: &TrainSlug) -> Option<TrainInfo> {

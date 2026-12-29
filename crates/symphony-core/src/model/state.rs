@@ -6,6 +6,7 @@ use crate::error::UsageError;
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::{ConcertId, DiscoveryKind, RepoSlug, TrainSlug};
+use crate::model::review::{TrainReviewRecord, parse_train_reviews_map, train_reviews_to_json};
 
 /// Default hard maximum number of issues boarded per integration train.
 pub const DEFAULT_TRAIN_MAX_ISSUES: u64 = 5;
@@ -600,6 +601,8 @@ pub struct ConcertState {
     pub reconciled_tasks: Vec<ReconciledTaskRecord>,
     /// Per-train boarding ledger keyed by train slug string.
     pub train_issues: BTreeMap<String, Vec<TrainIssueRecord>>,
+    /// Append-only per-train commit-SHA-bound review attestations keyed by train slug string.
+    pub train_reviews: BTreeMap<String, Vec<TrainReviewRecord>>,
     /// History of ejected tasks.
     pub ejected_tasks: Vec<EjectedTaskRecord>,
     /// Optional persisted hard train boarding limits (`None` in legacy concert states).
@@ -664,6 +667,7 @@ impl ConcertState {
                 ReconciledTaskRecord::from_json,
             )?,
             train_issues: parse_train_issues_map(obj.get("train_issues"))?,
+            train_reviews: parse_train_reviews_map(obj.get("train_reviews"))?,
             ejected_tasks: parse_vec(obj.get("ejected_tasks"), EjectedTaskRecord::from_json)?,
             train_limits,
         })
@@ -718,6 +722,11 @@ impl ConcertState {
             JsonValue::from(self.updated_at.as_str()),
         );
         map.insert("active_train".to_owned(), self.active_train.to_json());
+        self.insert_collections_json(&mut map);
+        JsonValue::Object(map)
+    }
+
+    fn insert_collections_json(&self, map: &mut JsonObject) {
         map.insert(
             "in_flight_trains".to_owned(),
             JsonValue::Array(
@@ -752,13 +761,16 @@ impl ConcertState {
             train_issues_to_json(&self.train_issues),
         );
         map.insert(
+            "train_reviews".to_owned(),
+            train_reviews_to_json(&self.train_reviews),
+        );
+        map.insert(
             "ejected_tasks".to_owned(),
             vec_to_json(&self.ejected_tasks, EjectedTaskRecord::to_json),
         );
         if let Some(train_limits) = &self.train_limits {
             map.insert("train_limits".to_owned(), train_limits.to_json());
         }
-        JsonValue::Object(map)
     }
 
     /// Serializes this [`ConcertState`] to pretty-printed JSON.

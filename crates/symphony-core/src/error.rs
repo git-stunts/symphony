@@ -333,6 +333,32 @@ pub enum DomainError {
         /// Configured hard limit that was exceeded.
         limit: u64,
     },
+    /// Invalid review verdict supplied to `record-review`.
+    InvalidReviewVerdict {
+        /// The rejected verdict string.
+        value: String,
+    },
+    /// Provided `--sha` does not match the live HEAD of the target train branch.
+    ReviewShaMismatch {
+        /// Target train slug.
+        train_slug: String,
+        /// Resolved full OID supplied by `--sha`.
+        provided_sha: String,
+        /// Live commit OID at `refs/heads/<train_branch>`.
+        train_head_sha: String,
+    },
+    /// Marking a train landed was refused because one or more non-ejected boarded commits
+    /// (or an adopted train branch tip) are not ancestors of the target base ref.
+    TrainCommitsNotLanded {
+        /// Concert identifier.
+        concert_id: String,
+        /// Train slug.
+        slug: String,
+        /// Target base ref checked (e.g. `main` or `origin/main`).
+        base_ref: String,
+        /// Human-readable list of every unreached issue and commit SHA / ref.
+        unreached: Vec<String>,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -408,6 +434,19 @@ impl fmt::Display for DomainError {
                 write!(f, "train '{slug}' not found in concert '{concert_id}'")
             }
             Self::EjectValidationFailed { detail } => write!(f, "eject: {detail}"),
+            Self::DiscoveryNotFound { .. }
+            | Self::DuplicateBoardedMergeSha { .. }
+            | Self::TrainLimitExceeded { .. }
+            | Self::InvalidReviewVerdict { .. }
+            | Self::ReviewShaMismatch { .. }
+            | Self::TrainCommitsNotLanded { .. } => self.fmt_train_and_review(f),
+        }
+    }
+}
+
+impl DomainError {
+    fn fmt_train_and_review(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::DiscoveryNotFound {
                 concert_id,
                 ticket_id,
@@ -415,14 +454,37 @@ impl fmt::Display for DomainError {
                 f,
                 "discovery-resolve: ticket '{ticket_id}' not found in concert '{concert_id}'"
             ),
-            Self::DuplicateBoardedMergeSha { merge_sha } => {
-                let short: String = merge_sha.chars().take(10).collect();
-                write!(
-                    f,
-                    "init: duplicate --boarded merge SHA '{short}' across multiple issues"
-                )
-            }
+            Self::DuplicateBoardedMergeSha { merge_sha } => write!(
+                f,
+                "init: duplicate --boarded merge SHA '{}' across multiple issues",
+                short_sha(merge_sha)
+            ),
             Self::TrainLimitExceeded { .. } => fmt_train_limit_exceeded(self, f),
+            Self::InvalidReviewVerdict { value } => write!(
+                f,
+                "invalid review verdict '{value}' (expected READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED)"
+            ),
+            Self::ReviewShaMismatch {
+                train_slug,
+                provided_sha,
+                train_head_sha,
+            } => write!(
+                f,
+                "record-review: --sha {} does not match current HEAD {} of train '{train_slug}'",
+                short_sha(provided_sha),
+                short_sha(train_head_sha)
+            ),
+            Self::TrainCommitsNotLanded {
+                concert_id,
+                slug,
+                base_ref,
+                unreached,
+            } => write!(
+                f,
+                "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
+                unreached.join("; ")
+            ),
+            _ => Ok(()),
         }
     }
 }
@@ -457,6 +519,9 @@ fn fmt_train_limit_exceeded(err: &DomainError, f: &mut fmt::Formatter<'_>) -> fm
     }
 }
 
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(10).collect()
+}
 impl std::error::Error for DomainError {}
 
 /// Unified error returned by `symphony-core` operations with explicit exit-code mapping.

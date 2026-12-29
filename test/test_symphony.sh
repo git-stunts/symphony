@@ -135,6 +135,8 @@ test_flip_train_and_mark_landed() {
     assert_jq_eq "$flip_out" '.active_train.base_ref' "train/flip1/a" "train b stacked off train a"
     assert_file_exists "${wt}/flip1/train-b/a.txt" "true" "train b inherits train a commits"
 
+    git merge --no-ff -m "land train a" train/flip1/a >/dev/null
+
     local land_out
     land_out=$("$SYMPHONY_BIN" mark-landed --concert flip1 --train a --json)
     assert_jq_eq "$land_out" '.train' "a" "landed train slug"
@@ -1286,6 +1288,92 @@ test_issue9_init_worktree_failure_rolls_back_created_refs_and_preserves_existing
   )
 }
 
+test_issue13_mark_landed_verifies_base_ancestry() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert anc1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+
+    local c1 wt1 br1 b1 sha1 c3 wt3 br3 b3 sha3
+    c1=$("$SYMPHONY_BIN" claim-next --concert anc1 --holder w1 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt1" "a.txt" "from a" "implement #1"
+    b1=$("$SYMPHONY_BIN" merge-to-train --concert anc1 --issue 1 --branch "$br1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$b1")
+
+    c3=$("$SYMPHONY_BIN" claim-next --concert anc1 --holder w2 --json)
+    wt3=$(jq -r '.worktree' <<<"$c3")
+    br3=$(jq -r '.branch' <<<"$c3")
+    commit_file_in_wt "$wt3" "c.txt" "from c" "implement #3"
+    b3=$("$SYMPHONY_BIN" merge-to-train --concert anc1 --issue 3 --branch "$br3" --json)
+    sha3=$(jq -r '.merge_sha' <<<"$b3")
+
+    "$SYMPHONY_BIN" flip-train --concert anc1 >/dev/null
+
+    local st_before epoch_before state_oid_before
+    st_before=$("$SYMPHONY_BIN" status --concert anc1 --json)
+    epoch_before=$(jq -r '.epoch' <<<"$st_before")
+    state_oid_before=$(git rev-parse refs/symphony/concerts/anc1/state)
+
+    # 1. Unmerged train must fail closed with exit 1 naming both issues and SHAs, leaving state unchanged.
+    local err_file="${tmp}/unmerged.err"
+    local rc=0
+    if "$SYMPHONY_BIN" mark-landed --concert anc1 --train a >/dev/null 2>"$err_file"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "unmerged train mark-landed must exit 1"
+    local err_text
+    err_text=$(cat -- "$err_file")
+    local has_missing="false"
+    if [[ $err_text == *"example/demo#1"* && $err_text == *"$sha1"* && $err_text == *"example/demo#3"* && $err_text == *"$sha3"* ]]; then
+      has_missing="true"
+    fi
+    assert_eq "true" "$has_missing" "unmerged refusal must name missing issues and SHAs"
+
+    local st_after state_oid_after
+    st_after=$("$SYMPHONY_BIN" status --concert anc1 --json)
+    state_oid_after=$(git rev-parse refs/symphony/concerts/anc1/state)
+    assert_eq "$state_oid_before" "$state_oid_after" "state_ref unchanged after refused mark-landed"
+    assert_jq_eq "$st_after" '.epoch' "$epoch_before" "epoch unchanged after refused mark-landed"
+    assert_jq_eq "$st_after" '.in_flight_trains | length' "1" "in_flight_trains unchanged"
+    assert_jq_eq "$st_after" '.landed_trains | length' "0" "landed_trains unchanged"
+
+    # 2. Partial merge (only #1 merged, #3 missing) must still fail closed naming #3 and sha3.
+    git merge --no-ff -m "partial land #1 only" "$sha1" >/dev/null
+    rc=0
+    if "$SYMPHONY_BIN" mark-landed --concert anc1 --train a >/dev/null 2>"$err_file"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "partially merged train must exit 1"
+    err_text=$(cat -- "$err_file")
+    local has_partial="false"
+    if [[ $err_text == *"example/demo#3"* && $err_text == *"$sha3"* ]]; then
+      has_partial="true"
+    fi
+    assert_eq "true" "$has_partial" "partial refusal must name missing #3 and sha3"
+
+    # 3. Full merge to main succeeds with exit 0.
+    git merge --no-ff -m "land train a" train/anc1/a >/dev/null
+    local land_out
+    land_out=$("$SYMPHONY_BIN" mark-landed --concert anc1 --train a --json)
+    assert_jq_eq "$land_out" '.train' "a" "merged train marks landed"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -1311,5 +1399,6 @@ run_test test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_ej
 run_test test_issue9_init_cas_failure_leaves_no_orphaned_train_and_allows_retry
 run_test test_issue9_init_rollback_never_deletes_adopted_train_branch_or_worktree
 run_test test_issue9_init_worktree_failure_rolls_back_created_refs_and_preserves_existing_path
+run_test test_issue13_mark_landed_verifies_base_ancestry
 
 finish_suite "test_symphony.sh"
