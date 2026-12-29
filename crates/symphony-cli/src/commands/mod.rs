@@ -2,3 +2,4 @@
 
 pub mod concert;
 pub mod conductor;
+pub mod worker;
