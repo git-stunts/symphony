@@ -282,6 +282,18 @@ pub enum DomainError {
         /// Duplicate commit OID.
         merge_sha: String,
     },
+    /// Marking a train landed was refused because one or more non-ejected boarded commits
+    /// (or an adopted train branch tip) are not ancestors of the target base ref.
+    TrainCommitsNotLanded {
+        /// Concert identifier.
+        concert_id: String,
+        /// Train slug.
+        slug: String,
+        /// Target base ref checked (e.g. `main` or `origin/main`).
+        base_ref: String,
+        /// Human-readable list of every unreached issue and commit SHA / ref.
+        unreached: Vec<String>,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -371,6 +383,16 @@ impl fmt::Display for DomainError {
                     "init: duplicate --boarded merge SHA '{short}' across multiple issues"
                 )
             }
+            Self::TrainCommitsNotLanded {
+                concert_id,
+                slug,
+                base_ref,
+                unreached,
+            } => write!(
+                f,
+                "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
+                unreached.join("; ")
+            ),
         }
     }
 }
