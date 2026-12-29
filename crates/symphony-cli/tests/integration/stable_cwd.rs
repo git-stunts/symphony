@@ -396,34 +396,36 @@ fn bare_repo_under_safe_bare_repository_explicit_succeeds_from_removed_worktree(
     // removal commands invoked from a linked worktree of a bare repository must preserve explicit
     // repository selection for both git and git-locks after entering the bare common dir.
     let tmp = TempDir::new("bare-explicit");
+    let seed = tmp.path().join("seed");
     let bare = tmp.path().join("bare.git");
     let main_wt = tmp.path().join("main-wt");
     let wt = tmp.path().join("wt");
     let dag = tmp.path().join("dag.json");
     let plan = tmp.path().join("plan.jsonl");
 
-    fs::create_dir_all(&bare).expect("mkdir bare");
-    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    // Seed main via a normal repo + bare clone so this fixture works on Git 2.39+
+    // (before `git worktree add --orphan` existed in Git 2.42).
+    setup_repo(&seed);
     run_git(
-        &bare,
+        tmp.path(),
         &[
-            "worktree",
-            "add",
+            "clone",
             "-q",
-            "--orphan",
-            "-b",
-            "main",
-            main_wt.to_str().unwrap(),
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
         ],
     );
-    run_git(&main_wt, &["config", "user.name", "Symphony Test"]);
+    fs::remove_dir_all(&seed).expect("remove seed repo");
+    run_git(&bare, &["config", "user.name", "Symphony Test"]);
     run_git(
-        &main_wt,
+        &bare,
         &["config", "user.email", "symphony-test@example.invalid"],
     );
-    fs::write(main_wt.join("README.txt"), "initial\n").expect("write README");
-    run_git(&main_wt, &["add", "README.txt"]);
-    run_git(&main_wt, &["commit", "-qm", "initial commit"]);
+    run_git(
+        &bare,
+        &["worktree", "add", "-q", main_wt.to_str().unwrap(), "main"],
+    );
     fs::write(&dag, STANDARD_DAG).expect("write dag");
     fs::write(&plan, STANDARD_PLAN).expect("write plan");
 
