@@ -6,7 +6,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use symphony_cli::commands::conductor;
+use symphony_cli::commands::{concert, conductor};
 use symphony_core::metadata::{PROGRAM_NAME, version_banner};
 
 const EXIT_USAGE: u8 = 2;
@@ -16,6 +16,15 @@ git-symphony — Git-native rolling-frontier merge train orchestrator for Taskal
 
 Usage:
   git symphony <command> [options]
+
+Concert commands:
+  init               Initialize a concert (or adopt an existing train via --adopt-train --boarded)
+  status             Show concert state, claims, holds, parked tasks, discoveries, and frontier
+  frontier           Compute the current admissible rolling frontier across active concerts
+  resume             Reconcile train worktrees, audit orphaned/held claims, and show resume frontier
+  refresh-dag        Atomically swap refs/symphony/concerts/<id>/dag and bump epoch
+  sync               Atomically pull/push refs/symphony/* against a Git remote with CAS
+  cleanup            Remove finished concert worktrees, branches, and refs
 
 Conductor & Dispatcher commands:
   flip-train         Create stacked next train off active train; mark prior train in-flight
@@ -28,7 +37,7 @@ Conductor & Dispatcher commands:
 
 General:
   version, --version Print version
-  help, --help       Show this help
+  help, --help       Show this help (or `<command> --help`)
 ";
 
 fn run<I, Out, Err>(mut args: I, stdout: &mut Out, stderr: &mut Err) -> ExitCode
@@ -42,6 +51,7 @@ where
         return ExitCode::from(EXIT_USAGE);
     };
 
+    let rest: Vec<String> = args.collect();
     match cmd.as_str() {
         "--help" | "-h" | "help" => {
             if stdout.write_all(USAGE_TEXT.as_bytes()).is_err() {
@@ -55,8 +65,11 @@ where
             }
             ExitCode::SUCCESS
         }
-        subcmd => {
-            let rest: Vec<String> = args.collect();
+        "init" | "status" | "frontier" | "resume" | "refresh-dag" | "sync" | "cleanup" => {
+            concert::run_command(cmd.as_str(), &rest, stdout, stderr)
+        }
+        "flip-train" | "mark-landed" | "eject" | "reconcile" | "discoveries" | "discovery-add"
+        | "discovery-resolve" | "discovery-ack" => {
             let cwd = match env::current_dir() {
                 Ok(dir) => dir,
                 Err(err) => {
@@ -64,12 +77,14 @@ where
                     return ExitCode::FAILURE;
                 }
             };
-            if let Some(code) = conductor::dispatch(subcmd, &rest, &cwd, stdout, stderr) {
-                return ExitCode::from(code);
-            }
+            let code = conductor::dispatch(cmd.as_str(), &rest, &cwd, stdout, stderr)
+                .unwrap_or(EXIT_USAGE);
+            ExitCode::from(code)
+        }
+        unknown => {
             let _ = writeln!(
                 stderr,
-                "{PROGRAM_NAME}: unknown command: {subcmd} (run 'git symphony --help')"
+                "{PROGRAM_NAME}: unknown command: {unknown} (run 'git symphony --help')"
             );
             ExitCode::from(EXIT_USAGE)
         }
