@@ -1,3 +1,11 @@
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS rust-toolchain
+
+RUN rustup component add clippy rustfmt \
+    && rustup set auto-self-update disable \
+    && mkdir -p /usr/local/cargo/vendor \
+    && printf '[net]\noffline = true\n' > /usr/local/cargo/config.toml \
+    && chmod -R a+rX,go-w /usr/local/rustup /usr/local/cargo
+
 FROM node:24.18.0@sha256:5711a0d445a1af54af9589066c646df387d1831a608226f4cd694fc59e745059
 
 # Toolchain only: no source, test output, host Git metadata, or package caches.
@@ -14,7 +22,20 @@ RUN apt-get update \
     && rm -rf /root/.npm /var/lib/apt/lists/* \
     && printf 'git-symphony isolated test runtime v1\n' > /opt/git-symphony-test-runtime
 
+COPY --from=rust-toolchain /usr/local/rustup /opt/rustup
+COPY --from=rust-toolchain /usr/local/cargo /opt/cargo
+
 USER node
 WORKDIR /work
-ENV HOME=/home/node PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_NOSYSTEM=1
+ENV HOME=/home/node \
+    PYTHONDONTWRITEBYTECODE=1 \
+    GIT_CONFIG_NOSYSTEM=1 \
+    RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    CARGO_TARGET_DIR=/tmp/symphony-cargo-target \
+    CARGO_NET_OFFLINE=true \
+    CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_PROFILE_TEST_DEBUG=0 \
+    PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CMD ["sleep", "infinity"]
