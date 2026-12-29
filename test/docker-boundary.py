@@ -34,7 +34,7 @@ assert (ROOT.parent / 'artifacts').resolve() == Path('/evidence/artifacts')
 # Raw execution outside /work/source must fail closed even if env vars are spoofed.
 with tempfile.TemporaryDirectory(prefix='git-symphony-guard-') as tmp:
     candidate = Path(tmp)
-    for directory in ('scripts', 'test', 'bin', 'lib'):
+    for directory in ('scripts', 'test'):
         shutil.copytree(ROOT / directory, candidate / directory)
     entries = [
         ('bash', Path('test/test_symphony.sh')),
