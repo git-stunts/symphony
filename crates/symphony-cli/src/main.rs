@@ -6,6 +6,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use symphony_cli::commands::worker;
 use symphony_core::metadata::{PROGRAM_NAME, version_banner};
 
 const EXIT_USAGE: u8 = 2;
@@ -44,6 +45,26 @@ where
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
+        }
+        "claim-next" => {
+            let rest: Vec<String> = args.collect();
+            ExitCode::from(worker::cmd_claim_next(&rest, stdout, stderr))
+        }
+        "merge-to-train" => {
+            let rest: Vec<String> = args.collect();
+            ExitCode::from(worker::cmd_merge_to_train(&rest, stdout, stderr))
+        }
+        "park" => {
+            let rest: Vec<String> = args.collect();
+            ExitCode::from(worker::cmd_park(&rest, stdout, stderr))
+        }
+        "unpark" => {
+            let rest: Vec<String> = args.collect();
+            ExitCode::from(worker::cmd_unpark(&rest, stdout, stderr))
+        }
+        "reclaim" | "unclaim" => {
+            let rest: Vec<String> = args.collect();
+            ExitCode::from(worker::cmd_reclaim(&rest, stdout, stderr))
         }
         unknown => {
             let _ = writeln!(
