@@ -77,3 +77,28 @@ fn malformed_override_is_rejected_with_usage_or_env_exit_two() {
         .expect_err("month 13 must fail validation");
     assert_eq!(bad_month.exit_code(), EXIT_USAGE_OR_ENV);
 }
+
+#[test]
+fn iso_override_accepts_fractional_seconds_verbatim_and_rejects_malformed_fractions() {
+    // Oracle: PR #29 review — Git and Bash accept fractional ISO-8601 timestamps verbatim.
+    for valid in [
+        "2026-12-28T00:00:00.123Z",
+        "2026-12-28T00:00:00.123456789+02:00",
+        "2026-12-28 00:00:00.5 -0500",
+    ] {
+        let clock = ClockAdapter::from_override(valid)
+            .unwrap_or_else(|err| panic!("expected '{valid}' to be accepted, got {err}"));
+        assert_eq!(clock.now_iso(), valid);
+        assert_eq!(clock.commit_date(), valid);
+    }
+
+    for invalid in [
+        "2026-12-28T00:00:00.Z",
+        "2026-12-28T00:00:00.123",
+        "2026-12-28T00:00:00.12.3Z",
+    ] {
+        let err = ClockAdapter::from_override(invalid)
+            .expect_err(&format!("expected '{invalid}' to be rejected"));
+        assert_eq!(err.exit_code(), EXIT_USAGE_OR_ENV);
+    }
+}

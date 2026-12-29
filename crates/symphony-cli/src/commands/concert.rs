@@ -212,24 +212,46 @@ fn write_json_out<Out: Write>(stdout: &mut Out, value: &JsonValue) -> Result<(),
 }
 
 fn resolve_abs_dir(raw: &str) -> Result<String, CmdError> {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        let trimmed = raw.trim_end_matches('/');
-        if trimmed.is_empty() {
-            return Ok(String::from("/"));
-        }
-        return Ok(trimmed.to_owned());
-    }
-    let cwd = env::current_dir()
-        .map_err(|err| CmdError::domain(format!("cannot determine working directory: {err}")))?;
-    let canon_cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
-    let stripped = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
-    let base = canon_cwd.to_string_lossy();
-    let base_trimmed = base.trim_end_matches('/');
-    if stripped.is_empty() || stripped == "." {
-        Ok(base_trimmed.to_owned())
+    let raw_path = Path::new(raw);
+    let mut current = if raw_path.is_absolute() {
+        PathBuf::new()
     } else {
-        Ok(format!("{base_trimmed}/{stripped}"))
+        let cwd = env::current_dir().map_err(|err| {
+            CmdError::domain(format!("cannot determine working directory: {err}"))
+        })?;
+        fs::canonicalize(&cwd).unwrap_or(cwd)
+    };
+
+    for comp in raw_path.components() {
+        match comp {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                current.push(seg);
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = canon;
+                }
+            }
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&current) {
+                    current = canon;
+                }
+                current.pop();
+            }
+        }
+    }
+
+    if let Ok(canon) = fs::canonicalize(&current) {
+        current = canon;
+    }
+
+    let rendered = current.to_string_lossy();
+    let trimmed = rendered.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(String::from("/"))
+    } else {
+        Ok(trimmed.to_owned())
     }
 }
 
@@ -254,9 +276,18 @@ fn validate_safe_managed_path(
     main_root: &Path,
 ) -> Result<(), CmdError> {
     let home = env::var("HOME").ok();
+    let home_canon = home
+        .as_deref()
+        .and_then(|h| fs::canonicalize(h).ok())
+        .map(|p| p.to_string_lossy().into_owned());
     let main_str = main_root.to_string_lossy();
-    let is_forbidden =
-        |p: &str| p.is_empty() || p == "/" || home.as_deref() == Some(p) || p == main_str.as_ref();
+    let is_forbidden = |p: &str| {
+        p.is_empty()
+            || p == "/"
+            || home.as_deref() == Some(p)
+            || home_canon.as_deref() == Some(p)
+            || p == main_str.as_ref()
+    };
     if is_forbidden(target) {
         return Err(CmdError::usage(format!(
             "refusing unsafe path operation on: {target}"

@@ -364,15 +364,7 @@ fn collect_plan_nodes(
             .and_then(JsonValue::as_str)
             .unwrap_or("open")
             .to_owned();
-        let holds = rec
-            .get("holds")
-            .and_then(JsonValue::as_array)
-            .map_or_default(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            });
+        let holds = parse_plan_holds(rec.get("holds"), id)?;
         let meters = normalize_meters(rec.get("meters"))?;
         let dispatch_holds = if status == "blocked" {
             vec!["status_blocked".to_owned()]
@@ -391,6 +383,25 @@ fn collect_plan_nodes(
         );
     }
     Ok(nodes)
+}
+
+fn parse_plan_holds(value: Option<&JsonValue>, node_id: &str) -> Result<Vec<String>, UsageError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| UsageError::InvalidPayload {
+                        detail: format!("plan node '{node_id}' holds must contain only strings"),
+                    })
+            })
+            .collect(),
+        Some(_) => Err(UsageError::InvalidPayload {
+            detail: format!("plan node '{node_id}' holds must be an array of strings"),
+        }),
+    }
 }
 
 fn apply_lifecycle_holds(records: &[JsonValue], nodes: &mut BTreeMap<String, AdmissionNode>) {

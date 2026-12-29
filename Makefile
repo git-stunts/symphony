@@ -50,3 +50,4 @@ install:
 
 uninstall:
 	rm -f "$(PREFIX)/bin/git-symphony" "$(PREFIX)/bin/symphony"
+	rm -rf "$(PREFIX)/lib/symphony"

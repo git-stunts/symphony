@@ -1664,3 +1664,106 @@ fn human_output_parity_and_remote_claim_sync_across_clones() {
         "Cleaned up concert h1\n"
     );
 }
+
+#[test]
+fn init_normalizes_relative_and_symlinked_worktrees_so_cleanup_succeeds() {
+    // Oracle: PR #29 review — `init --worktrees ../wt` and symlinked `link/../wt2` normalize
+    // consistently so `cleanup` removes the train worktree and concert refs without exit 2.
+    let tmp = TempDir::new("norm-wt");
+    let repo = tmp.path().join("repo");
+    setup_repo(&repo);
+    let dag = tmp.path().join("dag.json");
+    let plan = tmp.path().join("plan.jsonl");
+    write_demo_dag_and_plan(&dag, &plan);
+
+    // 1. Relative path with parent traversal: `../wt`
+    let init_rel = run_sym(
+        &repo,
+        &[
+            "init",
+            "--concert",
+            "rel1",
+            "--dag-file",
+            dag.to_str().unwrap(),
+            "--plan-file",
+            plan.to_str().unwrap(),
+            "--worktrees",
+            "../wt",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        init_rel.status.code(),
+        Some(0),
+        "init with ../wt failed: {}",
+        String::from_utf8_lossy(&init_rel.stderr)
+    );
+    let init_json = parse_stdout_json(&init_rel);
+    let stored_wt = init_json
+        .get("active_train")
+        .and_then(|t| t.get("worktree"))
+        .and_then(JsonValue::as_str)
+        .expect("active_train.worktree");
+    assert!(
+        !stored_wt.contains(".."),
+        "stored active_train.worktree must be normalized without '..': {stored_wt}"
+    );
+    assert!(tmp.path().join("wt/rel1/train-a").is_dir());
+
+    let clean_rel = run_sym(&repo, &["cleanup", "--concert", "rel1", "--json"]);
+    assert_eq!(
+        clean_rel.status.code(),
+        Some(0),
+        "cleanup after ../wt init failed: {}",
+        String::from_utf8_lossy(&clean_rel.stderr)
+    );
+    assert!(!tmp.path().join("wt/rel1/train-a").exists());
+    assert!(!ref_exists(&repo, "refs/symphony/concerts/rel1/state"));
+
+    // 2. Symlinked parent traversal: `<tmp>/link/../wt2` where `<tmp>/link -> <tmp>/real/deep`
+    //    must resolve following symlink semantics to `<tmp>/real/wt2`, NOT `<tmp>/wt2`.
+    let real_deep = tmp.path().join("real/deep");
+    fs::create_dir_all(&real_deep).expect("create real/deep");
+    let link_path = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real_deep, &link_path).expect("create symlink");
+    let sym_wt_arg = format!("{}/../wt2", link_path.display());
+
+    let init_sym = run_sym(
+        &repo,
+        &[
+            "init",
+            "--concert",
+            "symwt",
+            "--dag-file",
+            dag.to_str().unwrap(),
+            "--plan-file",
+            plan.to_str().unwrap(),
+            "--worktrees",
+            &sym_wt_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        init_sym.status.code(),
+        Some(0),
+        "init with symlink/../wt2 failed: {}",
+        String::from_utf8_lossy(&init_sym.stderr)
+    );
+    assert!(
+        tmp.path().join("real/wt2/symwt/train-a").is_dir(),
+        "symlink parent traversal must resolve relative to symlink target"
+    );
+    assert!(
+        !tmp.path().join("wt2").exists(),
+        "must not resolve lexically past symlink"
+    );
+
+    let clean_sym = run_sym(&repo, &["cleanup", "--concert", "symwt", "--json"]);
+    assert_eq!(
+        clean_sym.status.code(),
+        Some(0),
+        "cleanup after symlink/../wt2 init failed: {}",
+        String::from_utf8_lossy(&clean_sym.stderr)
+    );
+    assert!(!tmp.path().join("real/wt2/symwt/train-a").exists());
+}

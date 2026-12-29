@@ -15,6 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use symphony_cli::adapters::{
     EXIT_DOMAIN, EXIT_USAGE_OR_ENV, LockAdapter, LockConfig, LockError, LockRequest,
@@ -153,15 +154,37 @@ fn lock_adapter_with_lock_releases_on_closure_error_and_waits_for_contention() {
             .expect("lock released after Err")
     );
 
-    // Hold lock on main thread, spawn waiter, then release via channel handshake (no bare sleep!).
+    // Hold lock on main thread, spawn waiter using a thin wrapper over real git-locks that
+    // records a witness only once a real claim refusal (exit 1) is observed, then release!
     let guard = locks.acquire(&req).expect("initial acquire");
-    let (ready_tx, ready_rx) = mpsc::channel();
+    let witness_path = tmp.path().join("refusal.witness");
+    let wrapper_bin = tmp.path().join("git-locks-witness");
+    let real_locks = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git-locks"])
+            .output()
+            .expect("find git-locks")
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    let wrapper_script = format!(
+        "#!/bin/sh\n'{}' \"$@\"\nrc=$?\nif [ \"$1\" = \"claim\" ] && [ \"$rc\" -eq 1 ]; then\n  : > '{}'\nfi\nexit \"$rc\"\n",
+        real_locks,
+        witness_path.display()
+    );
+    write_executable_script(&wrapper_bin, &wrapper_script);
+
     let (done_tx, done_rx) = mpsc::channel();
-    let waiter_locks = locks.clone();
+    let waiter_locks = LockAdapter::with_env(
+        tmp.path(),
+        LockConfig::from_values(Some("30"), Some("10"), Some("worker-wait")).expect("valid config"),
+        wrapper_bin.as_os_str(),
+        None,
+    );
     let waiter_req = req.clone();
 
     let handle = thread::spawn(move || {
-        ready_tx.send(()).expect("signal ready");
         let g2 = waiter_locks
             .acquire(&waiter_req)
             .expect("waiter should acquire after release");
@@ -169,7 +192,16 @@ fn lock_adapter_with_lock_releases_on_closure_error_and_waits_for_contention() {
         done_tx.send(()).expect("signal done");
     });
 
-    ready_rx.recv().expect("waiter started");
+    // Wait until a real refusal is witnessed before releasing the first guard.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !witness_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for waiter to observe lock contention refusal"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
     guard.release().expect("release first guard");
     done_rx.recv().expect("waiter completed");
     handle.join().expect("waiter thread joined");
@@ -178,6 +210,52 @@ fn lock_adapter_with_lock_releases_on_closure_error_and_waits_for_contention() {
             .check_free(&["symphony/claims/"])
             .expect("free at end")
     );
+}
+
+#[test]
+fn lock_adapter_acquire_retries_after_deterministic_refusal() {
+    // Oracle: PR #29 review — deterministic fake git-locks refuses claim #1 (exit 1) and grants #2 (exit 0).
+    let tmp = TempDir::new("lock-det-retry");
+    let attempts_file = tmp.path().join("attempts.log");
+    let fake_locks = tmp.path().join("fake-git-locks");
+
+    let script = format!(
+        "#!/bin/sh\n\
+         attempts='{attempts}'\n\
+         if [ \"$1\" = \"claim\" ]; then\n\
+           printf 'claim\\n' >> \"$attempts\"\n\
+           count=$(wc -l < \"$attempts\" | tr -d ' ')\n\
+           if [ \"$count\" -eq 1 ]; then\n\
+             printf 'refused: held by another worker\\n' >&2\n\
+             exit 1\n\
+           fi\n\
+           printf '{{\"event\":\"claimed\",\"acquisition\":\"acq-2\",\"record\":\"2222222222222222222222222222222222222222\"}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"release\" ]; then\n\
+           printf 'release\\n' >> \"$attempts\"\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+        attempts = attempts_file.display()
+    );
+    write_executable_script(&fake_locks, &script);
+
+    let cfg =
+        LockConfig::from_values(Some("30"), Some("5"), Some("worker-det")).expect("valid config");
+    let locks = LockAdapter::with_env(tmp.path(), cfg, fake_locks.as_os_str(), None);
+    let req = LockRequest {
+        note: String::from("deterministic retry"),
+        keys: vec![String::from("symphony/claims/")],
+    };
+
+    let guard = locks.acquire(&req).expect("must succeed on second attempt");
+    assert_eq!(guard.acquisition_id(), Some("acq-2"));
+    guard.release().expect("release must succeed");
+
+    let log = fs::read_to_string(&attempts_file).expect("read attempts log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines, vec!["claim", "claim", "release"]);
 }
 
 #[test]

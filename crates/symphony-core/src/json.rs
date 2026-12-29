@@ -29,6 +29,8 @@ pub enum JsonValue {
     Unsigned(u64),
     /// Finite IEEE-754 floating-point JSON number.
     Float(f64),
+    /// Canonical decimal JSON number formatted compatibly with `jq -cS` (`decNumberToString`).
+    Decimal(String),
     /// JSON UTF-8 string.
     String(String),
     /// JSON array.
@@ -58,6 +60,8 @@ impl JsonValue {
         match self {
             Self::Integer(n) => Some(*n),
             Self::Unsigned(n) => i64::try_from(*n).ok(),
+            Self::Float(f) => float_to_i64(*f),
+            Self::Decimal(raw) => decimal_to_i64(raw),
             _ => None,
         }
     }
@@ -67,6 +71,8 @@ impl JsonValue {
         match self {
             Self::Integer(n) => u64::try_from(*n).ok(),
             Self::Unsigned(n) => Some(*n),
+            Self::Float(f) => float_to_u64(*f),
+            Self::Decimal(raw) => decimal_to_u64(raw),
             _ => None,
         }
     }
@@ -123,6 +129,7 @@ impl JsonValue {
             Self::Integer(n) => out.push_str(&n.to_string()),
             Self::Unsigned(n) => out.push_str(&n.to_string()),
             Self::Float(n) => write_float(*n, out),
+            Self::Decimal(raw) => out.push_str(raw),
             Self::String(s) => write_escaped_string(s, out),
             Self::Array(items) => {
                 out.push('[');
@@ -283,10 +290,169 @@ fn push_spaces(out: &mut String, count: usize) {
 
 fn write_float(value: f64, out: &mut String) {
     if value.is_finite() {
-        out.push_str(&value.to_string());
+        let rendered = value.to_string();
+        if let Some(canonical) = canonicalize_jq_decimal(&rendered) {
+            out.push_str(&canonical);
+        } else {
+            out.push_str(&rendered);
+        }
     } else {
         out.push_str("null");
     }
+}
+
+fn float_to_i64(value: f64) -> Option<i64> {
+    if !value.is_finite() || value.fract() != 0.0 || value.abs() > 1e20 {
+        return None;
+    }
+    if value == 0.0 {
+        return Some(0);
+    }
+    format!("{value:.0}").parse::<i64>().ok()
+}
+
+fn float_to_u64(value: f64) -> Option<u64> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 1e20 {
+        return None;
+    }
+    if value == 0.0 {
+        return Some(0);
+    }
+    format!("{value:.0}").parse::<u64>().ok()
+}
+
+fn decimal_to_integer_string(raw: &str) -> Option<(bool, String)> {
+    let (negative, unsigned_part) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let (mantissa, exp) = match unsigned_part
+        .split_once('E')
+        .or_else(|| unsigned_part.split_once('e'))
+    {
+        Some((m, e_str)) => (m, e_str.parse::<i64>().ok()?),
+        None => (unsigned_part, 0i64),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let mut digits = String::with_capacity(int_part.len().saturating_add(frac_part.len()));
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+
+    let trimmed_leading = digits.trim_start_matches('0');
+    if trimmed_leading.is_empty() {
+        return Some((false, String::from("0")));
+    }
+
+    let trimmed = trimmed_leading.trim_end_matches('0');
+    let trailing_zeros = i64::try_from(trimmed_leading.len().checked_sub(trimmed.len())?).ok()?;
+    let scale = exp.checked_sub(frac_len)?.checked_add(trailing_zeros)?;
+    if scale < 0 {
+        return None;
+    }
+    let scale_usize = usize::try_from(scale).ok()?;
+    let total_len = trimmed.len().checked_add(scale_usize)?;
+    if total_len > 20 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(total_len.saturating_add(usize::from(negative)));
+    if negative {
+        out.push('-');
+    }
+    out.push_str(trimmed);
+    for _ in 0..scale_usize {
+        out.push('0');
+    }
+    Some((negative, out))
+}
+
+fn decimal_to_i64(raw: &str) -> Option<i64> {
+    let (_, int_str) = decimal_to_integer_string(raw)?;
+    int_str.parse::<i64>().ok()
+}
+
+fn decimal_to_u64(raw: &str) -> Option<u64> {
+    let (negative, int_str) = decimal_to_integer_string(raw)?;
+    if negative {
+        return None;
+    }
+    int_str.parse::<u64>().ok()
+}
+
+/// Canonicalizes a valid RFC 8259 JSON number token using IEEE 754-2008 / `decNumberToString`
+/// (`jq -cS`) scientific-string rules.
+fn canonicalize_jq_decimal(token: &str) -> Option<String> {
+    let (negative, unsigned_part) = match token.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, token),
+    };
+    let (mantissa, exp) = match unsigned_part
+        .split_once('E')
+        .or_else(|| unsigned_part.split_once('e'))
+    {
+        Some((m, e_str)) => (m, e_str.parse::<i64>().ok()?),
+        None => (unsigned_part, 0i64),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let scale = exp.checked_sub(frac_len)?;
+
+    let mut combined = String::with_capacity(int_part.len().saturating_add(frac_part.len()));
+    combined.push_str(int_part);
+    combined.push_str(frac_part);
+    let sig_digits = match combined.trim_start_matches('0') {
+        "" => "0",
+        non_empty => non_empty,
+    };
+
+    let sig_len_minus_one = i64::try_from(sig_digits.len().checked_sub(1)?).ok()?;
+    let adjusted_exp = scale.checked_add(sig_len_minus_one)?;
+
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+
+    if scale <= 0 && adjusted_exp >= -6 {
+        if scale == 0 {
+            out.push_str(sig_digits);
+        } else {
+            let neg_scale = usize::try_from(scale.checked_neg()?).ok()?;
+            if neg_scale < sig_digits.len() {
+                let split_at = sig_digits.len().checked_sub(neg_scale)?;
+                let (head, tail) = sig_digits.split_at(split_at);
+                out.push_str(head);
+                out.push('.');
+                out.push_str(tail);
+            } else {
+                out.push_str("0.");
+                let leading_zeros = neg_scale.checked_sub(sig_digits.len())?;
+                for _ in 0..leading_zeros {
+                    out.push('0');
+                }
+                out.push_str(sig_digits);
+            }
+        }
+    } else {
+        let mut chars = sig_digits.chars();
+        let first = chars.next()?;
+        out.push(first);
+        let rest = chars.as_str();
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('E');
+        if adjusted_exp >= 0 {
+            out.push('+');
+            out.push_str(&adjusted_exp.to_string());
+        } else {
+            out.push_str(&adjusted_exp.to_string());
+        }
+    }
+
+    Some(out)
 }
 
 fn write_escaped_string(s: &str, out: &mut String) {
@@ -586,7 +752,7 @@ impl<'a> Parser<'a> {
             .get(start..self.pos)
             .ok_or_else(|| self.err("invalid number slice"))?;
 
-        if !is_float {
+        if !is_float && token != "-0" {
             if let Ok(signed) = token.parse::<i64>() {
                 return Ok(JsonValue::Integer(signed));
             }
@@ -600,6 +766,17 @@ impl<'a> Parser<'a> {
             .map_err(|_| self.err(&format!("invalid floating point number '{token}'")))?;
         if !float_val.is_finite() {
             return Err(self.err(&format!("non-finite number '{token}'")));
+        }
+        if let Some(canonical) = canonicalize_jq_decimal(token) {
+            if !canonical.contains('.') && !canonical.contains('E') && canonical != "-0" {
+                if let Ok(signed) = canonical.parse::<i64>() {
+                    return Ok(JsonValue::Integer(signed));
+                }
+                if let Ok(unsigned) = canonical.parse::<u64>() {
+                    return Ok(JsonValue::Unsigned(unsigned));
+                }
+            }
+            return Ok(JsonValue::Decimal(canonical));
         }
         Ok(JsonValue::Float(float_val))
     }

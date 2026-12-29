@@ -170,8 +170,20 @@ fn is_valid_iso_timestamp(value: &str) -> bool {
     let Some(time_part) = value.get(11..19) else {
         return false;
     };
-    let Some(tz_part) = value.get(19..) else {
+    let Some(rest) = value.get(19..) else {
         return false;
+    };
+    let tz_part = if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return false;
+        }
+        let Some(tz) = after_dot.get(frac_len..) else {
+            return false;
+        };
+        tz
+    } else {
+        rest
     };
 
     if !matches!(sep, b'T' | b' ') {

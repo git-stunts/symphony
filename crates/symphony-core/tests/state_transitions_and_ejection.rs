@@ -20,16 +20,17 @@ use symphony_core::graph::{
 };
 use symphony_core::json::{JsonObject, JsonValue};
 use symphony_core::model::{
-    ClaimPayload, ConcertId, DiscoveryKind, DiscoveryStatus, EjectionHoldStatus, IssueId, Oid,
-    TaskaliskDag, TrainSlug,
+    ClaimPayload, ConcertId, DiscoveryKind, DiscoveryStatus, EjectionHoldStatus, IssueId,
+    IssueSelector, Oid, TaskaliskDag, TrainSlug,
 };
 use symphony_core::state::{
-    ClaimNextInput, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput,
-    FlipTrainInput, InitInput, MarkLandedInput, MergeToTrainInput, ParkInput, ReclaimInput,
-    ReconcileInput, RefreshDagInput, UnparkInput, apply_discovery_add, apply_discovery_resolve,
-    apply_eject, apply_flip_train, apply_mark_landed, apply_merge_to_train, apply_park,
-    apply_reclaim, apply_reconcile, apply_refresh_dag, apply_unpark, filter_discoveries,
-    init_concert, plan_claim_next, validate_board_preconditions, validate_eject_boarding,
+    BoardedIssueSpec, ClaimNextInput, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput,
+    EjectInput, FlipTrainInput, InitInput, MarkLandedInput, MergeToTrainInput, ParkInput,
+    ReclaimInput, ReconcileInput, RefreshDagInput, UnparkInput, apply_discovery_add,
+    apply_discovery_resolve, apply_eject, apply_flip_train, apply_mark_landed,
+    apply_merge_to_train, apply_park, apply_reclaim, apply_reconcile, apply_refresh_dag,
+    apply_unpark, filter_discoveries, init_concert, plan_claim_next, validate_board_preconditions,
+    validate_eject_boarding,
 };
 
 const JOIN_DAG_JSON: &str = r#"{
@@ -803,4 +804,100 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
     );
     assert!(empty_frontier.eligible.is_empty());
     assert_eq!(empty_frontier.tainted.len(), 120);
+}
+
+#[test]
+fn init_concert_ignores_merge_sha_of_discarded_duplicate_boarded_issue() {
+    // Oracle: PR #29 review — `--boarded 1,1=SHA,2=SHA` discards duplicate issue #1 before reserving SHA.
+    let dag = TaskaliskDag::from_json_str(JOIN_DAG_JSON).expect("valid dag");
+    let adm =
+        build_admission_from_dag_only(&dag, &BTreeMap::new(), AdmissionPolicy::AllowUnadmitted);
+    let shared_sha = Oid::parse("1111111111111111111111111111111111111111").expect("oid");
+
+    let init = init_concert(
+        InitInput {
+            concert_id: ConcertId::parse("dup1").expect("cid"),
+            roadmap: None,
+            explicit_repo: None,
+            sem_capacities: BTreeMap::new(),
+            worktrees_dir: "/tmp/wt".to_owned(),
+            remote: None,
+            base_branch: "main".to_owned(),
+            train_slug: TrainSlug::parse("a").expect("a"),
+            train_branch: "train/dup1/a".to_owned(),
+            train_worktree: "/tmp/wt/dup1/train-a".to_owned(),
+            adopted_train: true,
+            boarded: vec![
+                BoardedIssueSpec {
+                    selector: IssueSelector::parse("1").expect("sel 1"),
+                    merge_sha: None,
+                },
+                BoardedIssueSpec {
+                    selector: IssueSelector::parse("1").expect("sel 1 dup"),
+                    merge_sha: Some(shared_sha.clone()),
+                },
+                BoardedIssueSpec {
+                    selector: IssueSelector::parse("2").expect("sel 2"),
+                    merge_sha: Some(shared_sha.clone()),
+                },
+            ],
+            dag_source_kind: "dag-file".to_owned(),
+            receipt: None,
+            dag: dag.clone(),
+            admission: adm.clone(),
+            now: "2026-12-29T00:00:00Z".to_owned(),
+        },
+        &[],
+        &[],
+    )
+    .expect("discarded duplicate issue must not reserve merge SHA");
+
+    let train_a = &init.state.train_issues["a"];
+    assert_eq!(train_a.len(), 2);
+    assert_eq!(train_a[0].issue, "example/join#1");
+    assert_eq!(train_a[0].merge_sha, None);
+    assert_eq!(train_a[1].issue, "example/join#2");
+    assert_eq!(
+        train_a[1].merge_sha.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+
+    // Assigning the same SHA to two distinct recorded issues must still fail.
+    let dup_err = init_concert(
+        InitInput {
+            concert_id: ConcertId::parse("dup2").expect("cid"),
+            roadmap: None,
+            explicit_repo: None,
+            sem_capacities: BTreeMap::new(),
+            worktrees_dir: "/tmp/wt".to_owned(),
+            remote: None,
+            base_branch: "main".to_owned(),
+            train_slug: TrainSlug::parse("a").expect("a"),
+            train_branch: "train/dup2/a".to_owned(),
+            train_worktree: "/tmp/wt/dup2/train-a".to_owned(),
+            adopted_train: true,
+            boarded: vec![
+                BoardedIssueSpec {
+                    selector: IssueSelector::parse("1").expect("sel 1"),
+                    merge_sha: Some(shared_sha.clone()),
+                },
+                BoardedIssueSpec {
+                    selector: IssueSelector::parse("2").expect("sel 2"),
+                    merge_sha: Some(shared_sha),
+                },
+            ],
+            dag_source_kind: "dag-file".to_owned(),
+            receipt: None,
+            dag,
+            admission: adm,
+            now: "2026-12-29T00:00:00Z".to_owned(),
+        },
+        &[],
+        &[],
+    )
+    .expect_err("duplicate SHA across two recorded issues must fail");
+    assert!(matches!(
+        dup_err,
+        CoreError::Domain(DomainError::DuplicateBoardedMergeSha { .. })
+    ));
 }
