@@ -102,27 +102,28 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
     state_after=$(git rev-parse refs/symphony/concerts/rev2/state)
     assert_eq "$state_before" "$state_after" "refusals must not mutate concert state"
 
-    # Board #1 onto train a so flip-train passes the empty-train guard, then remove train a branch ref.
-    local c1 wt1 br1 m1 sha1
+    # Board one issue so train a is non-empty for flip-train (#11), flip a -> b,
+    # merge train/rev2/a to main for mark-landed (#13), then remove train a branch ref.
+    local c1 wt1 br1
     c1=$("$SYMPHONY_BIN" claim-next --concert rev2 --holder w1 --json)
     wt1=$(jq -r '.worktree' <<<"$c1")
     br1=$(jq -r '.branch' <<<"$c1")
-    commit_file_in_wt "$wt1" "task1.txt" "v1" "implement #1"
-    m1=$("$SYMPHONY_BIN" merge-to-train --concert rev2 --issue 1 --branch "$br1" --json)
-    sha1=$(jq -r '.merge_sha' <<<"$m1")
+    commit_file_in_wt "$wt1" "boarded.txt" "boarded" "implement #1"
+    "$SYMPHONY_BIN" merge-to-train --concert rev2 --issue 1 --branch "$br1" >/dev/null
+    train_head=$(git -C "$train_wt" rev-parse --verify HEAD)
 
     "$SYMPHONY_BIN" flip-train --concert rev2 >/dev/null
+    git merge --no-ff -m "land train a" train/rev2/a >/dev/null
     git worktree remove --force "$train_wt"
     git branch -D train/rev2/a >/dev/null
     if "$SYMPHONY_BIN" record-review --concert rev2 --train a --reviewer baker-street \
-      --verdict READY --sha "$sha1" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+      --verdict READY --sha "$train_head" >/dev/null 2>&1; then rc=0; else rc=$?; fi
     assert_eq "1" "$rc" "missing train branch ref must exit 1"
 
-    # Land boarded commit onto main, mark train a landed -> landed train fails closed with exit 1.
-    git merge --no-ff --no-edit -m "land train a" "$sha1" >/dev/null
+    # Mark train a landed -> landed train fails closed with exit 1.
     "$SYMPHONY_BIN" mark-landed --concert rev2 --train a >/dev/null
     if "$SYMPHONY_BIN" record-review --concert rev2 --train a --reviewer baker-street \
-      --verdict READY --sha "$sha1" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+      --verdict READY --sha "$train_head" >/dev/null 2>&1; then rc=0; else rc=$?; fi
     assert_eq "1" "$rc" "already-landed train must exit 1"
   )
 }

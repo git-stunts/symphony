@@ -57,6 +57,7 @@ fn init_sample_state() -> ConcertState {
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/rev1/a".to_owned(),
             train_worktree: "/tmp/wt/rev1/train-a".to_owned(),
@@ -197,6 +198,21 @@ fn legacy_concert_state_without_train_reviews_decodes_empty_and_init_initializes
     );
 }
 
+fn seed_boarded_issue_on_a(state: &ConcertState) -> ConcertState {
+    let mut next = state.clone();
+    next.train_issues.entry("a".to_owned()).or_default().push(
+        symphony_core::model::TrainIssueRecord {
+            issue: "example/demo#1".to_owned(),
+            issue_num: 1,
+            branch: Some("symphony/rev1/issue-1".to_owned()),
+            merge_sha: Some(sha1('1').as_str().to_owned()),
+            adopted: None,
+            merged_at: "2026-12-29T18:01:30Z".to_owned(),
+        },
+    );
+    next
+}
+
 #[test]
 fn apply_record_review_appends_history_bumps_epoch_and_supports_in_flight_trains() {
     // Oracle: Issue #12 test plan — append CHANGES_REQUIRED then READY, preserve across flip-train, record on in-flight.
@@ -242,9 +258,11 @@ fn apply_record_review_appends_history_bumps_epoch_and_supports_in_flight_trains
     assert_eq!(r2.state.train_reviews["a"][1].verdict, ReviewVerdict::Ready);
     assert_eq!(r2.state.train_reviews["a"][1].evidence, None);
 
-    // Flip train a -> b and record another review on in-flight train a.
+    // Flip train a -> b (seed one boarded issue on a to satisfy #11 non-empty train guard)
+    // and record another review on in-flight train a.
+    let ready_to_flip = seed_boarded_issue_on_a(&r2.state);
     let flipped = apply_flip_train(
-        &r2.state,
+        &ready_to_flip,
         &FlipTrainInput {
             next_slug: None,
             now: "2026-12-29T18:03:00Z".to_owned(),
@@ -342,9 +360,10 @@ fn apply_record_review_refuses_mismatched_sha_unknown_train_and_landed_trains() 
         CoreError::Domain(DomainError::TrainAlreadyLanded { .. })
     ));
 
-    // 4. Already-landed in-flight train
+    // 4. Already-landed in-flight train (seed one boarded issue on a to satisfy #11 non-empty train guard)
+    let ready_to_flip = seed_boarded_issue_on_a(&state);
     let flipped = apply_flip_train(
-        &state,
+        &ready_to_flip,
         &FlipTrainInput {
             next_slug: None,
             now: "2026-12-29T18:02:00Z".to_owned(),

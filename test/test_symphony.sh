@@ -1382,6 +1382,68 @@ test_issue13_mark_landed_verifies_base_ancestry() {
   )
 }
 
+test_issue14_verify_cmd_pre_boarding_gate() {
+  local tmp repo wt dag plan
+  tmp=$(make_temp_dir)
+  repo="${tmp}/repo"
+  wt="${tmp}/wt"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo"
+  write_dag_fixture "$dag"
+  write_plan_fixture "$plan"
+
+  (
+    cd -- "$repo"
+    "$SYMPHONY_BIN" init --concert vgate1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --verify-cmd "test -f ok.txt" >/dev/null
+
+    local state_json
+    state_json=$(git show refs/symphony/concerts/vgate1/state:payload.json)
+    assert_jq_eq "$state_json" '.verify_cmd' "test -f ok.txt" "verify_cmd persisted in concert state"
+
+    local c1 wt1 br1
+    c1=$("$SYMPHONY_BIN" claim-next --concert vgate1 --holder w1 --json)
+    wt1=$(jq -r '.worktree' <<<"$c1")
+    br1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt1" "other.txt" "not ready" "work without ok.txt"
+
+    local train_before
+    train_before=$(git rev-parse refs/heads/train/vgate1/a)
+
+    # 1. Missing ok.txt -> verify_cmd fails, boarding refused with exit 1.
+    local rc=0
+    if "$SYMPHONY_BIN" merge-to-train --concert vgate1 --issue 1 --branch "$br1" >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "failing verify_cmd must refuse boarding with exit 1"
+    local train_after
+    train_after=$(git rev-parse refs/heads/train/vgate1/a)
+    assert_eq "$train_before" "$train_after" "train unchanged after verify failure"
+    assert_ref_exists "refs/symphony/claims/q/example/demo/1" "true" "claim preserved after verify failure"
+
+    # 2. Uncommitted ok.txt -> dirty task worktree refused with exit 1.
+    printf 'uncommitted\n' >"${wt1}/ok.txt"
+    rc=0
+    if "$SYMPHONY_BIN" merge-to-train --concert vgate1 --issue 1 --branch "$br1" >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    assert_eq "1" "$rc" "dirty task worktree must refuse boarding with exit 1"
+    train_after=$(git rev-parse refs/heads/train/vgate1/a)
+    assert_eq "$train_before" "$train_after" "train unchanged after dirty refusal"
+
+    # 3. Committed ok.txt -> verify_cmd passes and boarding succeeds.
+    git -C "$wt1" add -- ok.txt
+    git -C "$wt1" commit -qm "commit ok.txt"
+    local merge_out
+    merge_out=$("$SYMPHONY_BIN" merge-to-train --concert vgate1 --issue 1 --branch "$br1" --json)
+    assert_jq_eq "$merge_out" '.issue' "example/demo#1" "passing verify_cmd boards issue #1"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -1408,5 +1470,6 @@ run_test test_issue9_init_cas_failure_leaves_no_orphaned_train_and_allows_retry
 run_test test_issue9_init_rollback_never_deletes_adopted_train_branch_or_worktree
 run_test test_issue9_init_worktree_failure_rolls_back_created_refs_and_preserves_existing_path
 run_test test_issue13_mark_landed_verifies_base_ancestry
+run_test test_issue14_verify_cmd_pre_boarding_gate
 
 finish_suite "test_symphony.sh"

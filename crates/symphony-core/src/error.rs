@@ -383,6 +383,16 @@ pub enum DomainError {
         /// Sorted canonical IDs of blocking prerequisites currently boarded on `active_train`.
         blocking_boarded_issues: Vec<String>,
     },
+    /// Task branch tip moved or verification context changed between pre-boarding
+    /// `verify_cmd` execution and the locked merge step.
+    VerifyTipMismatch {
+        /// Canonical issue identifier.
+        issue: String,
+        /// Worker branch name.
+        branch: String,
+        /// Actionable mismatch description including verified vs current tip SHAs.
+        detail: String,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -477,7 +487,8 @@ impl fmt::Display for DomainError {
             | Self::InvalidReviewVerdict { .. }
             | Self::ReviewShaMismatch { .. }
             | Self::TrainCommitsNotLanded { .. }
-            | Self::WaveBoundary { .. } => self.fmt_train_and_review(f),
+            | Self::WaveBoundary { .. }
+            | Self::VerifyTipMismatch { .. } => self.fmt_train_and_review(f),
         }
     }
 }
@@ -529,6 +540,14 @@ impl DomainError {
                 f,
                 "refusing to board onto {active_train} (wave_boundary): prerequisite(s) already boarded on active train: {}",
                 blocking_boarded_issues.join(", ")
+            ),
+            Self::VerifyTipMismatch {
+                issue,
+                branch,
+                detail,
+            } => write!(
+                f,
+                "merge-to-train: refusing to board {issue} ({branch}): {detail}"
             ),
             _ => Ok(()),
         }
