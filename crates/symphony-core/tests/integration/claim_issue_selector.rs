@@ -285,3 +285,157 @@ fn explain_inadmissible_reports_already_boarded_in_another_concert_and_fallback_
         Some("retry")
     );
 }
+
+#[test]
+fn explain_inadmissible_reports_dispatch_and_resource_blockers_alongside_unmet_prerequisites() {
+    // Oracle: PR #31 CodeRabbit finding PRRT_kwDOWkppNc7KM_hD — a node skipped from the
+    // ready-only withheld list due to unmet prerequisites must still report its own
+    // dispatch-hold, holds-conflict, and meter-capacity violations alongside prerequisites,
+    // while ready-only details.withheld remains unchanged and already-claimed nodes do not
+    // report self-conflicts.
+    let dag_json = r#"{
+      "source": { "repository": "example/sel", "roots": [] },
+      "nodes": [
+        { "id": "example/sel#1", "title": "Prereq", "state": "open", "status": "open", "rank": 1, "holds": [] },
+        { "id": "example/sel#2", "title": "Blocked dependent", "state": "blocked", "status": "blocked", "holds": ["device/gpu"], "meters": ["runner"] },
+        { "id": "example/sel#5", "title": "GPU holder", "state": "open", "status": "open", "rank": 2, "holds": ["device/gpu"], "meters": ["runner"] }
+      ],
+      "edges": { "declared": [{ "from": "example/sel#1", "to": "example/sel#2" }] }
+    }"#;
+    let dag = TaskaliskDag::from_json_str(dag_json).expect("valid dag");
+    let admission = build_admission_from_dag_only(&dag, &BTreeMap::new(), AdmissionPolicy::Strict);
+    let init = init_concert(
+        InitInput {
+            concert_id: ConcertId::parse("sel2").unwrap(),
+            roadmap: None,
+            explicit_repo: None,
+            sem_capacities: BTreeMap::new(),
+            worktrees_dir: "/tmp/wt".to_owned(),
+            remote: None,
+            base_branch: "main".to_owned(),
+            verify_cmd: None,
+            train_slug: TrainSlug::parse("a").unwrap(),
+            train_branch: "train/sel2/a".to_owned(),
+            train_worktree: "/tmp/wt/sel2/train-a".to_owned(),
+            adopted_train: false,
+            boarded: Vec::new(),
+            dag_source_kind: "dag-file".to_owned(),
+            receipt: None,
+            dag,
+            admission,
+            train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
+            now: "2026-12-29T00:00:00Z".to_owned(),
+        },
+        &[],
+        &[],
+    )
+    .expect("init");
+
+    let mut claim_5 = make_claim("example/sel#5", "w-gpu", "sel2");
+    claim_5.holds = vec!["device/gpu".to_owned()];
+    claim_5.meters = vec![MeterRequest {
+        name: "runner".to_owned(),
+        slots: 1,
+    }];
+    let claims = vec![claim_5];
+    let details = compute_frontier_details(
+        &init.dag_container,
+        &FrontierContext::from_state(&init.state),
+        &claims,
+        &[],
+    );
+    // Ready-only withheld semantics preserved: #2 has unmet prereq #1 so it is not in withheld.
+    assert!(
+        details
+            .withheld
+            .iter()
+            .all(|w| w.entry.id != "example/sel#2")
+    );
+
+    let query = InadmissibleQuery {
+        dag_container: &init.dag_container,
+        state: &init.state,
+        all_claims: &claims,
+        other_concerts_merged: &[],
+        details: &details,
+    };
+    let violations = explain_inadmissible(&query, "example/sel#2");
+    let rules: Vec<ClaimViolationRule> = violations.iter().map(|v| v.rule).collect();
+    assert_eq!(
+        rules,
+        vec![
+            ClaimViolationRule::Prerequisites,
+            ClaimViolationRule::DispatchHold,
+            ClaimViolationRule::HoldsConflict,
+            ClaimViolationRule::MeterCapacity,
+        ]
+    );
+
+    // Already-claimed node #5 must NOT report a false self-conflict against its own claim.
+    let self_violations = explain_inadmissible(&query, "example/sel#5");
+    let self_rules: Vec<ClaimViolationRule> = self_violations.iter().map(|v| v.rule).collect();
+    assert_eq!(self_rules, vec![ClaimViolationRule::AlreadyClaimed]);
+}
+
+#[test]
+fn explain_inadmissible_preserves_dag_dispatch_hold_prefixed_with_ejection_hold_when_no_state_hold()
+{
+    // Oracle: PR #31 CodeRabbit finding PRRT_kwDOWkppNc7KM_hN — a DAG node carrying a custom
+    // dispatch_holds tag starting with "ejection_hold:" with no matching state.ejection_holds
+    // entry must be reported as dispatch-hold rather than dropped into not-on-frontier.
+    let dag_json = r#"{
+      "source": { "repository": "example/sel", "roots": [] },
+      "nodes": [
+        { "id": "example/sel#1", "title": "Custom tag", "state": "open", "status": "open", "rank": 1, "holds": [], "dispatch_holds": ["ejection_hold:waiting"] }
+      ],
+      "edges": { "declared": [] }
+    }"#;
+    let dag = TaskaliskDag::from_json_str(dag_json).expect("valid dag");
+    let admission = build_admission_from_dag_only(&dag, &BTreeMap::new(), AdmissionPolicy::Strict);
+    let init = init_concert(
+        InitInput {
+            concert_id: ConcertId::parse("sel3").unwrap(),
+            roadmap: None,
+            explicit_repo: None,
+            sem_capacities: BTreeMap::new(),
+            worktrees_dir: "/tmp/wt".to_owned(),
+            remote: None,
+            base_branch: "main".to_owned(),
+            verify_cmd: None,
+            train_slug: TrainSlug::parse("a").unwrap(),
+            train_branch: "train/sel3/a".to_owned(),
+            train_worktree: "/tmp/wt/sel3/train-a".to_owned(),
+            adopted_train: false,
+            boarded: Vec::new(),
+            dag_source_kind: "dag-file".to_owned(),
+            receipt: None,
+            dag,
+            admission,
+            train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
+            now: "2026-12-29T00:00:00Z".to_owned(),
+        },
+        &[],
+        &[],
+    )
+    .expect("init");
+
+    let details = compute_frontier_details(
+        &init.dag_container,
+        &FrontierContext::from_state(&init.state),
+        &[],
+        &[],
+    );
+    let query = InadmissibleQuery {
+        dag_container: &init.dag_container,
+        state: &init.state,
+        all_claims: &[],
+        other_concerts_merged: &[],
+        details: &details,
+    };
+    let violations = explain_inadmissible(&query, "example/sel#1");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].rule, ClaimViolationRule::DispatchHold);
+    assert_eq!(violations[0].detail, "dispatch hold: ejection_hold:waiting");
+}

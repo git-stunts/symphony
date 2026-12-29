@@ -751,3 +751,132 @@ fn remote_named_claim_across_two_clones_refuses_second_clone_as_already_claimed(
         "second clone must not create a local claim ref"
     );
 }
+
+#[test]
+fn remote_named_claim_usage_error_and_refusal_leave_mirror_refs_unchanged() {
+    // Oracle: PR #31 CodeRabbit finding PRRT_kwDOWkppNc7KM_g0 — when --issue is combined
+    // with --remote, neither an ambiguous numeric selector (exit 2) nor an inadmissible
+    // refusal (exit 1) may leave updated local mirror refs behind.
+    let tmp = TempDir::new("remote-no-mirror-mutation");
+    let bare = tmp.path().join("origin.git");
+    let clone1 = tmp.path().join("clone1");
+    let clone2 = tmp.path().join("clone2");
+    let wt1 = tmp.path().join("wt1");
+    let wt2 = tmp.path().join("wt2");
+    let dag = tmp.path().join("dag.json");
+
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+
+    setup_repo(&clone1);
+    run_git(
+        &clone1,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    run_git(&clone1, &["push", "-q", "-u", "origin", "main"]);
+
+    let clone_status = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            clone2.to_str().unwrap(),
+        ])
+        .status()
+        .expect("git clone");
+    assert!(clone_status.success());
+    run_git(&clone2, &["config", "user.name", "Symphony Test"]);
+    run_git(
+        &clone2,
+        &["config", "user.email", "symphony-test@example.invalid"],
+    );
+
+    fs::write(&dag, SELECTOR_DAG).expect("write dag");
+    for (repo, wt, cid) in [(&clone1, &wt1, "rm1"), (&clone2, &wt2, "rm2")] {
+        let out = run_cli(
+            repo,
+            &[
+                "init",
+                "--concert",
+                cid,
+                "--dag-file",
+                dag.to_str().unwrap(),
+                "--worktrees",
+                wt.to_str().unwrap(),
+                "--remote",
+                "origin",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0));
+    }
+
+    // Clone 1 claims example/sel#3 remotely so origin now has claim + admission refs
+    // that clone 2 does NOT yet mirror locally.
+    parse_ok_json(&run_cli(
+        &clone1,
+        &[
+            "claim-next",
+            "--concert",
+            "rm1",
+            "--issue",
+            "example/sel#3",
+            "--holder",
+            "w1",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    ));
+
+    let refs_before = run_git(&clone2, &["for-each-ref", "refs/symphony", "refs/heads"]);
+
+    // 1. Ambiguous numeric selector exits 2 with zero mirror ref changes.
+    let ambig = run_cli(
+        &clone2,
+        &[
+            "claim-next",
+            "--concert",
+            "rm2",
+            "--issue",
+            "3",
+            "--holder",
+            "w2",
+            "--remote",
+            "origin",
+        ],
+    );
+    assert_eq!(ambig.status.code(), Some(2));
+    assert_eq!(
+        run_git(&clone2, &["for-each-ref", "refs/symphony", "refs/heads"]),
+        refs_before,
+        "ambiguous --issue with --remote must not mutate mirror refs"
+    );
+
+    // 2. Refusal due to remote claim exits 1 with already-claimed and restores/preserves mirrors.
+    let refused = run_cli(
+        &clone2,
+        &[
+            "claim-next",
+            "--concert",
+            "rm2",
+            "--issue",
+            "example/sel#3",
+            "--holder",
+            "w2",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let parsed = parse_json(&String::from_utf8_lossy(&refused.stdout)).expect("valid JSON");
+    assert_eq!(
+        parsed.get("rule").and_then(JsonValue::as_str),
+        Some("already-claimed")
+    );
+    assert_eq!(
+        run_git(&clone2, &["for-each-ref", "refs/symphony", "refs/heads"]),
+        refs_before,
+        "refused --issue with --remote must leave all refs (including mirrors) unchanged"
+    );
+}

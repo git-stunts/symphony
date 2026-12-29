@@ -5,7 +5,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "test code fails loudly"
+    clippy::too_many_lines,
+    reason = "test code fails loudly and exercises multi-step CLI workflows"
 )]
 
 use std::fs;
@@ -144,16 +145,22 @@ fn commit_file_in_wt(wt: &Path, file: &str, content: &str, msg: &str) {
 }
 
 fn run_cli(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_git-symphony"))
-        .current_dir(cwd)
+    run_cli_with_env(cwd, args, &[])
+}
+
+fn run_cli_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-symphony"));
+    cmd.current_dir(cwd)
         .args(args)
         .env("SYMPHONY_NOW", "2026-12-28T00:00:00Z")
         .env("SYMPHONY_LOCK_TTL", "60")
         .env("SYMPHONY_LOCK_WAIT", "30")
         .env_remove("SYMPHONY_HOLDER")
-        .env_remove("SYMPHONY_TRAIN_MAX")
-        .output()
-        .expect("git-symphony binary should execute")
+        .env_remove("SYMPHONY_TRAIN_MAX");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("git-symphony binary should execute")
 }
 
 fn parse_stdout_json(out: &Output) -> JsonValue {
@@ -381,4 +388,240 @@ fn cleanup_succeeds_from_inside_removed_train_worktree() {
         "",
         "cleanup must release all git-locks keys"
     );
+}
+
+#[test]
+fn bare_repo_under_safe_bare_repository_explicit_succeeds_from_removed_worktree() {
+    // Oracle: PR #31 CodeRabbit finding PRRT_kwDOWkppNc7KM_gv — with safe.bareRepository=explicit,
+    // removal commands invoked from a linked worktree of a bare repository must preserve explicit
+    // repository selection for both git and git-locks after entering the bare common dir.
+    let tmp = TempDir::new("bare-explicit");
+    let bare = tmp.path().join("bare.git");
+    let main_wt = tmp.path().join("main-wt");
+    let wt = tmp.path().join("wt");
+    let dag = tmp.path().join("dag.json");
+    let plan = tmp.path().join("plan.jsonl");
+
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    run_git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--orphan",
+            "-b",
+            "main",
+            main_wt.to_str().unwrap(),
+        ],
+    );
+    run_git(&main_wt, &["config", "user.name", "Symphony Test"]);
+    run_git(
+        &main_wt,
+        &["config", "user.email", "symphony-test@example.invalid"],
+    );
+    fs::write(main_wt.join("README.txt"), "initial\n").expect("write README");
+    run_git(&main_wt, &["add", "README.txt"]);
+    run_git(&main_wt, &["commit", "-qm", "initial commit"]);
+    fs::write(&dag, STANDARD_DAG).expect("write dag");
+    fs::write(&plan, STANDARD_PLAN).expect("write plan");
+
+    let explicit_env = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
+        ("GIT_CONFIG_VALUE_0", "explicit"),
+    ];
+
+    let init_json = parse_stdout_json(&run_cli_with_env(
+        &main_wt,
+        &[
+            "init",
+            "--concert",
+            "bare1",
+            "--dag-file",
+            dag.to_str().unwrap(),
+            "--plan-file",
+            plan.to_str().unwrap(),
+            "--worktrees",
+            wt.to_str().unwrap(),
+            "--json",
+        ],
+        &explicit_env,
+    ));
+    let train_wt = PathBuf::from(
+        init_json
+            .get("active_train")
+            .and_then(|t| t.get("worktree"))
+            .and_then(JsonValue::as_str)
+            .unwrap(),
+    );
+
+    // 1. merge-to-train from inside removed task worktree under safe.bareRepository=explicit.
+    let c1 = parse_stdout_json(&run_cli_with_env(
+        &main_wt,
+        &[
+            "claim-next",
+            "--concert",
+            "bare1",
+            "--holder",
+            "w1",
+            "--json",
+        ],
+        &explicit_env,
+    ));
+    let wt1 = PathBuf::from(c1.get("worktree").and_then(JsonValue::as_str).unwrap());
+    commit_file_in_wt(&wt1, "one.txt", "one", "implement #1");
+    let m1 = parse_stdout_json(&run_cli_with_env(
+        &wt1,
+        &[
+            "merge-to-train",
+            "--concert",
+            "bare1",
+            "--issue",
+            "1",
+            "--json",
+        ],
+        &explicit_env,
+    ));
+    assert_eq!(
+        m1.get("event").and_then(JsonValue::as_str),
+        Some("merge-to-train")
+    );
+    assert!(!wt1.exists());
+
+    // 2. reclaim from inside removed task worktree under safe.bareRepository=explicit.
+    let c2 = parse_stdout_json(&run_cli_with_env(
+        &main_wt,
+        &[
+            "claim-next",
+            "--concert",
+            "bare1",
+            "--holder",
+            "w1",
+            "--json",
+        ],
+        &explicit_env,
+    ));
+    let wt2 = PathBuf::from(c2.get("worktree").and_then(JsonValue::as_str).unwrap());
+    let r2 = parse_stdout_json(&run_cli_with_env(
+        &wt2,
+        &[
+            "reclaim",
+            "--concert",
+            "bare1",
+            "--issue",
+            "example/demo#3",
+            "--json",
+        ],
+        &explicit_env,
+    ));
+    assert_eq!(
+        r2.get("branch_preserved").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(!wt2.exists());
+
+    // 3. cleanup from inside removed train worktree under safe.bareRepository=explicit.
+    let cl = parse_stdout_json(&run_cli_with_env(
+        &train_wt,
+        &["cleanup", "--concert", "bare1", "--json"],
+        &explicit_env,
+    ));
+    assert_eq!(cl.get("cleaned").and_then(JsonValue::as_bool), Some(true));
+    assert!(!wt.join("bare1").exists());
+    assert_eq!(git_locks_list(&main_wt), "");
+}
+
+#[test]
+fn relative_git_env_vars_preserved_when_entering_stable_root() {
+    // Oracle: PR #31 CodeRabbit finding PRRT_kwDOWkppNc7KM_gy — running merge-to-train,
+    // reclaim, or cleanup from repo/sub with relative GIT_DIR=../.git (and GIT_WORK_TREE=..
+    // / GIT_INDEX_FILE=../.git/index) must resolve those relative paths against the caller's
+    // original cwd before entering the stable root so git and git-locks do not fail with exit 128.
+    let tmp = TempDir::new("rel-git-env");
+    let (repo, wt, _train_wt) = init_concert(&tmp, "rel1");
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+
+    let rel_env = [
+        ("GIT_DIR", "../.git"),
+        ("GIT_WORK_TREE", ".."),
+        ("GIT_INDEX_FILE", "../.git/index"),
+    ];
+
+    // 1. merge-to-train from repo/sub with relative GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE.
+    let c1 = parse_stdout_json(&run_cli(
+        &repo,
+        &[
+            "claim-next",
+            "--concert",
+            "rel1",
+            "--holder",
+            "w1",
+            "--json",
+        ],
+    ));
+    let wt1 = PathBuf::from(c1.get("worktree").and_then(JsonValue::as_str).unwrap());
+    commit_file_in_wt(&wt1, "one.txt", "one", "implement #1");
+    let m1 = parse_stdout_json(&run_cli_with_env(
+        &sub,
+        &[
+            "merge-to-train",
+            "--concert",
+            "rel1",
+            "--issue",
+            "1",
+            "--json",
+        ],
+        &rel_env,
+    ));
+    assert_eq!(
+        m1.get("event").and_then(JsonValue::as_str),
+        Some("merge-to-train")
+    );
+    assert!(!wt1.exists());
+    assert_eq!(git_locks_list(&repo), "");
+
+    // 2. reclaim from repo/sub with relative GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE.
+    let c2 = parse_stdout_json(&run_cli(
+        &repo,
+        &[
+            "claim-next",
+            "--concert",
+            "rel1",
+            "--holder",
+            "w1",
+            "--json",
+        ],
+    ));
+    let wt2 = PathBuf::from(c2.get("worktree").and_then(JsonValue::as_str).unwrap());
+    let r2 = parse_stdout_json(&run_cli_with_env(
+        &sub,
+        &[
+            "reclaim",
+            "--concert",
+            "rel1",
+            "--issue",
+            "example/demo#3",
+            "--json",
+        ],
+        &rel_env,
+    ));
+    assert_eq!(
+        r2.get("branch_preserved").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(!wt2.exists());
+    assert_eq!(git_locks_list(&repo), "");
+
+    // 3. cleanup from repo/sub with relative GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE.
+    let cl = parse_stdout_json(&run_cli_with_env(
+        &sub,
+        &["cleanup", "--concert", "rel1", "--json"],
+        &rel_env,
+    ));
+    assert_eq!(cl.get("cleaned").and_then(JsonValue::as_bool), Some(true));
+    assert!(!wt.join("rel1").exists());
+    assert_eq!(git_locks_list(&repo), "");
 }

@@ -28,8 +28,9 @@ use symphony_core::state::{
 };
 
 use crate::adapters::{
-    ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitError, LockAdapter,
-    LockConfig, LockError, LockRequest, RemoteCasUpdate, WorktreeAddSpec, WorktreeRemoveMode,
+    ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitEnvOverrides,
+    GitError, LockAdapter, LockConfig, LockError, LockRequest, RemoteCasUpdate, WorktreeAddSpec,
+    WorktreeRemoveMode,
 };
 
 const EXIT_OK: u8 = 0;
@@ -183,7 +184,7 @@ impl WorkerRuntime {
             ))
         })?;
         let lock_cfg = LockConfig::from_env()?;
-        let locks = LockAdapter::new(&stable_root, lock_cfg);
+        let locks = LockAdapter::new(&stable_root, lock_cfg).with_git_env(git.git_env().clone());
         locks.check_available()?;
         Ok(Self { clock, git, locks })
     }
@@ -1086,6 +1087,19 @@ fn locked_claim_next(
         1
     };
 
+    // For named `--issue` claims, resolve against the loaded DAG, state, and local claims
+    // before contacting any remote so ambiguous or unresolved selectors fail closed with
+    // exit 2 before any mirror ref can change. Also snapshot existing remote mirrors so any
+    // refusal (exit 1) or remote-induced ambiguity leaves all local refs untouched.
+    if let Some(selector) = &opts.issue_selector {
+        let local_claims = list_all_claims(&rt.git, None)?;
+        let _ = resolve_issue_selector(&loaded.dag, Some(&loaded.state), &local_claims, selector)?;
+    }
+    let mut mirror_guard = match (&opts.issue_selector, effective_remote) {
+        (Some(_), Some(remote)) => Some(RemoteMirrorGuard::capture(&rt.git, remote)?),
+        _ => None,
+    };
+
     let mut outcome: Option<ClaimOutcome> = None;
     let mut last_named_issue: Option<IssueId> = None;
     for _ in 0..max_attempts {
@@ -1101,6 +1115,9 @@ fn locked_claim_next(
         )?;
         match attempt {
             ClaimAttempt::Claimed(claimed) => {
+                if let Some(guard) = mirror_guard.as_mut() {
+                    guard.disarm();
+                }
                 outcome = Some(*claimed);
                 break;
             }
@@ -1170,6 +1187,73 @@ fn refuse_named_claim(
     Err(CmdError::domain(format!(
         "claim-next refused for {issue} in concert '{concert_id}': {summary}"
     )))
+}
+
+/// Snapshots `refs/symphony/remote/<remote>/{claims/*,admission}` before a named
+/// `claim-next --issue --remote` check and restores them on drop unless disarmed after
+/// a successful claim, ensuring refused or usage-error named claims leave zero ref diffs.
+struct RemoteMirrorGuard<'a> {
+    git: &'a GitAdapter,
+    claims_prefix: String,
+    admission_ref: String,
+    snapshot: BTreeMap<String, String>,
+    armed: bool,
+}
+
+impl<'a> RemoteMirrorGuard<'a> {
+    fn capture(git: &'a GitAdapter, remote: &str) -> Result<Self, CmdError> {
+        let claims_prefix = format!("refs/symphony/remote/{remote}/claims/");
+        let admission_ref = remote_admission_mirror_ref(remote);
+        let mut snapshot = BTreeMap::new();
+        for entry in git.list_refs(&[&claims_prefix, &admission_ref])? {
+            snapshot.insert(entry.reference, entry.oid);
+        }
+        Ok(Self {
+            git,
+            claims_prefix,
+            admission_ref,
+            snapshot,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoteMirrorGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let current: BTreeMap<String, String> = self
+            .git
+            .list_refs(&[&self.claims_prefix, &self.admission_ref])
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.reference, e.oid))
+            .collect();
+
+        // Delete newly created mirror refs and revert modified ones.
+        for (refname, cur_oid) in &current {
+            match self.snapshot.get(refname) {
+                None => {
+                    let _ = self.git.ref_delete_cas(refname, cur_oid);
+                }
+                Some(old_oid) if old_oid != cur_oid => {
+                    let _ = self.git.ref_update_oid_cas(refname, old_oid, Some(cur_oid));
+                }
+                Some(_) => {}
+            }
+        }
+        // Recreate any previously existing mirror refs that were pruned during fetch.
+        for (refname, old_oid) in &self.snapshot {
+            if !current.contains_key(refname) {
+                let _ = self.git.ref_update_oid_cas(refname, old_oid, None);
+            }
+        }
+    }
 }
 
 enum ClaimAttempt {
@@ -1678,21 +1762,21 @@ fn run_verify_subprocess(
     branch: &str,
     tip_sha: &str,
 ) -> Result<(), CmdError> {
-    let out = Command::new("bash")
-        .arg("-c")
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
         .arg(verify_cmd)
         .current_dir(task_wt)
         .env("SYMPHONY_CONCERT_ID", concert_id.as_str())
         .env("SYMPHONY_ISSUE", canonical.as_str())
         .env("SYMPHONY_BRANCH", branch)
         .env("SYMPHONY_TASK_TIP_SHA", tip_sha)
-        .env("SYMPHONY_TASK_WORKTREE", task_wt)
-        .output()
-        .map_err(|err| {
-            CmdError::domain(format!(
-                "merge-to-train: failed to spawn verify_cmd via bash: {err}"
-            ))
-        })?;
+        .env("SYMPHONY_TASK_WORKTREE", task_wt);
+    GitEnvOverrides::clear_for_other_worktree(&mut cmd);
+    let out = cmd.output().map_err(|err| {
+        CmdError::domain(format!(
+            "merge-to-train: failed to spawn verify_cmd via bash: {err}"
+        ))
+    })?;
     if out.status.success() {
         return Ok(());
     }
@@ -2446,10 +2530,12 @@ fn verify_two_parent_merge(
                 .ref_update_oid_cas("HEAD", target, Some(merge_sha))
                 .is_ok()
         {
-            let _ = Command::new("git")
+            let mut reset_cmd = Command::new("git");
+            reset_cmd
                 .current_dir(train_wt)
-                .args(["read-tree", "--reset", "-u", "HEAD"])
-                .output();
+                .args(["read-tree", "--reset", "-u", "HEAD"]);
+            GitEnvOverrides::clear_for_other_worktree(&mut reset_cmd);
+            let _ = reset_cmd.output();
         }
     }
 

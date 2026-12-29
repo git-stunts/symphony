@@ -216,7 +216,7 @@ impl Runtime {
                 stable_root.display()
             ))
         })?;
-        let locks = LockAdapter::new(&stable_root, lock_cfg);
+        let locks = LockAdapter::new(&stable_root, lock_cfg).with_git_env(git.git_env().clone());
         Ok(Self { git, locks, clock })
     }
 }

@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::error::{LockError, UsageOrEnvError};
+use super::git::GitEnvOverrides;
 use super::mini_json::{self, JsonValue};
 
 const DEFAULT_LOCK_TTL: u64 = 60;
@@ -93,6 +94,7 @@ pub struct LockGuard {
     repo_dir: PathBuf,
     locks_bin: OsString,
     path_env: Option<OsString>,
+    git_env: GitEnvOverrides,
     job_id: String,
     acquisition_id: Option<String>,
     record_oid: Option<String>,
@@ -142,6 +144,7 @@ impl LockGuard {
         let out = run_locks_cmd(
             &self.locks_bin,
             self.path_env.as_deref(),
+            &self.git_env,
             &self.repo_dir,
             &arg_refs,
         )?;
@@ -175,6 +178,7 @@ pub struct LockAdapter {
     config: LockConfig,
     locks_bin: OsString,
     path_env: Option<OsString>,
+    git_env: GitEnvOverrides,
 }
 
 impl LockAdapter {
@@ -197,7 +201,16 @@ impl LockAdapter {
             config,
             locks_bin: locks_bin.into(),
             path_env,
+            git_env: GitEnvOverrides::default(),
         }
+    }
+
+    /// Attaches resolved `GIT_*` environment overrides forwarded to all `git-locks` child
+    /// processes (including lock release).
+    #[must_use]
+    pub fn with_git_env(mut self, git_env: GitEnvOverrides) -> Self {
+        self.git_env = git_env;
+        self
     }
 
     /// Returns the repository directory bound to this adapter.
@@ -221,6 +234,7 @@ impl LockAdapter {
         let out = run_locks_cmd(
             &self.locks_bin,
             self.path_env.as_deref(),
+            &self.git_env,
             &self.repo_dir,
             &["version"],
         )?;
@@ -251,6 +265,7 @@ impl LockAdapter {
         let out = run_locks_cmd(
             &self.locks_bin,
             self.path_env.as_deref(),
+            &self.git_env,
             &self.repo_dir,
             &args,
         )?;
@@ -297,6 +312,7 @@ impl LockAdapter {
             let out = run_locks_cmd(
                 &self.locks_bin,
                 self.path_env.as_deref(),
+                &self.git_env,
                 &self.repo_dir,
                 &arg_refs,
             )?;
@@ -308,6 +324,7 @@ impl LockAdapter {
                         repo_dir: self.repo_dir.clone(),
                         locks_bin: self.locks_bin.clone(),
                         path_env: self.path_env.clone(),
+                        git_env: self.git_env.clone(),
                         job_id,
                         acquisition_id,
                         record_oid,
@@ -398,6 +415,7 @@ impl LockAdapter {
         if let Some(path_env) = &self.path_env {
             cmd.env("PATH", path_env);
         }
+        self.git_env.apply(&mut cmd);
         cmd.status().map_err(map_spawn_error)
     }
 }
@@ -442,6 +460,7 @@ fn next_job_id() -> String {
 fn run_locks_cmd(
     bin: &OsStr,
     path_env: Option<&OsStr>,
+    git_env: &GitEnvOverrides,
     repo_dir: &Path,
     args: &[&str],
 ) -> Result<Output, LockError> {
@@ -455,6 +474,7 @@ fn run_locks_cmd(
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }
+    git_env.apply(&mut cmd);
     cmd.output().map_err(map_spawn_error)
 }
 

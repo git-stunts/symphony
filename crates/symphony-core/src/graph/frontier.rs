@@ -520,13 +520,20 @@ pub fn explain_inadmissible(
         });
     }
 
-    collect_claim_and_state_violations(query, canonical_issue, &nid, &mut violations);
+    let state_ejection_reasons =
+        collect_claim_and_state_violations(query, canonical_issue, &nid, &mut violations);
 
     if let Some(dag_node) = node {
         collect_node_attribute_violations(query, canonical_issue, &nid, dag_node, &mut violations);
     }
 
-    collect_prereq_and_withheld_violations(query, &nid, &mut violations);
+    collect_prereq_and_admission_violations(
+        query,
+        &nid,
+        node,
+        &state_ejection_reasons,
+        &mut violations,
+    );
 
     if violations.is_empty() {
         violations.push(ClaimViolation {
@@ -542,7 +549,9 @@ fn collect_claim_and_state_violations(
     canonical_issue: &str,
     nid: &str,
     violations: &mut Vec<ClaimViolation>,
-) {
+) -> BTreeSet<String> {
+    let mut state_ejection_reasons = BTreeSet::new();
+
     for claim in query.all_claims {
         if normalize_issue_key(&claim.issue) == nid {
             let holder = if claim.holder.is_empty() {
@@ -569,6 +578,7 @@ fn collect_claim_and_state_violations(
             } else {
                 hold.reason.as_str()
             };
+            state_ejection_reasons.insert(format!("dispatch hold: ejection_hold:{reason}"));
             violations.push(ClaimViolation {
                 rule: ClaimViolationRule::EjectionHold,
                 detail: format!("{key} is held: {reason}"),
@@ -615,6 +625,8 @@ fn collect_claim_and_state_violations(
             });
         }
     }
+
+    state_ejection_reasons
 }
 
 fn collect_node_attribute_violations(
@@ -661,9 +673,11 @@ fn collect_node_attribute_violations(
     }
 }
 
-fn collect_prereq_and_withheld_violations(
+fn collect_prereq_and_admission_violations(
     query: &InadmissibleQuery<'_>,
     nid: &str,
+    node: Option<&DagNode>,
+    state_ejection_reasons: &BTreeSet<String>,
     violations: &mut Vec<ClaimViolation>,
 ) {
     let dag = &query.dag_container.dag;
@@ -691,26 +705,94 @@ fn collect_prereq_and_withheld_violations(
         });
     }
 
+    // Evaluate dispatch holds and resource reservations directly for the named node so
+    // non-ready tasks (e.g. blocked by unmet prerequisites) still report every blocker
+    // while keeping `details.withheld` ready-only.
+    let mut reasons = Vec::new();
+    let mut seen_reasons = BTreeSet::new();
+    if let Some(dag_node) = node {
+        for reason in evaluate_direct_node_admission_reasons(query, nid, dag_node) {
+            if seen_reasons.insert(reason.clone()) {
+                reasons.push(reason);
+            }
+        }
+    }
     for withheld in &query.details.withheld {
         if normalize_issue_key(&withheld.entry.id) != nid {
             continue;
         }
         for reason in &withheld.reasons {
-            let rule = classify_withheld_reason(reason);
-            if rule != ClaimViolationRule::EjectionHold {
-                violations.push(ClaimViolation {
-                    rule,
-                    detail: reason.clone(),
-                });
+            if seen_reasons.insert(reason.clone()) {
+                reasons.push(reason.clone());
             }
         }
     }
+
+    for reason in reasons {
+        if state_ejection_reasons.contains(&reason) {
+            continue;
+        }
+        let rule = classify_admission_reason(&reason);
+        violations.push(ClaimViolation {
+            rule,
+            detail: reason,
+        });
+    }
 }
 
-fn classify_withheld_reason(reason: &str) -> ClaimViolationRule {
-    if reason.starts_with("dispatch hold: ejection_hold:") {
-        ClaimViolationRule::EjectionHold
-    } else if reason.starts_with("dispatch hold: ") {
+fn evaluate_direct_node_admission_reasons(
+    query: &InadmissibleQuery<'_>,
+    nid: &str,
+    node: &DagNode,
+) -> Vec<String> {
+    let dag = &query.dag_container.dag;
+    let adm_nodes: BTreeMap<String, &AdmissionNode> =
+        query.dag_container.admission.as_ref().map_or_default(|a| {
+            a.nodes
+                .iter()
+                .map(|(k, v)| (normalize_issue_key(k), v))
+                .collect()
+        });
+    let dag_node_map: BTreeMap<String, &DagNode> = dag
+        .nodes
+        .iter()
+        .map(|n| (normalize_issue_key(&n.id), n))
+        .collect();
+    let ej_holds: BTreeMap<String, &EjectionHold> = query
+        .state
+        .ejection_holds
+        .iter()
+        .map(|(k, v)| (normalize_issue_key(k), v))
+        .collect();
+    let other_claims: Vec<ClaimPayload> = query
+        .all_claims
+        .iter()
+        .filter(|c| normalize_issue_key(&c.issue) != nid)
+        .cloned()
+        .collect();
+
+    let sem_caps = merge_sem_capacities(query.dag_container, Some(&query.state.sem_capacities));
+    let (active_holds, active_meters) =
+        collect_active_reservations(&other_claims, &adm_nodes, &dag_node_map);
+
+    let nrepo = repo_of_issue(&node.id);
+    let nholds = resolve_node_holds(nid, &adm_nodes, &dag_node_map);
+    let nmeters = resolve_node_meters(nid, &adm_nodes, &dag_node_map);
+    let dholds = resolve_node_dispatch_holds(nid, node, &adm_nodes, &ej_holds);
+
+    evaluate_admission_reasons(
+        &nrepo,
+        &nholds,
+        &nmeters,
+        &dholds,
+        &active_holds,
+        &active_meters,
+        &sem_caps,
+    )
+}
+
+fn classify_admission_reason(reason: &str) -> ClaimViolationRule {
+    if reason.starts_with("dispatch hold: ") {
         ClaimViolationRule::DispatchHold
     } else if reason.starts_with("holds conflict: ") {
         ClaimViolationRule::HoldsConflict
