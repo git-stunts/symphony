@@ -19,16 +19,17 @@ use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::identifiers::{normalize_issue_key, parse_semaphore_capacity};
 use symphony_core::model::{
-    ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer, DiscoveriesContainer,
-    DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold, IssueSelector, Oid,
-    RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainReviewRecord, TrainReviewStatus,
-    TrainSlug,
+    ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, DagAdmission, DagContainer,
+    DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold,
+    IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainLimits,
+    TrainReviewRecord, TrainReviewStatus, TrainSlug,
 };
 use symphony_core::state::compute_train_review_status;
 use symphony_core::state::concert::{
     BoardedIssueSpec, InitInput, InitTransition, RefreshDagInput, RefreshDagTransition,
     apply_refresh_dag, init_concert,
 };
+use symphony_core::state::parse_positive_train_limit;
 
 use crate::adapters::{
     ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitError, LockAdapter,
@@ -40,7 +41,8 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--remote <name>] [--json]
+                         [--adopt-train <branch>] [--boarded <csv>] [--remote <name>]
+                         [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>] [--json]
 ";
 const STATUS_USAGE: &str = "usage: git symphony status --concert <id> [--json]\n";
 const FRONTIER_USAGE: &str = "usage: git symphony frontier --concert <id> [--json]\n";
@@ -499,6 +501,7 @@ struct InitArgs {
     remote: Option<String>,
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
+    train_limits: TrainLimits,
     json_out: bool,
 }
 
@@ -521,6 +524,9 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
     let mut remote: Option<String> = None;
     let mut adopt_train: Option<String> = None;
     let mut boarded_csv: Option<String> = None;
+    let mut train_max_issues_raw: Option<String> = None;
+    let mut train_max_files_raw: Option<String> = None;
+    let mut train_max_lines_raw: Option<String> = None;
     let mut json_out = false;
 
     let mut idx = 0usize;
@@ -546,6 +552,15 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
             "--remote" => remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--adopt-train" => adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--boarded" => boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--train-max-issues" => {
+                train_max_issues_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--train-max-files" => {
+                train_max_files_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--train-max-lines" => {
+                train_max_lines_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
             "--json" => {
                 json_out = true;
                 idx = idx.saturating_add(1);
@@ -570,6 +585,11 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         .map(RepoSlug::parse)
         .transpose()?;
     validate_dag_plan_file_args("init", dag_file.as_deref(), plan_file.as_deref())?;
+    let train_limits = resolve_init_train_limits(
+        train_max_issues_raw.as_deref(),
+        train_max_files_raw.as_deref(),
+        train_max_lines_raw.as_deref(),
+    )?;
 
     Ok(ParseOutcome::Args(InitArgs {
         concert_id,
@@ -585,8 +605,33 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         remote,
         adopt_train,
         boarded_csv,
+        train_limits,
         json_out,
     }))
+}
+
+fn resolve_init_train_limits(
+    max_issues_raw: Option<&str>,
+    max_files_raw: Option<&str>,
+    max_lines_raw: Option<&str>,
+) -> Result<TrainLimits, CmdError> {
+    let max_issues = match max_issues_raw {
+        Some(raw) => parse_positive_train_limit("--train-max-issues", raw)?,
+        None => match env::var("SYMPHONY_TRAIN_MAX")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            Some(env_raw) => parse_positive_train_limit("SYMPHONY_TRAIN_MAX", &env_raw)?,
+            None => DEFAULT_TRAIN_MAX_ISSUES,
+        },
+    };
+    let max_files = max_files_raw
+        .map(|raw| parse_positive_train_limit("--train-max-files", raw))
+        .transpose()?;
+    let max_lines = max_lines_raw
+        .map(|raw| parse_positive_train_limit("--train-max-lines", raw))
+        .transpose()?;
+    Ok(TrainLimits::new(max_issues, max_files, max_lines)?)
 }
 
 struct InitRollbackGuard<'a> {
@@ -862,6 +907,7 @@ fn execute_locked_init<Out: Write>(
             receipt: loaded.receipt,
             dag: loaded.dag,
             admission: loaded.admission,
+            train_limits: args.train_limits,
             now,
         },
         &all_claims,
@@ -1000,6 +1046,10 @@ fn write_init_output<Out: Write>(
         out.insert(
             String::from("active_train"),
             transition.state.active_train.to_json(),
+        );
+        out.insert(
+            String::from("train_limits"),
+            transition.state.effective_train_limits().to_json(),
         );
         out.insert(
             String::from("merged_tasks"),
@@ -1331,6 +1381,10 @@ fn build_status_state_fields(
     out.insert(
         String::from("active_train"),
         train_info_with_review_json(&state.active_train, active_review),
+    );
+    out.insert(
+        String::from("train_limits"),
+        state.effective_train_limits().to_json(),
     );
     out.insert(
         String::from("in_flight_trains"),

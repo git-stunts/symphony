@@ -20,6 +20,6 @@ pub use identifiers::{
 };
 pub use review::{ReviewVerdict, TrainReviewRecord, TrainReviewStatus};
 pub use state::{
-    ConcertState, EjectedTaskRecord, EjectionHold, EjectionHoldStatus, ParkedTask,
-    ReconciledTaskRecord, TrainInfo, TrainIssueRecord,
+    ConcertState, DEFAULT_TRAIN_MAX_ISSUES, EjectedTaskRecord, EjectionHold, EjectionHoldStatus,
+    ParkedTask, ReconciledTaskRecord, TrainInfo, TrainIssueRecord, TrainLimits,
 };

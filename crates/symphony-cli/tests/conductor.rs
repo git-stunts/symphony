@@ -304,6 +304,7 @@ impl SeededConcert {
             train_issues,
             train_reviews: BTreeMap::new(),
             ejected_tasks: Vec::new(),
+            train_limits: None,
         };
 
         let dag_json = build_demo_dag(repo_slug, nodes, edges);
