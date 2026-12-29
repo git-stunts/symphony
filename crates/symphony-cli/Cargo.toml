@@ -1,0 +1,19 @@
+[package]
+name = "symphony-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "CLI entrypoint and adapters for git-symphony."
+
+[[bin]]
+name = "git-symphony"
+path = "src/main.rs"
+
+[dependencies]
+symphony-core = { path = "../symphony-core" }
+
+[lints]
+workspace = true
