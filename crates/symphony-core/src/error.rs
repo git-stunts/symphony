@@ -65,6 +65,14 @@ pub enum UsageError {
         /// The raw rejected capacity argument.
         value: String,
     },
+    /// Invalid train boarding limit value (`--train-max-issues`, `--train-max-files`,
+    /// `--train-max-lines`, or `--train-max`).
+    InvalidTrainLimit {
+        /// Flag or field label (e.g. `--train-max-issues`).
+        flag: String,
+        /// The raw rejected value.
+        value: String,
+    },
     /// Ambiguous bare numeric issue selector matching multiple qualified issues.
     AmbiguousIssueSelector {
         /// The raw selector provided by the caller.
@@ -143,6 +151,9 @@ impl fmt::Display for UsageError {
                 f,
                 "invalid --sem-capacity: {value} (expected <name>=<positive-int>)"
             ),
+            Self::InvalidTrainLimit { flag, value } => {
+                write!(f, "invalid {flag}: {value} (expected positive integer)")
+            }
             Self::AmbiguousIssueSelector {
                 raw,
                 issue_num,
@@ -176,6 +187,29 @@ impl fmt::Display for UsageError {
 }
 
 impl std::error::Error for UsageError {}
+
+/// Which configured train boarding limit was exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TrainLimitKind {
+    /// Maximum number of boarded issues on the active train (`max_issues`).
+    Issues,
+    /// Maximum cumulative changed files relative to `active_train.base_ref` (`max_files`).
+    Files,
+    /// Maximum cumulative changed lines relative to `active_train.base_ref` (`max_lines`).
+    Lines,
+}
+
+impl TrainLimitKind {
+    /// Returns the canonical limit field/threshold name.
+    pub const fn threshold_name(self) -> &'static str {
+        match self {
+            Self::Issues => "train_max_issues",
+            Self::Files => "train_max_files",
+            Self::Lines => "train_max_lines",
+        }
+    }
+}
 
 /// Domain state-machine or admission invariant refusal (exit 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +316,23 @@ pub enum DomainError {
         /// Duplicate commit OID.
         merge_sha: String,
     },
+    /// Boarding refused because the active train would exceed a configured size cap.
+    TrainLimitExceeded {
+        /// Concert identifier.
+        concert_id: String,
+        /// Active train slug.
+        train_slug: String,
+        /// Active train branch name.
+        train_branch: String,
+        /// Canonical issue identifier whose boarding was refused.
+        issue: String,
+        /// Which cap was exceeded (`issues`, `files`, or `lines`).
+        kind: TrainLimitKind,
+        /// Measured value (currently boarded issues, or projected cumulative files/lines).
+        measured: u64,
+        /// Configured hard limit that was exceeded.
+        limit: u64,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -371,7 +422,38 @@ impl fmt::Display for DomainError {
                     "init: duplicate --boarded merge SHA '{short}' across multiple issues"
                 )
             }
+            Self::TrainLimitExceeded { .. } => fmt_train_limit_exceeded(self, f),
         }
+    }
+}
+
+fn fmt_train_limit_exceeded(err: &DomainError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let DomainError::TrainLimitExceeded {
+        concert_id,
+        train_branch,
+        issue,
+        kind,
+        measured,
+        limit,
+        ..
+    } = err
+    else {
+        return Ok(());
+    };
+    let threshold = kind.threshold_name();
+    match kind {
+        TrainLimitKind::Issues => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: train issue cap reached ({measured}/{limit} issues already boarded; {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
+        ),
+        TrainLimitKind::Files => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: train file cap exceeded ({measured} changed files exceeds {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
+        ),
+        TrainLimitKind::Lines => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: train line cap exceeded ({measured} changed lines exceeds {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
+        ),
     }
 }
 

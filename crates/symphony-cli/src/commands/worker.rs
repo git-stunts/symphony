@@ -13,12 +13,13 @@ use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::{
     AdmissionLedger, ClaimPayload, ConcertId, ConcertState, DagContainer, DiscoveriesContainer,
-    DiscoveryKind, IssueId, IssueSelector, Oid, PendingMergeIntent,
+    DiscoveryKind, IssueId, IssueSelector, Oid, PendingMergeIntent, TrainLimits,
 };
 use symphony_core::state::{
-    ClaimNextInput, MergeToTrainInput, ParkInput, ReclaimInput, UnparkInput, apply_merge_to_train,
-    apply_park, apply_reclaim, apply_unpark, plan_claim_next, resolve_issue_selector,
-    validate_board_preconditions,
+    ClaimNextInput, MergeToTrainInput, ParkInput, ReclaimInput, TrainDiffSummary, UnparkInput,
+    apply_merge_to_train, apply_park, apply_reclaim, apply_unpark, parse_numstat_z,
+    parse_positive_train_limit, plan_claim_next, resolve_issue_selector, summarize_cumulative_diff,
+    train_caps_reached, validate_board_preconditions, validate_train_limits,
 };
 
 use crate::adapters::{
@@ -34,7 +35,10 @@ const ADMISSION_REF: &str = "refs/symphony/admission";
 
 const CLAIM_NEXT_USAGE: &str =
     "usage: git symphony claim-next --concert <id> [--holder <id>] [--remote <name>] [--json]\n";
-const MERGE_TO_TRAIN_USAGE: &str = "usage: git symphony merge-to-train --concert <id> --issue <owner/repo#N|N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]\n";
+const MERGE_TO_TRAIN_USAGE: &str = "\
+usage: git symphony merge-to-train --concert <id> --issue <owner/repo#N|N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]
+  Note: --train-max <n> (or SYMPHONY_TRAIN_MAX) may only tighten, never bypass, the concert's persisted train_limits.max_issues cap.
+";
 const PARK_USAGE: &str = "usage: git symphony park --concert <id> --issue <owner/repo#N|N> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--evidence <file>] [--remote <name>] [--json]\n";
 const UNPARK_USAGE: &str = "usage: git symphony unpark --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n";
 const RECLAIM_USAGE: &str = "usage: git symphony reclaim --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--remote <name>] [--force] [--json]\n";
@@ -292,23 +296,6 @@ fn non_empty_opt(val: Option<String>) -> Option<String> {
     val.filter(|s| !s.is_empty())
 }
 
-fn parse_positive_int(label: &str, raw: &str) -> Result<usize, CmdError> {
-    let valid_shape = !raw.is_empty()
-        && raw.len() <= 9
-        && !raw.starts_with('0')
-        && raw.bytes().all(|b| b.is_ascii_digit());
-    if !valid_shape {
-        return Err(CmdError::usage(format!(
-            "invalid {label}: {raw} (expected positive integer)"
-        )));
-    }
-    raw.parse::<usize>().map_err(|_| {
-        CmdError::usage(format!(
-            "invalid {label}: {raw} (expected positive integer)"
-        ))
-    })
-}
-
 fn default_claim_holder() -> String {
     if let Ok(holder) = env::var("SYMPHONY_HOLDER")
         && !holder.is_empty()
@@ -393,7 +380,7 @@ struct MergeToTrainOpts {
     issue_selector: IssueSelector,
     branch: Option<String>,
     remote: Option<String>,
-    train_max: usize,
+    train_max_override: Option<u64>,
     json_out: bool,
 }
 
@@ -405,10 +392,7 @@ fn parse_merge_to_train_args(
     let mut issue_raw: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut remote: Option<String> = None;
-    let mut train_max_raw = env::var("SYMPHONY_TRAIN_MAX")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| String::from("5"));
+    let mut train_max_cli: Option<String> = None;
     let mut json_out = false;
 
     let mut idx = 0usize;
@@ -431,7 +415,7 @@ fn parse_merge_to_train_args(
                 idx = idx.saturating_add(2);
             }
             "--train-max" => {
-                require_arg_value(args, idx, "--train-max")?.clone_into(&mut train_max_raw);
+                train_max_cli = Some(require_arg_value(args, idx, "--train-max")?.to_owned());
                 idx = idx.saturating_add(2);
             }
             "--json" => {
@@ -455,7 +439,14 @@ fn parse_merge_to_train_args(
     let issue_str = non_empty_opt(issue_raw)
         .ok_or_else(|| CmdError::usage("merge-to-train: --issue is required"))?;
     let concert_id = ConcertId::parse(&concert_str)?;
-    let train_max = parse_positive_int("--train-max", &train_max_raw)?;
+    let train_max_override = match train_max_cli.as_deref() {
+        Some(raw) => Some(parse_positive_train_limit("--train-max", raw)?),
+        None => env::var("SYMPHONY_TRAIN_MAX")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|raw| parse_positive_train_limit("SYMPHONY_TRAIN_MAX", &raw))
+            .transpose()?,
+    };
     let issue_selector = IssueSelector::parse(&issue_str)?;
 
     Ok(Some(MergeToTrainOpts {
@@ -464,7 +455,7 @@ fn parse_merge_to_train_args(
         issue_selector,
         branch: non_empty_opt(branch),
         remote: non_empty_opt(remote),
-        train_max,
+        train_max_override,
         json_out,
     }))
 }
@@ -1330,6 +1321,16 @@ fn locked_merge_to_train(
 
     let train_wt =
         verify_merge_branch_and_train(&rt.git, &loaded.state, &opts.concert_id, &branch)?;
+    let (effective_limits, cumulative_diff) = resolve_and_enforce_train_limits(
+        &rt.git,
+        &loaded.state,
+        opts.train_max_override,
+        &train_wt,
+        &canonical,
+        &branch,
+        &task_wt,
+    )?;
+
     let before_train_sha = rt.git.resolve_commit("HEAD", Some(&train_wt))?;
     let task_tip_sha = rt
         .git
@@ -1363,7 +1364,7 @@ fn locked_merge_to_train(
             branch: branch.clone(),
             merge_sha: Oid::parse(&merge_sha)?,
             claim: active_claim.payload.clone(),
-            train_max: opts.train_max,
+            train_max: usize::try_from(effective_limits.max_issues).unwrap_or(usize::MAX),
             now: rt.clock.now_iso(),
         },
     )?;
@@ -1391,6 +1392,8 @@ fn locked_merge_to_train(
         &canonical,
         &branch,
         &merge_sha,
+        effective_limits,
+        cumulative_diff,
         opts,
         stdout,
     )
@@ -1472,7 +1475,7 @@ fn persist_merge_and_release_claim(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "post-merge frontier delta requires pre-merge and post-merge context"
+    reason = "post-merge frontier delta requires pre-merge, post-merge, and train-limit context"
 )]
 fn emit_post_merge_report(
     git: &GitAdapter,
@@ -1484,6 +1487,8 @@ fn emit_post_merge_report(
     canonical: &IssueId,
     branch: &str,
     merge_sha: &str,
+    effective_limits: TrainLimits,
+    cumulative_diff: Option<TrainDiffSummary>,
     opts: &MergeToTrainOpts,
     stdout: &mut dyn Write,
 ) -> Result<(), CmdError> {
@@ -1522,7 +1527,8 @@ fn emit_post_merge_report(
     let frontier_remaining = after_details.eligible.len();
     let withheld_count = after_details.withheld.len();
     let train_ready_to_depart =
-        boarded_count >= opts.train_max || (frontier_remaining == 0 && remaining_self_claims == 0);
+        train_caps_reached(effective_limits, boarded_count, cumulative_diff)
+            || (frontier_remaining == 0 && remaining_self_claims == 0);
 
     let report = MergeReport {
         concert_id: opts.concert_id.as_str(),
@@ -1539,6 +1545,58 @@ fn emit_post_merge_report(
         train_ready_to_depart,
     };
     render_merge_output(&report, opts.json_out, stdout)
+}
+
+fn resolve_and_enforce_train_limits(
+    git: &GitAdapter,
+    state: &ConcertState,
+    train_max_override: Option<u64>,
+    train_wt: &Path,
+    canonical: &IssueId,
+    branch: &str,
+    task_wt: &str,
+) -> Result<(TrainLimits, Option<TrainDiffSummary>), CmdError> {
+    let effective_limits = state
+        .effective_train_limits()
+        .with_tightened_max_issues(train_max_override)?;
+    // Check issue count first before invoking any git diff subprocesses.
+    if let Err(err) = validate_train_limits(state, effective_limits, None, canonical) {
+        return Err(format_train_limit_error(&err, state, branch, task_wt));
+    }
+
+    if !effective_limits.has_diff_limits() {
+        return Ok((effective_limits, None));
+    }
+
+    let base_ref = if state.active_train.base_ref.is_empty() {
+        state.base_branch.as_str()
+    } else {
+        state.active_train.base_ref.as_str()
+    };
+    let train_raw = git.diff_numstat_z(base_ref, "HEAD", Some(train_wt))?;
+    let cand_ref = format!("refs/heads/{branch}");
+    let cand_raw = git.diff_numstat_z("HEAD", &cand_ref, Some(train_wt))?;
+    let train_entries = parse_numstat_z(&train_raw)?;
+    let cand_entries = parse_numstat_z(&cand_raw)?;
+    let summary = summarize_cumulative_diff(&train_entries, &cand_entries);
+
+    if let Err(err) = validate_train_limits(state, effective_limits, Some(summary), canonical) {
+        return Err(format_train_limit_error(&err, state, branch, task_wt));
+    }
+
+    Ok((effective_limits, Some(summary)))
+}
+
+fn format_train_limit_error(
+    err: &DomainError,
+    state: &ConcertState,
+    branch: &str,
+    task_wt: &str,
+) -> CmdError {
+    CmdError::domain_raw(format!(
+        "{PROGRAM_NAME}: {err}\n  Your claim, branch ({branch}), and worktree ({task_wt}) have been preserved.\n  Recovery: run 'git symphony flip-train --concert {}' to start a new train, then retry merge-to-train.\n",
+        state.concert_id
+    ))
 }
 
 fn validate_merge_preconditions(
@@ -2274,14 +2332,16 @@ fn render_reclaim_output(
 mod tests {
     use std::path::Path;
 
-    use super::{is_inside_managed_root, parse_positive_int};
+    use symphony_core::state::parse_positive_train_limit;
+
+    use super::is_inside_managed_root;
 
     #[test]
-    fn parse_positive_int_rejects_zero_and_leading_zeros() {
-        assert!(parse_positive_int("--train-max", "0").is_err());
-        assert!(parse_positive_int("--train-max", "01").is_err());
-        assert!(parse_positive_int("--train-max", "abc").is_err());
-        assert_eq!(parse_positive_int("--train-max", "5").ok(), Some(5));
+    fn parse_positive_train_limit_rejects_zero_and_leading_zeros() {
+        assert!(parse_positive_train_limit("--train-max", "0").is_err());
+        assert!(parse_positive_train_limit("--train-max", "01").is_err());
+        assert!(parse_positive_train_limit("--train-max", "abc").is_err());
+        assert_eq!(parse_positive_train_limit("--train-max", "5").ok(), Some(5));
     }
 
     #[test]

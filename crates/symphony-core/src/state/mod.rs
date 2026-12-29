@@ -5,6 +5,7 @@
 pub mod concert;
 pub mod conductor;
 pub mod discovery;
+pub mod train_limits;
 pub mod worker;
 
 pub use concert::{
@@ -19,6 +20,10 @@ pub use conductor::{
 pub use discovery::{
     DiscoveryAddInput, DiscoveryAddTransition, DiscoveryFilter, DiscoveryResolveInput,
     DiscoveryResolveTransition, apply_discovery_add, apply_discovery_resolve, filter_discoveries,
+};
+pub use train_limits::{
+    NumstatEntry, TrainDiffSummary, parse_numstat_z, parse_positive_train_limit,
+    summarize_cumulative_diff, train_caps_reached, validate_train_limits,
 };
 pub use worker::{
     ClaimNextInput, ClaimTransition, MergeToTrainInput, MergeToTrainTransition, ParkInput,
