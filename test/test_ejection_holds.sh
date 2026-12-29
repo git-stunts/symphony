@@ -134,6 +134,7 @@ test_issue1_three_node_regression_probe() {
     m1=$("$SYMPHONY_BIN" merge-to-train --concert pr2 --issue x/y#1 --branch "$br_1" --json)
     sha1=$(jq -r '.merge_sha' <<<"$m1")
 
+    "$SYMPHONY_BIN" flip-train --concert pr2 >/dev/null
     c2=$("$SYMPHONY_BIN" claim-next --concert pr2 --holder w1 --json)
     wt_2=$(jq -r '.worktree' <<<"$c2")
     br_2=$(jq -r '.branch' <<<"$c2")
@@ -186,6 +187,7 @@ test_issue1_board_ab_eject_a_blocks_c_while_unrelated_proceeds() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejc1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejc1 --issue example/chain#2 --branch "$brb" >/dev/null
 
     # Eject A cleanly while B is still boarded and C is pending.
@@ -246,6 +248,7 @@ test_issue1_held_downstream_claim_cannot_board_and_survives_resume() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejh1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejh1 --issue example/chain#2 --branch "$brb" >/dev/null
 
     # Worker claims C (#3) and commits work BEFORE A is ejected.
@@ -303,7 +306,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert ejl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert ejl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --max-in-flight-trains 2 >/dev/null
 
     # Board A (#1), hold X (#5) aside temporarily so we can board B (#2) and C (#3).
     local ca wta bra ma shaa
@@ -323,6 +326,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B v1" "implement B"
+    "$SYMPHONY_BIN" flip-train --concert ejl1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejl1 --issue example/join#2 --branch "$brb" >/dev/null
 
     local cc wtc brc
@@ -331,6 +335,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
     wtc=$(jq -r '.worktree' <<<"$cc")
     brc=$(jq -r '.branch' <<<"$cc")
     commit_file_in_wt "$wtc" "c.txt" "C v1" "implement C"
+    "$SYMPHONY_BIN" flip-train --concert ejl1 >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejl1 --issue example/join#3 --branch "$brc" >/dev/null
 
     # Release X (#5) so X is still an independent open prerequisite of join D (#4).
@@ -450,6 +455,7 @@ test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_loc
     wtb=$(jq -r '.worktree' <<<"$cb")
     brb=$(jq -r '.branch' <<<"$cb")
     commit_file_in_wt "$wtb" "b.txt" "B" "B"
+    "$SYMPHONY_BIN" flip-train --concert ejcase >/dev/null
     "$SYMPHONY_BIN" merge-to-train --concert ejcase --issue example/chain#2 --branch "$brb" >/dev/null
 
     local cc wtc brc
@@ -512,6 +518,250 @@ test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_loc
   )
 }
 
+test_issue11_flip_train_refuses_empty_and_emptied_trains() {
+  local tmp repo1 wt1 repo2 wt2 dag plan
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  setup_repo "$repo1"
+  setup_repo "$repo2"
+  write_chain_with_unrelated "$dag" "$plan"
+
+  (
+    cd -- "$repo1"
+    "$SYMPHONY_BIN" init --concert fgempty --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" >/dev/null
+
+    local br_before wt_before state_before st_before epoch_before
+    br_before=$(git branch --list --format='%(refname:short) %(objectname)')
+    wt_before=$(git worktree list --porcelain)
+    state_before=$(git rev-parse refs/symphony/concerts/fgempty/state)
+    st_before=$("$SYMPHONY_BIN" status --concert fgempty --json)
+    epoch_before=$(jq -r '.epoch' <<<"$st_before")
+
+    local rc_empty=0 err_empty=""
+    if err_empty=$("$SYMPHONY_BIN" flip-train --concert fgempty 2>&1 >/dev/null); then
+      rc_empty=0
+    else
+      rc_empty=$?
+    fi
+    local br_after wt_after state_after st_after epoch_after
+    br_after=$(git branch --list --format='%(refname:short) %(objectname)')
+    wt_after=$(git worktree list --porcelain)
+    state_after=$(git rev-parse refs/symphony/concerts/fgempty/state)
+    st_after=$("$SYMPHONY_BIN" status --concert fgempty --json)
+    epoch_after=$(jq -r '.epoch' <<<"$st_after")
+
+    assert_eq "1" "$rc_empty" "flip-train on empty active train must exit 1"
+    assert_contains "$err_empty" "empty" "empty flip-train stderr explains refusal"
+    assert_eq "$br_before" "$br_after" "branches unchanged after empty flip-train"
+    assert_eq "$wt_before" "$wt_after" "worktrees unchanged after empty flip-train"
+    assert_eq "$state_before" "$state_after" "state ref unchanged after empty flip-train"
+    assert_eq "$epoch_before" "$epoch_after" "epoch unchanged after empty flip-train"
+    assert_path_exists "${wt1}/fgempty/train-b" "false" "train-b worktree not created"
+
+    # Board #1 then eject #1 -> active train becomes empty again -> flip-train must refuse.
+    local c1 wt_c1 br_c1 m1 sha1
+    c1=$("$SYMPHONY_BIN" claim-next --concert fgempty --holder w1 --json)
+    wt_c1=$(jq -r '.worktree' <<<"$c1")
+    br_c1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt_c1" "a.txt" "A" "implement A"
+    m1=$("$SYMPHONY_BIN" merge-to-train --concert fgempty --issue example/chain#1 --branch "$br_c1" --json)
+    sha1=$(jq -r '.merge_sha' <<<"$m1")
+    "$SYMPHONY_BIN" eject --concert fgempty --train a --issue example/chain#1 --merge-sha "$sha1" --reason "eject A" >/dev/null
+
+    local state_ej state_ej_after
+    state_ej=$(git rev-parse refs/symphony/concerts/fgempty/state)
+    local rc_ej=0
+    if "$SYMPHONY_BIN" flip-train --concert fgempty >/dev/null 2>&1; then
+      rc_ej=0
+    else
+      rc_ej=$?
+    fi
+    state_ej_after=$(git rev-parse refs/symphony/concerts/fgempty/state)
+    assert_eq "1" "$rc_ej" "flip-train after ejecting all boarded issues must exit 1"
+    assert_eq "$state_ej" "$state_ej_after" "state ref unchanged after emptied-train refusal"
+    assert_ref_exists "refs/heads/train/fgempty/b" "false" "train b branch not created"
+  )
+
+  # Adopted train with --boarded issue is non-empty -> flip-train succeeds.
+  (
+    cd -- "$repo2"
+    git checkout -q -b train/fgad/a
+    commit_file_in_wt "$repo2" "ad.txt" "adopted" "adopted commit"
+    git checkout -q main
+    "$SYMPHONY_BIN" init --concert fgad --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --adopt-train train/fgad/a --boarded example/chain#1 >/dev/null
+
+    local flip_ad
+    flip_ad=$("$SYMPHONY_BIN" flip-train --concert fgad --json)
+    assert_jq_eq "$flip_ad" '.active_train.slug' "b" "adopted train with --boarded flips cleanly"
+  )
+}
+
+test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_eject() {
+  local tmp repo1 wt1 repo2 wt2 repo3 wt3 dag plan dag_upper plan_upper
+  tmp=$(make_temp_dir)
+  repo1="${tmp}/repo1"
+  wt1="${tmp}/wt1"
+  repo2="${tmp}/repo2"
+  wt2="${tmp}/wt2"
+  repo3="${tmp}/repo3"
+  wt3="${tmp}/wt3"
+  dag="${tmp}/dag.json"
+  plan="${tmp}/plan.jsonl"
+  dag_upper="${tmp}/dag-upper.json"
+  plan_upper="${tmp}/plan-upper.jsonl"
+  setup_repo "$repo1"
+  setup_repo "$repo2"
+  setup_repo "$repo3"
+  write_chain_with_unrelated "$dag" "$plan"
+  sed 's/example\/chain/EXAMPLE\/CHAIN/g' "$dag" >"$dag_upper"
+  sed 's/example\/chain/EXAMPLE\/CHAIN/g' "$plan" >"$plan_upper"
+
+  # 1. Held boarded task refuses flip-train (even across DAG case change); reconcile unblocks flip-train.
+  (
+    cd -- "$repo1"
+    "$SYMPHONY_BIN" init --concert fgheld --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --max-in-flight-trains 2 >/dev/null
+    local ca wta bra ma shaa cu wtu bru cb wtb brb
+    ca=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w1 --json)
+    wta=$(jq -r '.worktree' <<<"$ca")
+    bra=$(jq -r '.branch' <<<"$ca")
+    commit_file_in_wt "$wta" "a.txt" "A" "A"
+    ma=$("$SYMPHONY_BIN" merge-to-train --concert fgheld --issue example/chain#1 --branch "$bra" --json)
+    shaa=$(jq -r '.merge_sha' <<<"$ma")
+
+    "$SYMPHONY_BIN" flip-train --concert fgheld >/dev/null
+
+    cu=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w2 --json)
+    wtu=$(jq -r '.worktree' <<<"$cu")
+    bru=$(jq -r '.branch' <<<"$cu")
+    commit_file_in_wt "$wtu" "u.txt" "U" "U"
+    "$SYMPHONY_BIN" merge-to-train --concert fgheld --issue example/chain#9 --branch "$bru" >/dev/null
+
+    cb=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w1 --json)
+    wtb=$(jq -r '.worktree' <<<"$cb")
+    brb=$(jq -r '.branch' <<<"$cb")
+    commit_file_in_wt "$wtb" "b.txt" "B" "B"
+    "$SYMPHONY_BIN" merge-to-train --concert fgheld --issue example/chain#2 --branch "$brb" >/dev/null
+
+    "$SYMPHONY_BIN" eject --concert fgheld --train a --issue example/chain#1 --merge-sha "$shaa" --reason "A bad" >/dev/null
+
+    local br_before wt_before state_before st_before epoch_before
+    br_before=$(git branch --list --format='%(refname:short) %(objectname)')
+    wt_before=$(git worktree list --porcelain)
+    state_before=$(git rev-parse refs/symphony/concerts/fgheld/state)
+    st_before=$("$SYMPHONY_BIN" status --concert fgheld --json)
+    epoch_before=$(jq -r '.epoch' <<<"$st_before")
+
+    local rc_held=0 err_held=""
+    if err_held=$("$SYMPHONY_BIN" flip-train --concert fgheld 2>&1 >/dev/null); then
+      rc_held=0
+    else
+      rc_held=$?
+    fi
+    local br_after wt_after state_after st_after epoch_after
+    br_after=$(git branch --list --format='%(refname:short) %(objectname)')
+    wt_after=$(git worktree list --porcelain)
+    state_after=$(git rev-parse refs/symphony/concerts/fgheld/state)
+    st_after=$("$SYMPHONY_BIN" status --concert fgheld --json)
+    epoch_after=$(jq -r '.epoch' <<<"$st_after")
+
+    assert_eq "1" "$rc_held" "flip-train with held boarded task must exit 1"
+    assert_contains "$err_held" "example/chain#2" "error names held boarded issue"
+    assert_eq "$br_before" "$br_after" "branches unchanged after held refusal"
+    assert_eq "$wt_before" "$wt_after" "worktrees unchanged after held refusal"
+    assert_eq "$state_before" "$state_after" "state ref unchanged after held refusal"
+    assert_eq "$epoch_before" "$epoch_after" "epoch unchanged after held refusal"
+
+    # Refresh DAG with uppercase casing, restore A, reconcile B -> flip-train succeeds.
+    "$SYMPHONY_BIN" refresh-dag --concert fgheld --dag-file "$dag_upper" --plan-file "$plan_upper" >/dev/null
+    "$SYMPHONY_BIN" unpark --concert fgheld --issue "EXAMPLE/CHAIN#1" >/dev/null
+    local ca2 wta2 bra2
+    ca2=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w1 --json)
+    wta2=$(jq -r '.worktree' <<<"$ca2")
+    bra2=$(jq -r '.branch' <<<"$ca2")
+    commit_file_in_wt "$wta2" "a2.txt" "A fixed" "fix A"
+    "$SYMPHONY_BIN" merge-to-train --concert fgheld --issue "EXAMPLE/CHAIN#1" --branch "$bra2" >/dev/null
+
+    local rc_pre_rec=0
+    if "$SYMPHONY_BIN" flip-train --concert fgheld >/dev/null 2>&1; then
+      rc_pre_rec=0
+    else
+      rc_pre_rec=$?
+    fi
+    assert_eq "1" "$rc_pre_rec" "flip-train still refused before reconcile"
+
+    "$SYMPHONY_BIN" reconcile --concert fgheld --issue "EXAMPLE/CHAIN#2" --reason "B verified" >/dev/null
+    local flip_ok
+    flip_ok=$("$SYMPHONY_BIN" flip-train --concert fgheld --json)
+    assert_jq_eq "$flip_ok" '.active_train.slug' "c" "flip-train succeeds after reconcile"
+  )
+
+  # 2. Ejecting held descendant on a non-empty train allows flip-train.
+  (
+    cd -- "$repo2"
+    "$SYMPHONY_BIN" init --concert fgejdesc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --max-in-flight-trains 2 >/dev/null
+    local ca wta bra ma shaa cu wtu bru cb wtb brb mb shab
+    ca=$("$SYMPHONY_BIN" claim-next --concert fgejdesc --holder w1 --json)
+    wta=$(jq -r '.worktree' <<<"$ca")
+    bra=$(jq -r '.branch' <<<"$ca")
+    commit_file_in_wt "$wta" "a.txt" "A" "A"
+    ma=$("$SYMPHONY_BIN" merge-to-train --concert fgejdesc --issue example/chain#1 --branch "$bra" --json)
+    shaa=$(jq -r '.merge_sha' <<<"$ma")
+
+    "$SYMPHONY_BIN" flip-train --concert fgejdesc >/dev/null
+
+    cu=$("$SYMPHONY_BIN" claim-next --concert fgejdesc --holder w2 --json)
+    wtu=$(jq -r '.worktree' <<<"$cu")
+    bru=$(jq -r '.branch' <<<"$cu")
+    commit_file_in_wt "$wtu" "u.txt" "U" "U"
+    "$SYMPHONY_BIN" merge-to-train --concert fgejdesc --issue example/chain#9 --branch "$bru" >/dev/null
+
+    cb=$("$SYMPHONY_BIN" claim-next --concert fgejdesc --holder w1 --json)
+    wtb=$(jq -r '.worktree' <<<"$cb")
+    brb=$(jq -r '.branch' <<<"$cb")
+    commit_file_in_wt "$wtb" "b.txt" "B" "B"
+    mb=$("$SYMPHONY_BIN" merge-to-train --concert fgejdesc --issue example/chain#2 --branch "$brb" --json)
+    shab=$(jq -r '.merge_sha' <<<"$mb")
+
+    "$SYMPHONY_BIN" eject --concert fgejdesc --train a --issue example/chain#1 --merge-sha "$shaa" --reason "A bad" >/dev/null
+    "$SYMPHONY_BIN" eject --concert fgejdesc --train b --issue example/chain#2 --merge-sha "$shab" --reason "drop B" >/dev/null
+
+    local flip_ej
+    flip_ej=$("$SYMPHONY_BIN" flip-train --concert fgejdesc --json)
+    assert_jq_eq "$flip_ej" '.active_train.slug' "c" "flip-train succeeds after ejecting held descendant"
+  )
+
+  # 3. Hold on claimed-but-unboarded task does not block departure when boarded tasks are clean.
+  (
+    cd -- "$repo3"
+    "$SYMPHONY_BIN" init --concert fgclm --dag-file "$dag" --plan-file "$plan" --worktrees "$wt3" >/dev/null
+    local ca wta bra ma shaa cu wtu bru
+    ca=$("$SYMPHONY_BIN" claim-next --concert fgclm --holder w1 --json)
+    wta=$(jq -r '.worktree' <<<"$ca")
+    bra=$(jq -r '.branch' <<<"$ca")
+    commit_file_in_wt "$wta" "a.txt" "A" "A"
+    ma=$("$SYMPHONY_BIN" merge-to-train --concert fgclm --issue example/chain#1 --branch "$bra" --json)
+    shaa=$(jq -r '.merge_sha' <<<"$ma")
+
+    cu=$("$SYMPHONY_BIN" claim-next --concert fgclm --holder w2 --json)
+    wtu=$(jq -r '.worktree' <<<"$cu")
+    bru=$(jq -r '.branch' <<<"$cu")
+    commit_file_in_wt "$wtu" "u.txt" "U" "U"
+    "$SYMPHONY_BIN" merge-to-train --concert fgclm --issue example/chain#9 --branch "$bru" >/dev/null
+
+    "$SYMPHONY_BIN" claim-next --concert fgclm --holder w3 >/dev/null
+    "$SYMPHONY_BIN" eject --concert fgclm --train a --issue example/chain#1 --merge-sha "$shaa" --reason "A bad" >/dev/null
+
+    local flip_clm
+    flip_clm=$("$SYMPHONY_BIN" flip-train --concert fgclm --json)
+    assert_jq_eq "$flip_clm" '.active_train.slug' "b" "claimed-only hold does not block flip-train"
+  )
+}
+
 if [[ ${1-} == "--run" && -n ${2-} ]]; then
   "$2"
   exit 0
@@ -522,5 +772,7 @@ run_test test_issue1_board_ab_eject_a_blocks_c_while_unrelated_proceeds
 run_test test_issue1_held_downstream_claim_cannot_board_and_survives_resume
 run_test test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims
 run_test test_issue1_case_changed_refresh_keeps_hold_and_foreign_claim_not_written_as_local_hold
+run_test test_issue11_flip_train_refuses_empty_and_emptied_trains
+run_test test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_eject
 
 finish_suite "test_ejection_holds.sh"

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use crate::error::{CoreError, DomainError};
 use crate::graph::{
     FrontierContext, FrontierEntry, check_prereqs_satisfied, compute_frontier_details,
+    find_wave_boundary_blockers,
 };
 use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::normalize_issue_key;
@@ -13,6 +14,7 @@ use crate::model::{
     DiscoveryStatus, DiscoveryTicket, EjectionHoldStatus, IssueId, Oid, ParkedTask,
     TrainIssueRecord,
 };
+use crate::state::train_limits::{train_caps_reached, validate_train_limits};
 
 /// Input for planning the next claim (`claim-next`).
 #[derive(Debug, Clone)]
@@ -51,6 +53,20 @@ pub struct MergeToTrainInput {
     pub train_max: usize,
     /// Deterministic UTC ISO-8601 timestamp.
     pub now: String,
+}
+
+/// Evidence that a concert's configured `verify_cmd` succeeded against a clean task worktree
+/// at an exact branch tip OID before acquiring `git-locks` for `merge-to-train`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedTipEvidence {
+    /// Canonical issue verified.
+    pub issue: IssueId,
+    /// Task branch verified.
+    pub branch: String,
+    /// Exact full commit OID verified against `verify_cmd`.
+    pub tip_sha: Oid,
+    /// Exact `verify_cmd` string executed.
+    pub verify_cmd: String,
 }
 
 /// Output of [`apply_merge_to_train`].
@@ -233,16 +249,68 @@ pub fn plan_claim_next(
     })
 }
 
+/// Validates under lock that the current task branch tip still matches the pre-boarding
+/// `verify_cmd` evidence when the concert configures `state.verify_cmd`.
+///
+/// # Errors
+///
+/// Returns [`DomainError::VerifyTipMismatch`] if `state.verify_cmd` is configured and either
+/// verification evidence is missing, the command/issue/branch changed, or `current_tip_sha`
+/// differs from the verified tip SHA.
+pub fn validate_verified_tip(
+    state: &ConcertState,
+    issue: &IssueId,
+    branch: &str,
+    current_tip_sha: &Oid,
+    evidence: Option<&VerifiedTipEvidence>,
+) -> Result<(), DomainError> {
+    let Some(expected_cmd) = state.verify_cmd.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let Some(ev) = evidence else {
+        return Err(DomainError::VerifyTipMismatch {
+            issue: issue.as_str().to_owned(),
+            branch: branch.to_owned(),
+            detail: String::from(
+                "pre-boarding verify_cmd was not executed before acquiring merge lock",
+            ),
+        });
+    };
+    if ev.verify_cmd != expected_cmd || ev.issue != *issue || ev.branch != branch {
+        return Err(DomainError::VerifyTipMismatch {
+            issue: issue.as_str().to_owned(),
+            branch: branch.to_owned(),
+            detail: String::from(
+                "pre-boarding verification target no longer matches locked concert state",
+            ),
+        });
+    }
+    if ev.tip_sha != *current_tip_sha {
+        return Err(DomainError::VerifyTipMismatch {
+            issue: issue.as_str().to_owned(),
+            branch: branch.to_owned(),
+            detail: format!(
+                "task branch tip moved after verify_cmd (verified {}, current {})",
+                ev.tip_sha.as_str(),
+                current_tip_sha.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Validates domain preconditions before mutating the active train during `merge-to-train`:
 ///
 /// 1. The claim belongs to `target_concert`.
 /// 2. The issue carries no active ejection hold (matched case-insensitively).
 /// 3. All direct and transitive prerequisites are satisfied and hold-free.
+/// 4. No direct or transitive prerequisite is currently boarded on `state.active_train`
+///    (anti-chain wave-boundary invariant).
 ///
 /// # Errors
 ///
-/// Returns [`DomainError::ClaimConcertMismatch`], [`DomainError::EjectionHoldActive`], or
-/// [`DomainError::PrerequisitesUnsatisfied`].
+/// Returns [`DomainError::ClaimConcertMismatch`], [`DomainError::EjectionHoldActive`],
+/// [`DomainError::PrerequisitesUnsatisfied`], or [`DomainError::WaveBoundary`].
 pub fn validate_board_preconditions(
     dag_container: &DagContainer,
     state: &ConcertState,
@@ -282,6 +350,20 @@ pub fn validate_board_preconditions(
         });
     }
 
+    let active_slug = state.active_train.slug.as_str();
+    let active_issues = state
+        .train_issues
+        .get(active_slug)
+        .map_or(&[][..], Vec::as_slice);
+    let blocking_boarded_issues =
+        find_wave_boundary_blockers(dag_container, active_issues, canonical_issue.as_str());
+    if !blocking_boarded_issues.is_empty() {
+        return Err(DomainError::WaveBoundary {
+            active_train: state.active_train.branch.clone(),
+            blocking_boarded_issues,
+        });
+    }
+
     Ok(())
 }
 
@@ -304,6 +386,12 @@ pub fn apply_merge_to_train(
         &state.concert_id,
         &input.issue,
     )?;
+
+    let override_max = u64::try_from(input.train_max).unwrap_or(u64::MAX);
+    let effective_limits = state
+        .effective_train_limits()
+        .with_tightened_max_issues(Some(override_max))?;
+    validate_train_limits(state, effective_limits, None, &input.issue)?;
 
     let before_details = compute_frontier_details(
         dag_container,
@@ -371,7 +459,7 @@ pub fn apply_merge_to_train(
 
     let frontier_remaining = after_details.eligible.len();
     let withheld_count = after_details.withheld.len();
-    let train_ready_to_depart = train_issue_count >= input.train_max
+    let train_ready_to_depart = train_caps_reached(effective_limits, train_issue_count, None)
         || (frontier_remaining == 0 && remaining_self_claims == 0);
 
     Ok(MergeToTrainTransition {

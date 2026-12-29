@@ -3,7 +3,7 @@ title: git-symphony
 summary: Reference and quick-start guide for running git-locks-guarded rolling-frontier merge trains over Taskalisk issue-dag/2 DAGs.
 type: reference
 created: 2026-12-28T00:00:00-08:00
-updated: 2026-12-28T07:40:00-08:00
+updated: 2026-12-29T11:35:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -12,25 +12,27 @@ authors:
 
 # git-symphony
 
-`git-symphony` orchestrates rolling-frontier merge trains over Taskalisk `issue-dag/2` DAGs using commit-backed Git refs guarded by [`git-locks`](https://github.com/git-stunts/locks). Multiple parallel workers claim unlocked frontier tasks, merge verified branches onto a stacked train branch, and immediately unlock downstream tasks without touching `main` or double-claiming across concurrent concerts or clones.
+`git-symphony` orchestrates rolling-frontier merge trains over Taskalisk `issue-dag/2` DAGs using commit-backed Git refs guarded by [`git-locks`](https://github.com/git-stunts/locks). Multiple parallel workers claim unlocked frontier tasks, board verified branches onto a wave-bounded train with hard size caps, and require commit-SHA-bound review attestations and ancestry checks before landing trains onto `main`.
 
 ## Prerequisites
 
-Install the tools in Table 1 before running `git-symphony` on a repository. Missing required tools fail closed with exit status `2`.
+Install the tools in Table 1 before building or running `git-symphony` on a repository. Missing required runtime tools fail closed with exit status `2`.
 
 | Tool | Requirement | Notes |
 | --- | --- | --- |
-| Git | `>= 2.31` | Used for worktree management and atomic `git update-ref` compare-and-swap (CAS) mutations. |
+| Git | `>= 2.31` | Used for worktree management, ancestry checks, and atomic `git update-ref` compare-and-swap (CAS) mutations. |
 | [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` | Serializes mutating operations via `GIT_LOCKS_STORE=self`; `git-symphony` fails closed with exit `2` if absent. |
-| `taskalisk` | Required for `--roadmap` | Compiles live GitHub issues into `dag.json`; optional when passing `--dag-file`. |
+| `taskalisk` | Required for `--roadmap` | Compiles live GitHub issues into `dag.json`; optional when passing `--dag-file` with `--plan-file`. |
+| `gh` (GitHub CLI) | Required for `check-gate --pr` | Queries live PR CI status, review threads, and review decisions via `gh api graphql`; optional when passing `--pr-gate-json <file>` or running local-only gates. |
+| Rust toolchain | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml) | Required at build time for `make install` (`cargo build --release --offline --locked --bin git-symphony`). |
 
-_Table 1. Runtime prerequisites for `git-symphony`. Every dependency is checked up front so missing tools fail closed before mutating refs or worktrees._
+_Table 1. Runtime and build prerequisites for `git-symphony`. Missing required tools fail closed with exit `2` before mutating refs or worktrees._
 
-Once these tools are on `PATH`, you can build and install the Rust CLI locally with `make install` (requires a Rust toolchain pinned by `rust-toolchain.toml`).
+Once these tools are available on `PATH`, compile and install the Rust binary locally.
 
 ## Install
 
-Build and install the compiled `git-symphony` binary (and `symphony` symlink) into `~/.local/bin` with the runnable commands in Listing 1. Pass `PREFIX=/your/prefix` to target a different directory.
+`git-symphony` ships as a compiled Rust binary built from this workspace. Run the runnable commands in Listing 1 from the repository root to build the release binary (`cargo build --release --offline --locked --bin git-symphony`), install `git-symphony` and its `symphony` symlink into `~/.local/bin`, and verify Git subcommand discovery. Pass `PREFIX=/your/prefix` to target a different install directory.
 
 ```bash
 make install
@@ -38,13 +40,13 @@ export PATH="$HOME/.local/bin:$PATH"
 git symphony --version
 ```
 
-_Listing 1. Runnable local installation and version check. Running `git symphony --version` confirms that Git discovers `git-symphony` on `PATH`._
+_Listing 1. Runnable local Rust binary installation and version check. Running `git symphony --version` confirms that Git discovers `git-symphony` on `PATH`._
 
-Verify that `git symphony --version` exits `0` before initializing a concert.
+Verify that `git symphony --version` exits `0` before initializing a concert. Run `make uninstall` (with the matching `PREFIX` if customized) to remove the installed binary and symlink.
 
 ### Install the agent skill
 
-Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) so AI agents follow the separated Worker, Train Conductor, and DAG Dispatcher protocols. Copy or link the file into your agent skills directory (for example, `~/.agents/skills/symphony/SKILL.md` when managed with `sync-agents`).
+Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) so AI agents follow the separated Worker, Train Conductor, and DAG Dispatcher protocols, including mandatory Baker Street review attestation, release-gate verification, and anti-weakening rules. Copy or link the file into your agent skills directory (for example, `~/.agents/skills/symphony/SKILL.md`, then run `sync-agents` when managed through an agent hub).
 
 ## Architecture
 
@@ -53,40 +55,45 @@ Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKIL
 ```mermaid
 flowchart LR
     W["Workers (Execution)"] -->|"claim-next / merge-to-train / park"| L["git-locks (GIT_LOCKS_STORE=self)"]
-    C["Train Conductor (Release)"] -->|"flip-train / mark-landed / eject / reconcile"| L
+    C["Train Conductor (Release)"] -->|"flip-train / record-review / mark-landed / eject / reconcile"| L
     D["DAG Dispatcher (Control)"] -->|"discoveries / refresh-dag / unpark"| L
     L -->|"atomic CAS git update-ref"| CL["refs/symphony/claims/<owner>/<repo>/<N>"]
     L -->|"atomic CAS git update-ref"| CS["refs/symphony/concerts/<id>/{dag,state,discoveries}"]
 ```
 
-_Figure 1. Plane separation and ref storage in `git-symphony`. All three roles serialize mutations through `git-locks` and commit-backed CAS updates._
+_Figure 1. Plane separation and ref storage in `git-symphony`. All mutating subcommands serialize through `git-locks` and commit-backed CAS updates, while read-only gates such as `check-gate`, `status`, and `frontier` inspect the refs without taking write locks._
 
-Table 2 maps each storage layer to the concurrency invariant it enforces.
+Table 2 maps each storage layer to the concurrency and audit invariant it enforces.
 
 | Layer | Ref or branch pattern | Invariant enforced |
 | --- | --- | --- |
 | Repo-wide qualified claims | `refs/symphony/claims/q/<enc_owner>/<enc_repo>/<issue_num>` (with upgrade support for legacy `refs/symphony/claims/<issue_num>`) and shared remote `refs/symphony/admission` | Prevents concurrent concerts and separate clones from double-claiming a qualified issue or violating shared holds/meters across issues; repository names are Git-ref-safe encoded (`_` → `_5f`, `.` → `_2e`) and kept outside the legacy numeric namespace. |
-| Concert state | `refs/symphony/concerts/<concert_id>/{dag,state,discoveries}` | Isolates independent concerts and persists `execution_repo`, `sem_capacities`, `ejection_holds`, and Taskalisk admission metadata across `resume` and `sync`. |
+| Concert state | `refs/symphony/concerts/<concert_id>/{dag,state,discoveries}` | Isolates independent concerts and persists `execution_repo`, `sem_capacities`, `train_limits`, `verify_cmd`, `review_policy`, `train_reviews`, `ejection_holds`, and Taskalisk admission metadata across `resume` and `sync`. |
 | Concert branches and worktrees | `train/<concert_id>/<slug>`, `symphony/<concert_id>/<owner>/<repo>/issue-<num>`, `<wt>/<concert_id>/<owner>--<repo>--issue-<num>` | Keeps train and task branches and worktrees collision-free across concurrent concerts and multi-repository DAGs. |
-| Audit trail | Commit-backed `payload.json` blobs | Preserves `git log` history for every state transition and transports cleanly with standard `git push` and `git fetch`. |
+| Audit trail | Commit-backed `payload.json` blobs | Preserves `git log` history for every state transition and review attestation and transports cleanly with standard `git push` and `git fetch`. |
 
-_Table 2. Git ref and branch isolation guarantees. Qualified claim keys, execution scope enforcement, and stored resource reservations keep concurrent workers isolated without external databases._
+_Table 2. Git ref and branch isolation guarantees. Qualified claim keys, execution scope enforcement, persisted train policies, and stored resource reservations keep concurrent workers isolated without external databases._
 
 Keeping all coordination state in Git refs avoids external databases and allows full recovery after restarts.
 
-### Execution scope, admission evidence, and ejection holds
+### Admission and safety invariants
 
-Five admission and ledger invariants govern every `claim-next`, `merge-to-train`, and `eject` transition so workers never execute foreign tasks, violate Taskalisk resource limits, record no-op merges, revert the wrong task, or board work built on ejected prerequisites.
+Ten admission, boarding, and release invariants govern every concert lifecycle transition so workers never execute foreign tasks, violate Taskalisk resource limits, mix dependent waves onto one train, exceed diff or issue caps, board unverified commits, stack unbounded unlanded trains, record no-op merges, revert the wrong task, or mark unreviewed or unmerged trains landed.
 
 | Invariant | Enforcement rule | Required inputs |
 | --- | --- | --- |
 | Single-repository execution scope | `init` and `refresh-dag` bind the concert to one `execution_repo` (from `--repo`, `dag.source.repository`, or a single inferred repository); foreign-repository nodes remain valid graph prerequisites but never enter the local claimable frontier, and multi-repo DAGs with no declared scope fail closed. Ambiguous bare numeric `--issue` selectors fail closed before mutation; pass `owner/repo#N`. | `--repo <owner/repo>` when a saved DAG spans multiple repositories without `source.repository`. |
 | Taskalisk dispatch holds and resource admission | Live `init` and `refresh-dag` ingest `taskalisk.frontier_node`, `taskalisk.node`, `taskalisk.batch`, and `taskalisk.lifecycle_finding` from `taskalisk plan` NDJSON; `claim-next` withholds tasks with `status: blocked` or `withhold_dispatch: true`, enforces exact and subtree-prefix `.holds` conflicts (global for `host/*`, repo-local otherwise) and `.meters` capacities (defaulting unknown semaphores to `1`), and re-evaluates dynamically whenever claims are released. | Automatic on live `--roadmap`; for saved `--dag-file`, pass `--plan-file <plan.jsonl\|receipt.jsonl>` (and repeatable `--sem-capacity <name>=<n>`), or explicitly opt out with `--allow-unadmitted-dag`. |
+| Anti-chain wave-boundary boarding | Each train holds a single anti-chain wave: `merge-to-train` refuses with exit `1` (`reason: "wave_boundary"`, `train_ready_to_depart: true`, `claim_preserved: true`, and `blocking_boarded_issues` in JSON output) whenever any direct or transitive prerequisite is already boarded on `active_train`, preserving the claim, branch, and worktree. | Run `git symphony flip-train --concert <id>` to depart the current wave and open the next stacked train, then retry `merge-to-train`. |
+| Hard train boarding caps | `init` persists hard boarding limits in `state.train_limits` (`--train-max-issues <n>`, default `5`; optional `--train-max-files <n>` and `--train-max-lines <n>` measured cumulatively relative to `active_train.base_ref`). `merge-to-train` refuses with exit `1` before mutating the train when boarding would exceed any cap, preserving the claim, branch, and worktree; `--train-max <n>` (or `SYMPHONY_TRAIN_MAX`) may only tighten, never bypass, `train_limits.max_issues`. | Configure caps at `init` with `--train-max-issues`, `--train-max-files`, and `--train-max-lines`; run `flip-train` once a cap is reached (`train_ready_to_depart: true`). |
+| Pre-boarding verification gate | When `init --verify-cmd <cmd>` is configured, `merge-to-train` runs `bash -c <cmd>` inside the clean task worktree outside `git-locks` (setting `SYMPHONY_CONCERT_ID`, `SYMPHONY_ISSUE`, `SYMPHONY_BRANCH`, `SYMPHONY_TASK_TIP_SHA`, and `SYMPHONY_TASK_WORKTREE`), requires the worktree to stay clean after running, and re-verifies the branch tip SHA and worktree cleanliness under `git-locks` to defeat TOCTOU drift. Any failure exits `1` without mutating the train or dropping the claim. | Pass `--verify-cmd <cmd>` at `init` and keep the task worktree clean before boarding. |
+| In-flight train backpressure and departure guards | `flip-train` refuses with exit `1` when the active train has zero boarded issues, carries active `ejection_holds` on any boarded issue, or when `in_flight_trains` has reached `train_limits.max_in_flight_trains` (default `1`). | Board at least one issue, clear any active ejection holds via `reconcile`, and land an in-flight train (or configure `--max-in-flight-trains <n>` at `init`) before flipping. |
+| Commit-SHA-bound review gate and ancestry-verified landing | `record-review` appends a commit-SHA-bound verdict (`READY`, `CHANGES_REQUIRED`, `INVESTIGATION_REQUIRED`, or `BLOCKED`) only when `--sha` matches the live train branch HEAD; any subsequent commit invalidates prior attestations. `check-gate` evaluates all release gates deterministically (non-empty train, zero ejection holds, current `READY` reviews for the concert's persisted `review_policy` plus any additional `--require-reviewer` flags, and optional PR CI/thread/decision/admin-bypass checks). `mark-landed` verifies Git commit ancestry of every non-ejected boarded merge against `--base-ref` (defaulting to `base_branch` or its remote ref) and enforces `state.review_policy` (defaulting fail-closed to `baker-street`). | Record fresh reviews with `record-review`, verify with `check-gate`, and run `mark-landed` after merging to the base branch; customize required reviewers at `init` with repeatable `--require-review <reviewer>` or opt out only at `init` via `--no-review-gate`. |
 | Ejection holds and transitive satisfaction | `eject` records durable `ejection_holds` for all impacted merged and concert-owned claimed descendants, blocking downstream unlocks through stale boarded intermediates and refusing `merge-to-train` on held claims while preserving their branch and worktree across `resume`. | Once prerequisites are restored, run `git symphony reconcile --concert <id> --issue <owner/repo#N>` for impacted merged tasks that remained on the train; if a task was itself ejected via `git revert -m 1`, explicitly restore its reverted patch (for example by reverting the eject revert commit or reapplying commits on a fresh branch) and verify the files before re-boarding. |
 | Non-empty boarding verification | `merge-to-train` refuses no-op merges (equal tips or task branches that are already ancestors of the train tip) before invoking `git merge`, preserving the train, refs, claim, branch, and any uncommitted edits in the task worktree; after merging, it verifies the new commit has exact parents `(prior train HEAD, task branch tip)`. | Commit real changes on the claimed task branch before calling `merge-to-train`. |
 | Verified ejection identity | Under the concert lock and before running `git revert -m 1`, `eject` resolves `--merge-sha` to a full commit ID and verifies that `(concert, train, canonical issue, merge commit)` identify exactly one current boarding entry with a recorded `merge_sha` on that train, rejecting swapped task/SHA pairs, inherited merges from other trains, stale SHAs after reboarding, duplicate ejects, and adopted entries without a recorded `merge_sha`. | Supply the exact `--train` slug, `--issue`, and recorded `--merge-sha` from `train_issues[slug]`; when adopting a pre-boarded train that may need coordinated ejection, pass `--boarded "<issue>=<merge_sha>"`. |
 
-_Table 3. Admission and safety invariants enforced by `git-symphony`. Missing admission evidence or ambiguous selectors fail closed before creating claims or mutating branches._
+_Table 3. Admission, boarding, and release safety invariants enforced by `git-symphony`. Missing admission evidence, wave collisions, exceeded caps, failed verification, stale reviews, or ambiguous selectors fail closed before mutating branches or state._
 
 Pass `--plan-file` alongside `--dag-file` whenever initializing from saved Taskalisk artifacts because `taskalisk.dag` (`dag.json`) alone omits `.holds`, `.meters`, and `taskalisk.lifecycle_finding` dispatch holds.
 
@@ -100,29 +107,38 @@ DAG_FILE="${DAG_FILE:?set DAG_FILE to a compiled dag.json path}"
 PLAN_FILE="${PLAN_FILE:?set PLAN_FILE to the matching taskalisk plan NDJSON or receipt path}"
 WT_DIR="${WT_DIR:?set WT_DIR to a writable worktree parent directory}"
 
-git symphony init --concert "$CONCERT_ID" --dag-file "$DAG_FILE" --plan-file "$PLAN_FILE" --worktrees "$WT_DIR"
+git symphony init --concert "$CONCERT_ID" --dag-file "$DAG_FILE" --plan-file "$PLAN_FILE" \
+  --worktrees "$WT_DIR" --train-max-issues 5 --train-max-files 40 --train-max-lines 1500 \
+  --max-in-flight-trains 1 --verify-cmd "make lint" --require-review baker-street
 git symphony frontier --concert "$CONCERT_ID"
 git symphony claim-next --concert "$CONCERT_ID" --holder worker-1 --json
 ```
 
-_Listing 2. Illustrative concert initialization and task claim from saved Taskalisk outputs. Passing `--plan-file` supplies `.holds`, `.meters`, and dispatch-hold admission metadata verified against `dag.json`'s `artifact_hash`._
+_Listing 2. Illustrative concert initialization and task claim with train size caps, in-flight backpressure, pre-boarding verification, and review policy. Passing `--plan-file` supplies `.holds`, `.meters`, and dispatch-hold admission metadata verified against `dag.json`'s `artifact_hash`._
 
-After committing verified work inside the returned task worktree, board the branch onto the active train and advance the train lifecycle as shown in the illustrative commands in Listing 3.
+After committing verified work inside the returned task worktree, board the branch onto the active train, flip the departing train, record a fresh commit-SHA-bound Baker Street review, verify the release gate, merge the PR to `main`, and record landing as shown in the illustrative commands in Listing 3.
 
 ```bash
 CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"
 ISSUE_ID="${ISSUE_ID:?set ISSUE_ID to owner/repo#N}"
 TASK_BRANCH="${TASK_BRANCH:?set TASK_BRANCH to the branch returned by claim-next}"
+PR_NUM="${PR_NUM:?set PR_NUM to the departing train pull request number}"
+EVIDENCE_REF="${EVIDENCE_REF:?set EVIDENCE_REF to the Baker Street review receipt or URL}"
 
 git symphony merge-to-train --concert "$CONCERT_ID" --issue "$ISSUE_ID" --branch "$TASK_BRANCH" --json
 git symphony flip-train --concert "$CONCERT_ID" --json
-git symphony mark-landed --concert "$CONCERT_ID" --train a --json
+TRAIN_HEAD_SHA="$(git rev-parse "refs/heads/train/${CONCERT_ID}/a")"
+git symphony record-review --concert "$CONCERT_ID" --train a --reviewer baker-street \
+  --verdict READY --sha "$TRAIN_HEAD_SHA" --evidence "$EVIDENCE_REF" --json
+git symphony check-gate --concert "$CONCERT_ID" --train a --pr "$PR_NUM" --json
+git fetch origin main
+git symphony mark-landed --concert "$CONCERT_ID" --train a --base-ref origin/main --json
 git symphony status --concert "$CONCERT_ID" --json
 ```
 
-_Listing 3. Illustrative boarding, stacking, and landing sequence. Boarding releases the claim's resource reservations and immediately re-evaluates the rolling frontier._
+_Listing 3. Illustrative boarding, stacking, review attestation, release-gate verification, and ancestry-verified landing sequence. Run `git symphony mark-landed` only after the departing train PR has merged into `origin/main`._
 
-Run `git symphony status --concert "$CONCERT_ID" --json` after each transition to inspect active trains, claims, ejection holds, withheld tasks, and open discoveries.
+Run `git symphony status --concert "$CONCERT_ID" --json` after each transition to inspect active and in-flight trains, `train_limits`, `review_policy`, `train_reviews`, claims, ejection holds, withheld tasks, and open discoveries.
 
 ### Adopt an in-progress train branch
 
@@ -167,35 +183,37 @@ Combining `resume` and `reclaim` restores a concert cleanly after context compac
 
 ## Commands
 
-Every `git symphony` subcommand maps to one role and operates atomically under `git-locks`, as summarized in Table 4.
+Every `git symphony` subcommand maps to one role; mutating commands operate atomically under `git-locks`, as summarized in Table 4.
 
-| Command | Role | Purpose |
+| Command | Role | Purpose and flags |
 | --- | --- | --- |
-| `init` | Setup | Initialize concert refs and initial train (`--roadmap`, `--dag-file`, `--plan-file`, `--repo`, `--sem-capacity`, `--allow-unadmitted-dag`, `--adopt-train`, `--boarded`, `--remote`). |
-| `status` | All | Inspect concert state, execution scope, active/in-flight/landed trains, claims, ejection holds, withheld ready tasks, discoveries, and admissible frontier. |
-| `frontier` | All | Compute the ranked admissible rolling frontier honoring transitive prerequisites, ejection holds, dispatch holds, and active resource reservations. |
-| `resume` | All | Reconcile missing train worktrees, audit orphaned and ejection-held claims, and display the admissible frontier. |
-| `claim-next` | Worker | Atomically claim the top admissible frontier task under `git-locks`, reserve its `.holds`/`.meters` in the qualified claim ref, and create or resume its task worktree. |
-| `merge-to-train` | Worker | Refuse held or prerequisite-invalidated claims without losing work; otherwise merge `--no-ff` onto the active train, release reservations, and re-evaluate the frontier dynamically. |
-| `park` / `unpark` | Worker / Dispatcher | Park a blocked task while keeping its branch, releasing its claim/resources, and filing a discovery ticket; unpark once resolved. |
-| `reclaim` | Recovery | Release an orphaned claim and its resource reservations while preserving its task branch (alias: `unclaim`). |
-| `flip-train` | Conductor | Stack the next train off the active train and move the departing train to `in_flight_trains`. |
-| `mark-landed` | Conductor | Record a train merged to `main`. |
-| `eject` | Conductor | Revert `-m 1` a boarded merge, park the issue, file a discovery, and place durable `ejection_holds` on all impacted merged and claimed descendants. |
-| `reconcile` | Conductor | Clear an ejection hold on an impacted task once every prerequisite is transitively satisfied and hold-free. |
-| `discoveries` / `discovery-add` / `discovery-resolve` | Dispatcher | Read, append, and resolve durable FIFO discovery tickets (alias: `discovery-ack`). |
-| `refresh-dag` | Dispatcher | Atomically swap the `dag` ref, validate `execution_repo` and plan admission metadata, and bump `epoch`. |
-| `sync` | Multi-clone | Atomically pull and push `refs/symphony/*` (including qualified and legacy claim refs) with `--force-with-lease` CAS. |
-| `cleanup` | Teardown | Remove managed worktrees, concert-owned branches, and concert refs. |
+| `init` | Setup | Initialize concert refs and initial train (`--concert`, `--roadmap` or `--dag-file` with `--plan-file`, `--repo`, `--sem-capacity`, `--allow-unadmitted-dag`, `--worktrees`, `--base`, `--train`, `--max-in-flight-trains`, `--adopt-train`, `--boarded`, `--verify-cmd`, `--remote`, `--train-max-issues`, `--train-max-files`, `--train-max-lines`, `--require-review`, `--no-review-gate`, `--json`). |
+| `status` | All | Inspect concert state, execution scope, active/in-flight/landed trains, `train_limits`, `review_policy`, `train_reviews`, claims, ejection holds, withheld ready tasks, discoveries, and admissible frontier (`--concert`, `--json`). |
+| `frontier` | All | Compute the ranked admissible rolling frontier honoring transitive prerequisites, ejection holds, dispatch holds, and active resource reservations (`--concert`, `--json`). |
+| `resume` | All | Reconcile missing train worktrees, audit orphaned and ejection-held claims, and display the admissible frontier (`--concert`, `--worktrees`, `--json`). |
+| `claim-next` | Worker | Atomically claim the top admissible frontier task under `git-locks`, reserve its `.holds`/`.meters` in the qualified claim ref, and create or resume its task worktree (`--concert`, `--holder`, `--remote`, `--json`). |
+| `merge-to-train` | Worker | Run concert `--verify-cmd` outside lock with TOCTOU tip re-verification under lock, enforce wave-boundary and hard train caps (`--train-max` tighten-only), refuse held or prerequisite-invalidated claims without losing work, merge `--no-ff` onto `active_train`, release reservations, and re-evaluate the frontier (`--concert`, `--issue`, `--branch`, `--remote`, `--train-max`, `--json`). |
+| `park` / `unpark` | Worker / Dispatcher | Park a blocked task while keeping its branch, releasing its claim/resources, and filing a discovery ticket (`--concert`, `--issue`, `--kind`, `--reason`, `--evidence`, `--remote`, `--json`); unpark once resolved (`--concert`, `--issue`, `--reason`, `--json`). |
+| `reclaim` | Recovery | Release an orphaned claim and its resource reservations while preserving its task branch (`--concert`, `--issue`, `--reason`, `--remote`, `--force`, `--json`; alias: `unclaim`). |
+| `flip-train` | Conductor | Stack the next train off `active_train` and move the departing train to `in_flight_trains`; refuses when active train is empty, carries active ejection holds on boarded issues, or `in_flight_trains` has reached `max_in_flight_trains` (`--concert`, `--next`, `--json`). |
+| `record-review` | Conductor | Append a commit-SHA-bound review attestation (`READY`, `CHANGES_REQUIRED`, `INVESTIGATION_REQUIRED`, or `BLOCKED`) for an active or in-flight train after verifying `--sha` matches live train HEAD (`--concert`, `--train`, `--reviewer`, `--verdict`, `--sha`, `--evidence`, `--json`). |
+| `check-gate` | Conductor | Read-only deterministic release-gate check evaluating boarded issues, active ejection holds, current `READY` attestations for `state.review_policy` (default `baker-street`) plus any additional `--require-reviewer` flags, and optional PR CI/threads/reviews/admin-bypass state (`--concert`, `--train`, `--require-reviewer`, `--pr` or `--pr-gate-json`, `--json`). |
+| `mark-landed` | Conductor | Record a train merged to the base branch after verifying commit ancestry against `--base-ref` and enforcing the concert's persisted `review_policy` (`--concert`, `--train`, `--base-ref`, `--json`). |
+| `eject` | Conductor | Revert `-m 1` a verified boarded merge, park the issue, file a discovery, and place durable `ejection_holds` on all impacted merged and claimed descendants (`--concert`, `--train`, `--issue`, `--merge-sha`, `--reason`, `--json`). |
+| `reconcile` | Conductor | Clear an ejection hold on an impacted task once every prerequisite is transitively satisfied and hold-free (`--concert`, `--issue`, `--reason`, `--json`). |
+| `discoveries` / `discovery-add` / `discovery-resolve` | Dispatcher | Read (`--concert`, `--status`, `--json`), append (`--concert`, `--kind`, `--reason`, `--issue`, `--evidence`, `--json`), and resolve (`--concert`, `--id`, `--resolution`, `--json`; alias: `discovery-ack`) durable FIFO discovery tickets. |
+| `refresh-dag` | Dispatcher | Atomically swap the `dag` ref, validate `execution_repo` and plan admission metadata, and bump `epoch` (`--concert`, `--roadmap` or `--dag-file` with `--plan-file`, `--repo`, `--sem-capacity`, `--allow-unadmitted-dag`, `--json`). |
+| `sync` | Multi-clone | Atomically pull and push `refs/symphony/*` (including qualified and legacy claim refs) with `--force-with-lease` CAS (`--concert`, `--remote`, `--direction`, `--json`). |
+| `cleanup` | Teardown | Remove managed worktrees, concert-owned branches, and concert refs (`--concert`, `--force`, `--json`). |
 
 _Table 4. Complete `git symphony` subcommand reference. Mutating subcommands serialize through `git-locks` and emit machine-readable JSON when passed `--json`._
 
-Pass `--help` to any subcommand to inspect its exact flags and defaults.
+Pass `--help` to `git symphony` or any subcommand (plus `version` / `--version`) to inspect its exact usage and defaults.
 
 ### Teardown with `cleanup`
 
 > [!WARNING]
-> `git symphony cleanup` permanently deletes the concert's managed worktrees, concert-owned `train/<id>/*` and `symphony/<id>/*` branches, and `refs/symphony/concerts/<id>/*` refs. It refuses with exit `1` while any claim remains active. Inspect `git symphony status --concert "$CONCERT_ID" --json` first to confirm all trains are landed and zero claims or uncommitted edits remain, and back up any branch you still need before running cleanup.
+> `git symphony cleanup` permanently deletes the concert's managed worktrees, concert-owned `train/<id>/*` and `symphony/<id>/*` branches, and `refs/symphony/concerts/<id>/*` refs. It refuses with exit `1` while any claim remains active unless `--force` is passed. Inspect `git symphony status --concert "$CONCERT_ID" --json` first to confirm all trains are landed and zero claims or uncommitted edits remain, and back up any branch you still need before running cleanup.
 
 Run the illustrative teardown and verification commands in Listing 7 only after every train has landed on `main`.
 
@@ -216,13 +234,13 @@ After cleanup finishes, `git worktree list` and `git for-each-ref "refs/symphony
 
 | Exit code | Meaning | Typical causes |
 | --- | --- | --- |
-| `0` | Success | Command completed and updated refs cleanly. |
-| `1` | Domain refusal | Empty or resource-withheld frontier, missing admission evidence, ejection hold blocking `merge-to-train` or `reconcile`, merge conflict aborted cleanly, active claims blocking `cleanup`, CAS rejection, or missing concert. |
-| `2` | Usage or environment error | Invalid flags, ambiguous numeric `--issue` selector, ambiguous multi-repo execution scope, or missing dependency (`git`, `git-locks`, `taskalisk`). |
+| `0` | Success | Command completed cleanly (for `check-gate`, `ok: true` with zero refusals). |
+| `1` | Domain refusal | Empty or resource-withheld frontier, missing admission evidence, anti-chain `wave_boundary` refusal, exceeded `train_limits`, failed `--verify-cmd` or TOCTOU tip mismatch, `flip-train` empty/ejection-held/backpressure refusal, `record-review` verdict or HEAD SHA mismatch, `check-gate` refusal, `mark-landed` ancestry or review-gate refusal, ejection hold blocking `merge-to-train` or `reconcile`, merge conflict aborted cleanly, active claims blocking `cleanup`, CAS rejection, or missing concert. |
+| `2` | Usage or environment error | Invalid flags, zero or malformed `--train-max-issues` / `--train-max-files` / `--train-max-lines` / `--train-max` / `--max-in-flight-trains` / `--base-ref` / review policy, mutually exclusive `--pr` and `--pr-gate-json`, ambiguous numeric `--issue` selector, ambiguous multi-repo execution scope, or missing dependency (`git`, `git-locks`, `taskalisk`, or `gh` when using `check-gate --pr`). |
 
-_Table 5. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups or ambiguous selectors (`2`)._
+_Table 5. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups or invalid arguments (`2`)._
 
-Check exit status before parsing stdout in automated worker loops.
+Check exit status before parsing stdout in automated worker and conductor loops.
 
 ## Testing
 
@@ -234,7 +252,7 @@ make test
 make test-repeat
 ```
 
-_Listing 8. Runnable Docker-guarded verification targets. `make lint` runs `bash -n`, `shellcheck --severity=style --check-sourced`, `cargo fmt --check`, and `cargo clippy`; `make test` runs boundary, Rust workspace, and black-box CLI suites; `make test-repeat` executes three consecutive determinism passes._
+_Listing 8. Runnable Docker-guarded verification targets. `make lint` runs `bash -n`, `shellcheck --severity=style --check-sourced`, `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`; `make test` runs boundary, Rust workspace, and black-box CLI suites; `make test-repeat` executes three consecutive determinism passes._
 
 Running `make test-container` directly on the host fails closed with `HOST EXECUTION PROHIBITED` (exit `2`), confirming the container guard stays active.
 

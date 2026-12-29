@@ -11,7 +11,8 @@ use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::{issue_number_of, normalize_issue_key};
 use crate::model::{
     ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer, DiscoveriesContainer,
-    IssueId, IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainSlug,
+    IssueId, IssueSelector, Oid, RepoSlug, ReviewPolicy, TaskaliskDag, TrainInfo, TrainIssueRecord,
+    TrainLimits, TrainSlug,
 };
 
 /// A pre-boarded issue supplied via `init --boarded <issue>[=<merge_sha>]`.
@@ -40,6 +41,8 @@ pub struct InitInput {
     pub remote: Option<String>,
     /// Base branch name (e.g. `main`).
     pub base_branch: String,
+    /// Optional operator-configured pre-boarding verification command (`--verify-cmd`).
+    pub verify_cmd: Option<String>,
     /// Initial train slug (defaults to `a` when not adopting).
     pub train_slug: TrainSlug,
     /// Active train branch name (`train/<cid>/<slug>` or adopted branch).
@@ -58,6 +61,10 @@ pub struct InitInput {
     pub dag: TaskaliskDag,
     /// Pre-evaluated admission record for the DAG.
     pub admission: DagAdmission,
+    /// Configured hard train boarding limits persisted in concert state.
+    pub train_limits: TrainLimits,
+    /// Configured review gate policy persisted in concert state.
+    pub review_policy: ReviewPolicy,
     /// Deterministic UTC ISO-8601 timestamp.
     pub now: String,
 }
@@ -222,6 +229,8 @@ pub fn init_concert(
         input.admission,
     );
 
+    let train_limits = input.train_limits.validate()?;
+
     let mut seen_shas = BTreeSet::new();
     let mut merged_tasks = Vec::new();
     let mut train_list = Vec::new();
@@ -266,6 +275,7 @@ pub fn init_concert(
         worktrees_dir: input.worktrees_dir,
         remote: input.remote.filter(|s| !s.is_empty()),
         base_branch: input.base_branch.clone(),
+        verify_cmd: input.verify_cmd.filter(|s| !s.trim().is_empty()),
         epoch: 1,
         created_at: input.now.clone(),
         updated_at: input.now.clone(),
@@ -286,7 +296,10 @@ pub fn init_concert(
         ejection_holds: BTreeMap::new(),
         reconciled_tasks: Vec::new(),
         train_issues,
+        train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
+        train_limits: Some(train_limits),
+        review_policy: Some(input.review_policy),
     };
 
     let discoveries = DiscoveriesContainer::new(input.concert_id);

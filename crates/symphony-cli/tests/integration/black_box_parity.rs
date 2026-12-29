@@ -522,6 +522,7 @@ fn converted_probe_three_node_ejection_impact_and_transitive_blocking() {
         ],
     );
     let sha_a = claim_and_board(&repo2, "pr2", "w1", "a.txt", "x/y#1");
+    let _ = symphony_json(&repo2, &["flip-train", "--concert", "pr2", "--json"]);
     let _ = claim_and_board(&repo2, "pr2", "w1", "b.txt", "x/y#2");
 
     let ej = symphony_json(
@@ -648,6 +649,7 @@ fn setup_case_refresh_fixture(tmp_dir: &Path) -> (PathBuf, String, String, PathB
         ],
     );
     let shaa = claim_and_board(&repo, "ejcase", "w1", "a.txt", "example/chain#1");
+    let _ = symphony_json(&repo, &["flip-train", "--concert", "ejcase", "--json"]);
     let _ = claim_and_board(&repo, "ejcase", "w1", "b.txt", "example/chain#2");
 
     let cc = symphony_json(

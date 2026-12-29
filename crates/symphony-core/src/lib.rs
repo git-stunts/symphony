@@ -8,6 +8,7 @@
 #![deny(missing_docs, clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 pub mod error;
+pub mod gate;
 pub mod graph;
 pub mod json;
 pub mod metadata;

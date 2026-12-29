@@ -10,5 +10,6 @@ pub use admission::{
 };
 pub use frontier::{
     DownstreamImpact, FrontierContext, FrontierDetails, FrontierEntry, PrereqCheck, WithheldEntry,
-    check_prereqs_satisfied, compute_frontier_details, compute_impacted_downstream, hold_conflicts,
+    check_prereqs_satisfied, compute_frontier_details, compute_impacted_downstream,
+    find_wave_boundary_blockers, hold_conflicts,
 };

@@ -9,6 +9,7 @@ use crate::model::identifiers::{issue_number_of, normalize_issue_key, repo_of_is
 use crate::model::state::str_vec_to_json;
 use crate::model::{
     AdmissionNode, ClaimPayload, ConcertState, DagContainer, DagNode, EjectionHold, MeterRequest,
+    TrainIssueRecord,
 };
 
 /// Sentinel rank/index value matching Bash `999999` fallback when sorting unranked nodes.
@@ -431,6 +432,37 @@ pub fn check_prereqs_satisfied(
         ok: unsatisfied.is_empty(),
         unsatisfied,
     }
+}
+
+/// Checks whether boarding `canonical_issue` onto `active_train_issues` violates the anti-chain
+/// wave-boundary invariant (any direct or transitive prerequisite of `canonical_issue` is already
+/// boarded on `active_train`).
+///
+/// Uses cycle-safe iterative BFS over incoming DAG edges so cyclic graphs terminate cleanly and
+/// deep chains never overflow the stack. Returns sorted, deduplicated canonical issue IDs of the
+/// blocking prerequisites currently boarded on `active_train`.
+pub fn find_wave_boundary_blockers(
+    dag_container: &DagContainer,
+    active_train_issues: &[TrainIssueRecord],
+    canonical_issue: &str,
+) -> Vec<String> {
+    if active_train_issues.is_empty() {
+        return Vec::new();
+    }
+    let edges = dag_container.dag.all_normalized_edges();
+    let (_, incoming) = build_adjacency(&edges);
+    let target_norm = normalize_issue_key(canonical_issue);
+
+    let mut prereqs_norm = bfs_reachable(std::slice::from_ref(&target_norm), &incoming);
+    prereqs_norm.remove(&target_norm);
+
+    let mut blockers = BTreeSet::new();
+    for record in active_train_issues {
+        if prereqs_norm.contains(&normalize_issue_key(&record.issue)) {
+            blockers.insert(record.issue.clone());
+        }
+    }
+    blockers.into_iter().collect()
 }
 
 /// Computes all transitively reachable downstream descendants of `root_issue` iteratively,

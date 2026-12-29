@@ -21,7 +21,7 @@ use symphony_core::graph::{
 use symphony_core::json::{JsonObject, JsonValue};
 use symphony_core::model::{
     ClaimPayload, ConcertId, DiscoveryKind, DiscoveryStatus, EjectionHoldStatus, IssueId,
-    IssueSelector, Oid, TaskaliskDag, TrainSlug,
+    IssueSelector, Oid, ReviewPolicy, TaskaliskDag, TrainLimits, TrainSlug,
 };
 use symphony_core::state::{
     BoardedIssueSpec, ClaimNextInput, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput,
@@ -91,6 +91,7 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/ejl1/a".to_owned(),
             train_worktree: "/tmp/wt/ejl1/train-a".to_owned(),
@@ -100,6 +101,10 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             receipt: None,
             dag,
             admission,
+            train_limits: TrainLimits::default()
+                .with_max_in_flight_trains(2)
+                .expect("valid max_in_flight_trains"),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -159,7 +164,19 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
     assert_eq!(cx.selected.id, "example/join#5");
     state = cx.state;
 
-    // Claim & board B (#2) and C (#3) while X is held.
+    // Flip train a -> b before boarding Wave 1 B (#2), then b -> c before Wave 2 C (#3)
+    // to honor the anti-chain wave-boundary invariant (Issue #25).
+    state = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:03:30Z".to_owned(),
+        },
+    )
+    .expect("flip a -> b")
+    .state;
+
+    // Claim & board B (#2) on train b, then flip b -> c and board C (#3) on train c while X is held.
     let cb = plan_claim_next(
         &dag_c,
         &state,
@@ -190,6 +207,16 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
     )
     .expect("merge B");
     state = mb.state;
+
+    state = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:05:30Z".to_owned(),
+        },
+    )
+    .expect("flip b -> c")
+    .state;
 
     let cc = plan_claim_next(
         &dag_c,
@@ -247,8 +274,8 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
         &IssueId::parse("example/join#1").expect("id"),
         &sha1('b'),
     )
-    .expect_err("wrong merge_sha belongs to B");
-    assert!(bad_eject.to_string().contains("example/join#2"));
+    .expect_err("wrong merge_sha must fail validation");
+    assert!(bad_eject.to_string().contains("does not match"));
 
     let ej = apply_eject(
         &dag_c,
@@ -462,6 +489,7 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/ejcase/a".to_owned(),
             train_worktree: "/tmp/wt/ejcase/train-a".to_owned(),
@@ -471,6 +499,8 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
             receipt: None,
             dag,
             admission: adm,
+            train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -609,7 +639,52 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     state = parked.state;
     disc = parked.discoveries;
 
-    // Flip train a -> b, mark a landed, verify duplicate mark-landed & duplicate flip-train fail.
+    // Train a is now empty (only #1 had been boarded and was ejected) -> flip-train refuses.
+    let empty_flip = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:06:30Z".to_owned(),
+        },
+    )
+    .expect_err("cannot flip emptied train a");
+    assert!(matches!(
+        empty_flip,
+        CoreError::Domain(DomainError::TrainEmpty { .. })
+    ));
+
+    // Board independent task #5 onto train a, then flip train a -> b.
+    let c5 = plan_claim_next(
+        &ref_tr.dag_container,
+        &state,
+        &[],
+        &[],
+        &ClaimNextInput {
+            holder: "w5".to_owned(),
+            skip_normalized: BTreeSet::new(),
+            now: "2026-12-29T00:06:40Z".to_owned(),
+        },
+    )
+    .expect("claim #5");
+    assert_eq!(c5.selected.id, "EXAMPLE/JOIN#5");
+    let m5 = apply_merge_to_train(
+        &ref_tr.dag_container,
+        &c5.state,
+        std::slice::from_ref(&c5.claim),
+        &[],
+        &MergeToTrainInput {
+            issue: IssueId::parse("EXAMPLE/JOIN#5").expect("id"),
+            branch: c5.claim.branch.clone(),
+            merge_sha: sha1('5'),
+            claim: c5.claim.clone(),
+            train_max: 5,
+            now: "2026-12-29T00:06:50Z".to_owned(),
+        },
+    )
+    .expect("board #5");
+    state = m5.state;
+
+    // Flip train a -> b, board restored #1 on b, mark a landed, verify duplicate flip-train & mark-landed fail.
     let flipped = apply_flip_train(
         &state,
         &FlipTrainInput {
@@ -622,6 +697,51 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     assert_eq!(flipped.state.in_flight_trains.len(), 1);
     state = flipped.state;
 
+    let u1 = apply_unpark(
+        &state,
+        &UnparkInput {
+            issue: IssueId::parse("EXAMPLE/JOIN#1").expect("id"),
+            reason: None,
+            now: "2026-12-29T00:07:10Z".to_owned(),
+        },
+    )
+    .expect("unpark #1");
+    let c1b = plan_claim_next(
+        &ref_tr.dag_container,
+        &u1.state,
+        &[],
+        &[],
+        &ClaimNextInput {
+            holder: "w1".to_owned(),
+            skip_normalized: BTreeSet::new(),
+            now: "2026-12-29T00:07:20Z".to_owned(),
+        },
+    )
+    .expect("re-claim #1");
+    let m1b = apply_merge_to_train(
+        &ref_tr.dag_container,
+        &c1b.state,
+        std::slice::from_ref(&c1b.claim),
+        &[],
+        &MergeToTrainInput {
+            issue: IssueId::parse("EXAMPLE/JOIN#1").expect("id"),
+            branch: c1b.claim.branch.clone(),
+            merge_sha: sha1('b'),
+            claim: c1b.claim.clone(),
+            train_max: 5,
+            now: "2026-12-29T00:07:30Z".to_owned(),
+        },
+    )
+    .expect("board #1 on train b");
+    state = m1b.state;
+
+    // Train a is still in-flight (cap = 1) -> bumping cap to 2 lets us exercise duplicate-slug check.
+    state.train_limits = Some(
+        state
+            .effective_train_limits()
+            .with_max_in_flight_trains(2)
+            .expect("cap 2"),
+    );
     let dup_flip = apply_flip_train(
         &state,
         &FlipTrainInput {
@@ -731,6 +851,7 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/deep1/a".to_owned(),
             train_worktree: "/tmp/wt/deep1/train-a".to_owned(),
@@ -740,6 +861,8 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
             receipt: None,
             dag,
             admission: adm,
+            train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -845,6 +968,9 @@ fn init_concert_ignores_merge_sha_of_discarded_duplicate_boarded_issue() {
             receipt: None,
             dag: dag.clone(),
             admission: adm.clone(),
+            verify_cmd: None,
+            train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -890,6 +1016,9 @@ fn init_concert_ignores_merge_sha_of_discarded_duplicate_boarded_issue() {
             receipt: None,
             dag,
             admission: adm,
+            verify_cmd: None,
+            train_limits: TrainLimits::default(),
+            review_policy: ReviewPolicy::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],

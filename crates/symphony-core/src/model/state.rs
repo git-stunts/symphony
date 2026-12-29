@@ -6,6 +6,199 @@ use crate::error::UsageError;
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::{ConcertId, DiscoveryKind, RepoSlug, TrainSlug};
+use crate::model::review::{
+    ReviewPolicy, TrainReviewRecord, parse_train_reviews_map, train_reviews_to_json,
+};
+
+/// Default hard maximum number of issues boarded per integration train.
+pub const DEFAULT_TRAIN_MAX_ISSUES: u64 = 5;
+
+/// Default maximum number of unlanded in-flight trains allowed before `flip-train` backpressure
+/// refuses departure.
+pub const DEFAULT_MAX_IN_FLIGHT_TRAINS: u64 = 1;
+
+/// Persisted per-concert train limits (`state.train_limits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrainLimits {
+    /// Hard maximum number of issues allowed on a single train (positive integer; default `5`).
+    pub max_issues: u64,
+    /// Optional hard maximum cumulative changed files relative to `active_train.base_ref`.
+    pub max_files: Option<u64>,
+    /// Optional hard maximum cumulative changed lines (additions + deletions) relative to
+    /// `active_train.base_ref`.
+    pub max_lines: Option<u64>,
+    /// Maximum number of unlanded trains allowed in `in_flight_trains` before `flip-train`
+    /// refuses departure (positive integer; default `1`).
+    pub max_in_flight_trains: u64,
+}
+
+impl Default for TrainLimits {
+    fn default() -> Self {
+        Self {
+            max_issues: DEFAULT_TRAIN_MAX_ISSUES,
+            max_files: None,
+            max_lines: None,
+            max_in_flight_trains: DEFAULT_MAX_IN_FLIGHT_TRAINS,
+        }
+    }
+}
+
+impl TrainLimits {
+    /// Constructs validated [`TrainLimits`], rejecting zero values for any configured cap.
+    ///
+    /// Sets `max_in_flight_trains` to [`DEFAULT_MAX_IN_FLIGHT_TRAINS`] (`1`); chain
+    /// [`Self::with_max_in_flight_trains`] to configure a custom backpressure limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidTrainLimit`] if any provided cap is `0`.
+    pub fn new(
+        max_issues: u64,
+        max_files: Option<u64>,
+        max_lines: Option<u64>,
+    ) -> Result<Self, UsageError> {
+        if max_issues == 0 {
+            return Err(UsageError::InvalidTrainLimit {
+                flag: "--train-max-issues".to_owned(),
+                value: "0".to_owned(),
+            });
+        }
+        if max_files == Some(0) {
+            return Err(UsageError::InvalidTrainLimit {
+                flag: "--train-max-files".to_owned(),
+                value: "0".to_owned(),
+            });
+        }
+        if max_lines == Some(0) {
+            return Err(UsageError::InvalidTrainLimit {
+                flag: "--train-max-lines".to_owned(),
+                value: "0".to_owned(),
+            });
+        }
+        Ok(Self {
+            max_issues,
+            max_files,
+            max_lines,
+            max_in_flight_trains: DEFAULT_MAX_IN_FLIGHT_TRAINS,
+        })
+    }
+
+    /// Configures a validated `max_in_flight_trains` backpressure limit (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidMaxInFlightTrains`] if `max_in_flight_trains == 0`.
+    pub fn with_max_in_flight_trains(self, max_in_flight_trains: u64) -> Result<Self, UsageError> {
+        if max_in_flight_trains == 0 {
+            return Err(UsageError::InvalidMaxInFlightTrains {
+                value: "0".to_owned(),
+            });
+        }
+        Ok(Self {
+            max_in_flight_trains,
+            ..self
+        })
+    }
+
+    /// Validates all configured limit fields are non-zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidTrainLimit`] or [`UsageError::InvalidMaxInFlightTrains`] if
+    /// any field is `0`.
+    pub fn validate(self) -> Result<Self, UsageError> {
+        let base = Self::new(self.max_issues, self.max_files, self.max_lines)?;
+        base.with_max_in_flight_trains(self.max_in_flight_trains)
+    }
+
+    /// Applies an optional CLI `--train-max` override that may only tighten (never loosen or
+    /// bypass) this concert's configured `max_issues` cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidTrainLimit`] if `override_max` is `Some(0)`.
+    pub fn with_tightened_max_issues(self, override_max: Option<u64>) -> Result<Self, UsageError> {
+        match override_max {
+            None => Ok(self),
+            Some(0) => Err(UsageError::InvalidTrainLimit {
+                flag: "--train-max".to_owned(),
+                value: "0".to_owned(),
+            }),
+            Some(limit) => Ok(Self {
+                max_issues: self.max_issues.min(limit),
+                ..self
+            }),
+        }
+    }
+
+    /// Returns `true` when either `max_files` or `max_lines` is configured.
+    pub const fn has_diff_limits(self) -> bool {
+        self.max_files.is_some() || self.max_lines.is_some()
+    }
+
+    /// Decodes [`TrainLimits`] from a JSON object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidPayload`] if the value is not an object or contains zero,
+    /// negative, or non-integer limits.
+    pub fn from_json(value: &JsonValue) -> Result<Self, UsageError> {
+        let obj = req_object(value, "train_limits")?;
+        let max_issues = opt_u64(obj, "max_issues")?.unwrap_or(DEFAULT_TRAIN_MAX_ISSUES);
+        let max_files = opt_u64(obj, "max_files")?;
+        let max_lines = opt_u64(obj, "max_lines")?;
+        let max_in_flight_trains =
+            opt_u64(obj, "max_in_flight_trains")?.unwrap_or(DEFAULT_MAX_IN_FLIGHT_TRAINS);
+        if max_issues == 0 {
+            return Err(UsageError::InvalidPayload {
+                detail: "field 'train_limits.max_issues' must be a positive integer".to_owned(),
+            });
+        }
+        if max_files == Some(0) {
+            return Err(UsageError::InvalidPayload {
+                detail: "field 'train_limits.max_files' must be a positive integer or null"
+                    .to_owned(),
+            });
+        }
+        if max_lines == Some(0) {
+            return Err(UsageError::InvalidPayload {
+                detail: "field 'train_limits.max_lines' must be a positive integer or null"
+                    .to_owned(),
+            });
+        }
+        if max_in_flight_trains == 0 {
+            return Err(UsageError::InvalidPayload {
+                detail: "field 'train_limits.max_in_flight_trains' must be a positive integer"
+                    .to_owned(),
+            });
+        }
+        Ok(Self {
+            max_issues,
+            max_files,
+            max_lines,
+            max_in_flight_trains,
+        })
+    }
+
+    /// Serializes [`TrainLimits`] to wire-compatible JSON.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = JsonObject::new();
+        map.insert("max_issues".to_owned(), JsonValue::from(self.max_issues));
+        map.insert(
+            "max_files".to_owned(),
+            self.max_files.map_or(JsonValue::Null, JsonValue::from),
+        );
+        map.insert(
+            "max_lines".to_owned(),
+            self.max_lines.map_or(JsonValue::Null, JsonValue::from),
+        );
+        map.insert(
+            "max_in_flight_trains".to_owned(),
+            JsonValue::from(self.max_in_flight_trains),
+        );
+        JsonValue::Object(map)
+    }
+}
 
 /// Metadata describing an active, in-flight, or landed integration train.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +634,8 @@ pub struct ConcertState {
     pub remote: Option<String>,
     /// Base branch (e.g. `main`).
     pub base_branch: String,
+    /// Optional operator-configured pre-boarding verification command (`init --verify-cmd`).
+    pub verify_cmd: Option<String>,
     /// Monotonically increasing state transition counter.
     pub epoch: u64,
     /// Concert creation timestamp (UTC ISO-8601).
@@ -463,8 +658,15 @@ pub struct ConcertState {
     pub reconciled_tasks: Vec<ReconciledTaskRecord>,
     /// Per-train boarding ledger keyed by train slug string.
     pub train_issues: BTreeMap<String, Vec<TrainIssueRecord>>,
+    /// Append-only per-train commit-SHA-bound review attestations keyed by train slug string.
+    pub train_reviews: BTreeMap<String, Vec<TrainReviewRecord>>,
     /// History of ejected tasks.
     pub ejected_tasks: Vec<EjectedTaskRecord>,
+    /// Optional persisted hard train boarding limits (`None` in legacy concert states).
+    pub train_limits: Option<TrainLimits>,
+    /// Optional persisted review gate policy (`None` in legacy concert states; defaults fail-closed
+    /// to requiring a current `READY` attestation from `baker-street`).
+    pub review_policy: Option<ReviewPolicy>,
 }
 
 impl ConcertState {
@@ -497,6 +699,14 @@ impl ConcertState {
             _ => None,
         };
         let active_train = TrainInfo::from_json(req_field(obj, "active_train")?)?;
+        let train_limits = match obj.get("train_limits") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(TrainLimits::from_json(val)?),
+        };
+        let review_policy = match obj.get("review_policy") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => Some(ReviewPolicy::from_json(val)?),
+        };
 
         Ok(Self {
             schema_version,
@@ -507,6 +717,7 @@ impl ConcertState {
             worktrees_dir: opt_str(obj, "worktrees_dir")?.unwrap_or_default(),
             remote: opt_non_empty_str(obj, "remote")?,
             base_branch: opt_str(obj, "base_branch")?.unwrap_or_default(),
+            verify_cmd: opt_non_empty_str(obj, "verify_cmd")?,
             epoch: opt_u64(obj, "epoch")?.unwrap_or(0),
             created_at: opt_str(obj, "created_at")?.unwrap_or_default(),
             updated_at: opt_str(obj, "updated_at")?.unwrap_or_default(),
@@ -521,11 +732,37 @@ impl ConcertState {
                 ReconciledTaskRecord::from_json,
             )?,
             train_issues: parse_train_issues_map(obj.get("train_issues"))?,
+            train_reviews: parse_train_reviews_map(obj.get("train_reviews"))?,
             ejected_tasks: parse_vec(obj.get("ejected_tasks"), EjectedTaskRecord::from_json)?,
+            train_limits,
+            review_policy,
         })
     }
 
+    /// Returns the effective train limits for this concert, falling back to
+    /// [`TrainLimits::default`] (`max_issues: 5`, `max_files: None`, `max_lines: None`,
+    /// `max_in_flight_trains: 1`) for legacy concert states without a persisted `train_limits`.
+    pub fn effective_train_limits(&self) -> TrainLimits {
+        self.train_limits.unwrap_or_default()
+    }
+
+    /// Returns the effective review gate policy for this concert, failing closed to
+    /// [`ReviewPolicy::default`] (`enabled: true`, `required_reviewers: ["baker-street"]`) when
+    /// absent in legacy concert states.
+    pub fn effective_review_policy(&self) -> ReviewPolicy {
+        self.review_policy.clone().unwrap_or_default()
+    }
+
+    /// Returns the configured maximum number of unlanded in-flight trains before `flip-train`
+    /// backpressure refuses departure (defaults to `1` for legacy concert states).
+    pub fn max_in_flight_trains(&self) -> usize {
+        usize::try_from(self.effective_train_limits().max_in_flight_trains).unwrap_or(usize::MAX)
+    }
     /// Serializes this [`ConcertState`] into a wire-compatible [`JsonValue`].
+    #[allow(
+        clippy::too_many_lines,
+        reason = "direct wire schema serialization for ConcertState fields"
+    )]
     pub fn to_json(&self) -> JsonValue {
         let mut map = JsonObject::new();
         map.insert(
@@ -557,6 +794,12 @@ impl ConcertState {
             "base_branch".to_owned(),
             JsonValue::from(self.base_branch.as_str()),
         );
+        if let Some(verify_cmd) = &self.verify_cmd {
+            map.insert(
+                "verify_cmd".to_owned(),
+                JsonValue::from(verify_cmd.as_str()),
+            );
+        }
         map.insert("epoch".to_owned(), JsonValue::from(self.epoch));
         map.insert(
             "created_at".to_owned(),
@@ -567,6 +810,11 @@ impl ConcertState {
             JsonValue::from(self.updated_at.as_str()),
         );
         map.insert("active_train".to_owned(), self.active_train.to_json());
+        self.insert_collections_json(&mut map);
+        JsonValue::Object(map)
+    }
+
+    fn insert_collections_json(&self, map: &mut JsonObject) {
         map.insert(
             "in_flight_trains".to_owned(),
             JsonValue::Array(
@@ -586,51 +834,48 @@ impl ConcertState {
         );
         map.insert(
             "parked_tasks".to_owned(),
-            JsonValue::Object(
-                self.parked_tasks
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.to_json()))
-                    .collect(),
-            ),
+            map_to_json(&self.parked_tasks, ParkedTask::to_json),
         );
         map.insert(
             "ejection_holds".to_owned(),
-            JsonValue::Object(
-                self.ejection_holds
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.to_json()))
-                    .collect(),
-            ),
+            map_to_json(&self.ejection_holds, EjectionHold::to_json),
         );
         map.insert(
             "reconciled_tasks".to_owned(),
-            JsonValue::Array(
-                self.reconciled_tasks
-                    .iter()
-                    .map(ReconciledTaskRecord::to_json)
-                    .collect(),
-            ),
+            vec_to_json(&self.reconciled_tasks, ReconciledTaskRecord::to_json),
         );
         map.insert(
             "train_issues".to_owned(),
             train_issues_to_json(&self.train_issues),
         );
         map.insert(
-            "ejected_tasks".to_owned(),
-            JsonValue::Array(
-                self.ejected_tasks
-                    .iter()
-                    .map(EjectedTaskRecord::to_json)
-                    .collect(),
-            ),
+            "train_reviews".to_owned(),
+            train_reviews_to_json(&self.train_reviews),
         );
-        JsonValue::Object(map)
+        map.insert(
+            "ejected_tasks".to_owned(),
+            vec_to_json(&self.ejected_tasks, EjectedTaskRecord::to_json),
+        );
+        if let Some(train_limits) = &self.train_limits {
+            map.insert("train_limits".to_owned(), train_limits.to_json());
+        }
+        if let Some(review_policy) = &self.review_policy {
+            map.insert("review_policy".to_owned(), review_policy.to_json());
+        }
     }
 
     /// Serializes this [`ConcertState`] to pretty-printed JSON.
     pub fn to_json_pretty(&self) -> String {
         self.to_json().to_pretty_string()
     }
+}
+
+fn vec_to_json<T>(items: &[T], encode: fn(&T) -> JsonValue) -> JsonValue {
+    JsonValue::Array(items.iter().map(encode).collect())
+}
+
+fn map_to_json<T>(map: &BTreeMap<String, T>, encode: fn(&T) -> JsonValue) -> JsonValue {
+    JsonValue::Object(map.iter().map(|(k, v)| (k.clone(), encode(v))).collect())
 }
 
 fn train_issues_to_json(train_issues: &BTreeMap<String, Vec<TrainIssueRecord>>) -> JsonValue {

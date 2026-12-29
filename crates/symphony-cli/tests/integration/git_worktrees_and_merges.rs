@@ -351,3 +351,59 @@ fn revert_merge_commit_succeeds_and_conflict_aborts_cleanly() {
         "step-1\n"
     );
 }
+
+#[test]
+fn merge_no_ff_merges_exact_commit_oid_even_after_branch_advances() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXMS — merge_no_ff accepts an exact commit OID so a later
+    // commit on the task branch cannot slip into the merge after diff/tip verification.
+    let tmp = TempDir::new("merge-exact-oid");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_repo(&repo_dir);
+
+    let git = GitAdapter::discover(&repo_dir, fixed_clock()).expect("discover");
+    let train_wt = tmp.path().join("train-a");
+    let task_wt = tmp.path().join("task-1");
+
+    git.worktree_add(
+        &train_wt,
+        &WorktreeAddSpec::NewBranch {
+            branch: String::from("train/c1/a"),
+            start_point: String::from("main"),
+        },
+    )
+    .expect("train wt");
+    git.worktree_add(
+        &task_wt,
+        &WorktreeAddSpec::NewBranch {
+            branch: String::from("feat/oid-bound"),
+            start_point: String::from("train/c1/a"),
+        },
+    )
+    .expect("task wt");
+
+    commit_file(&task_wt, "measured.txt", "ok\n", "measured commit");
+    let measured_oid = git
+        .resolve_commit("refs/heads/feat/oid-bound", None)
+        .expect("measured oid");
+
+    // Advance branch AFTER capturing measured_oid.
+    commit_file(&task_wt, "unmeasured.txt", "extra\n", "unmeasured commit");
+    let newer_oid = git
+        .resolve_commit("refs/heads/feat/oid-bound", None)
+        .expect("newer oid");
+    assert_ne!(measured_oid, newer_oid);
+
+    let merge_sha = git
+        .merge_no_ff(&train_wt, &measured_oid, "board exact measured oid")
+        .expect("merge exact oid");
+    let parents = git
+        .commit_parents(&merge_sha, Some(&train_wt))
+        .expect("parents");
+    assert_eq!(
+        parents.get(1).map(String::as_str),
+        Some(measured_oid.as_str())
+    );
+    assert!(train_wt.join("measured.txt").is_file());
+    assert!(!train_wt.join("unmeasured.txt").exists());
+}

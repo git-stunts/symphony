@@ -65,6 +65,24 @@ pub enum UsageError {
         /// The raw rejected capacity argument.
         value: String,
     },
+    /// Invalid `--max-in-flight-trains` specification.
+    InvalidMaxInFlightTrains {
+        /// The raw rejected limit argument.
+        value: String,
+    },
+    /// Invalid train boarding limit value (`--train-max-issues`, `--train-max-files`,
+    /// `--train-max-lines`, or `--train-max`).
+    InvalidTrainLimit {
+        /// Flag or field label (e.g. `--train-max-issues`).
+        flag: String,
+        /// The raw rejected value.
+        value: String,
+    },
+    /// Invalid review policy configuration (`--require-review` / `--no-review-gate`).
+    InvalidReviewPolicy {
+        /// Human-readable validation failure detail.
+        detail: String,
+    },
     /// Ambiguous bare numeric issue selector matching multiple qualified issues.
     AmbiguousIssueSelector {
         /// The raw selector provided by the caller.
@@ -143,6 +161,16 @@ impl fmt::Display for UsageError {
                 f,
                 "invalid --sem-capacity: {value} (expected <name>=<positive-int>)"
             ),
+            Self::InvalidMaxInFlightTrains { value } => write!(
+                f,
+                "invalid --max-in-flight-trains: {value} (expected positive integer >= 1)"
+            ),
+            Self::InvalidTrainLimit { flag, value } => {
+                write!(f, "invalid {flag}: {value} (expected positive integer)")
+            }
+            Self::InvalidReviewPolicy { detail } => {
+                write!(f, "invalid review policy: {detail}")
+            }
             Self::AmbiguousIssueSelector {
                 raw,
                 issue_num,
@@ -176,6 +204,44 @@ impl fmt::Display for UsageError {
 }
 
 impl std::error::Error for UsageError {}
+
+/// Which configured train boarding limit was exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TrainLimitKind {
+    /// Maximum number of boarded issues on the active train (`max_issues`).
+    Issues,
+    /// Maximum cumulative changed files relative to `active_train.base_ref` (`max_files`).
+    Files,
+    /// Maximum cumulative changed lines relative to `active_train.base_ref` (`max_lines`).
+    Lines,
+}
+
+impl TrainLimitKind {
+    /// Returns the canonical limit field/threshold name.
+    pub const fn threshold_name(self) -> &'static str {
+        match self {
+            Self::Issues => "train_max_issues",
+            Self::Files => "train_max_files",
+            Self::Lines => "train_max_lines",
+        }
+    }
+}
+
+/// Details of a `mark-landed` review gate refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewGateFailure {
+    /// Concert identifier.
+    pub concert_id: String,
+    /// Train slug.
+    pub slug: String,
+    /// Train branch name.
+    pub train_branch: String,
+    /// Resolved train tip commit OID, if the branch exists.
+    pub tip_sha: Option<String>,
+    /// Human-readable per-reviewer failure reasons.
+    pub failures: Vec<String>,
+}
 
 /// Domain state-machine or admission invariant refusal (exit 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +317,31 @@ pub enum DomainError {
         /// Duplicate train slug.
         slug: String,
     },
+    /// Active train cannot depart because it has zero boarded issues.
+    TrainEmpty {
+        /// Concert identifier.
+        concert_id: String,
+        /// Active train slug that has no boarded issues.
+        slug: String,
+    },
+    /// Active train cannot depart because one or more boarded issues carry active ejection holds.
+    TrainHasEjectionHolds {
+        /// Concert identifier.
+        concert_id: String,
+        /// Active train slug that carries held boarded issues.
+        slug: String,
+        /// Sorted canonical identifiers of held boarded issues on the departing train.
+        held_issues: Vec<String>,
+    },
+    /// Active train cannot depart because unlanded in-flight trains reached the configured cap.
+    MaxInFlightTrainsReached {
+        /// Concert identifier.
+        concert_id: String,
+        /// Configured `train_limits.max_in_flight_trains` backpressure limit.
+        max_in_flight_trains: u64,
+        /// Slugs of currently unlanded in-flight trains blocking departure.
+        in_flight_trains: Vec<String>,
+    },
     /// Train slug is already marked landed.
     TrainAlreadyLanded {
         /// Concert identifier.
@@ -281,6 +372,73 @@ pub enum DomainError {
     DuplicateBoardedMergeSha {
         /// Duplicate commit OID.
         merge_sha: String,
+    },
+    /// Boarding refused because the active train would exceed a configured size cap.
+    TrainLimitExceeded {
+        /// Concert identifier.
+        concert_id: String,
+        /// Active train slug.
+        train_slug: String,
+        /// Active train branch name.
+        train_branch: String,
+        /// Canonical issue identifier whose boarding was refused.
+        issue: String,
+        /// Which cap was exceeded (`issues`, `files`, or `lines`).
+        kind: TrainLimitKind,
+        /// Measured value (currently boarded issues, or projected cumulative files/lines).
+        measured: u64,
+        /// Configured hard limit that was exceeded.
+        limit: u64,
+        /// `true` when the active train currently has zero boarded issues (meaning a single task
+        /// alone exceeds the cap and `flip-train` cannot resolve it).
+        train_is_empty: bool,
+    },
+    /// Invalid review verdict supplied to `record-review`.
+    InvalidReviewVerdict {
+        /// The rejected verdict string.
+        value: String,
+    },
+    /// Provided `--sha` does not match the live HEAD of the target train branch.
+    ReviewShaMismatch {
+        /// Target train slug.
+        train_slug: String,
+        /// Resolved full OID supplied by `--sha`.
+        provided_sha: String,
+        /// Live commit OID at `refs/heads/<train_branch>`.
+        train_head_sha: String,
+    },
+    /// Marking a train landed was refused because one or more non-ejected boarded commits
+    /// (or an adopted train branch tip) are not ancestors of the target base ref.
+    TrainCommitsNotLanded {
+        /// Concert identifier.
+        concert_id: String,
+        /// Train slug.
+        slug: String,
+        /// Target base ref checked (e.g. `main` or `origin/main`).
+        base_ref: String,
+        /// Human-readable list of every unreached issue and commit SHA / ref.
+        unreached: Vec<String>,
+    },
+    /// Boarding refused because one or more direct or transitive prerequisites are already
+    /// boarded on `active_train` (anti-chain wave-boundary invariant).
+    WaveBoundary {
+        /// Active train branch name (e.g. `train/sym1/a`).
+        active_train: String,
+        /// Sorted canonical IDs of blocking prerequisites currently boarded on `active_train`.
+        blocking_boarded_issues: Vec<String>,
+    },
+    /// Marking a train landed was refused because the train tip lacks a current `READY`
+    /// review attestation for one or more required reviewers.
+    ReviewGateFailed(Box<ReviewGateFailure>),
+    /// Task branch tip moved or verification context changed between pre-boarding
+    /// `verify_cmd` execution and the locked merge step.
+    VerifyTipMismatch {
+        /// Canonical issue identifier.
+        issue: String,
+        /// Worker branch name.
+        branch: String,
+        /// Actionable mismatch description including verified vs current tip SHAs.
+        detail: String,
     },
 }
 
@@ -349,6 +507,19 @@ impl fmt::Display for DomainError {
                 f,
                 "flip-train: train slug '{slug}' already exists in concert '{concert_id}'"
             ),
+            Self::TrainEmpty { concert_id, slug } => write!(
+                f,
+                "flip-train: refusing to depart empty train '{slug}' in concert '{concert_id}' (board at least one issue first)"
+            ),
+            Self::TrainHasEjectionHolds {
+                concert_id,
+                slug,
+                held_issues,
+            } => write!(
+                f,
+                "flip-train: refusing to depart train '{slug}' in concert '{concert_id}': active ejection hold(s) on boarded issue(s): {} (reconcile or eject held issue(s) first)",
+                held_issues.join(", ")
+            ),
             Self::TrainAlreadyLanded { concert_id, slug } => write!(
                 f,
                 "mark-landed: train '{slug}' is already marked landed in concert '{concert_id}'"
@@ -357,6 +528,23 @@ impl fmt::Display for DomainError {
                 write!(f, "train '{slug}' not found in concert '{concert_id}'")
             }
             Self::EjectValidationFailed { detail } => write!(f, "eject: {detail}"),
+            Self::DiscoveryNotFound { .. }
+            | Self::DuplicateBoardedMergeSha { .. }
+            | Self::TrainLimitExceeded { .. }
+            | Self::InvalidReviewVerdict { .. }
+            | Self::ReviewShaMismatch { .. }
+            | Self::TrainCommitsNotLanded { .. }
+            | Self::WaveBoundary { .. }
+            | Self::ReviewGateFailed(_)
+            | Self::MaxInFlightTrainsReached { .. }
+            | Self::VerifyTipMismatch { .. } => self.fmt_train_and_review(f),
+        }
+    }
+}
+
+impl DomainError {
+    fn fmt_train_and_review(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::DiscoveryNotFound {
                 concert_id,
                 ticket_id,
@@ -364,17 +552,133 @@ impl fmt::Display for DomainError {
                 f,
                 "discovery-resolve: ticket '{ticket_id}' not found in concert '{concert_id}'"
             ),
-            Self::DuplicateBoardedMergeSha { merge_sha } => {
-                let short: String = merge_sha.chars().take(10).collect();
-                write!(
-                    f,
-                    "init: duplicate --boarded merge SHA '{short}' across multiple issues"
-                )
-            }
+            Self::DuplicateBoardedMergeSha { merge_sha } => write!(
+                f,
+                "init: duplicate --boarded merge SHA '{}' across multiple issues",
+                short_sha(merge_sha)
+            ),
+            Self::MaxInFlightTrainsReached {
+                concert_id,
+                max_in_flight_trains,
+                in_flight_trains,
+            } => write!(
+                f,
+                "flip-train: refusing to depart in concert '{concert_id}': {} in-flight train(s) reached max_in_flight_trains ({max_in_flight_trains}); unlanded train(s): {} (run 'git symphony mark-landed' first)",
+                in_flight_trains.len(),
+                in_flight_trains.join(", ")
+            ),
+            Self::TrainLimitExceeded { .. } => fmt_train_limit_exceeded(self, f),
+            Self::InvalidReviewVerdict { value } => write!(
+                f,
+                "invalid review verdict '{value}' (expected READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED)"
+            ),
+            Self::ReviewShaMismatch {
+                train_slug,
+                provided_sha,
+                train_head_sha,
+            } => write!(
+                f,
+                "record-review: --sha {} does not match current HEAD {} of train '{train_slug}'",
+                short_sha(provided_sha),
+                short_sha(train_head_sha)
+            ),
+            Self::TrainCommitsNotLanded {
+                concert_id,
+                slug,
+                base_ref,
+                unreached,
+            } => write!(
+                f,
+                "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
+                unreached.join("; ")
+            ),
+            Self::WaveBoundary {
+                active_train,
+                blocking_boarded_issues,
+            } => write!(
+                f,
+                "refusing to board onto {active_train} (wave_boundary): prerequisite(s) already boarded on active train: {}",
+                blocking_boarded_issues.join(", ")
+            ),
+            Self::ReviewGateFailed(failure) => fmt_review_gate_failed(failure, f),
+            Self::VerifyTipMismatch {
+                issue,
+                branch,
+                detail,
+            } => write!(
+                f,
+                "merge-to-train: refusing to board {issue} ({branch}): {detail}"
+            ),
+            _ => Ok(()),
         }
     }
 }
 
+fn fmt_train_limit_exceeded(err: &DomainError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let DomainError::TrainLimitExceeded {
+        concert_id,
+        train_branch,
+        issue,
+        kind,
+        measured,
+        limit,
+        train_is_empty,
+        ..
+    } = err
+    else {
+        return Ok(());
+    };
+    let threshold = kind.threshold_name();
+    match (kind, train_is_empty) {
+        (TrainLimitKind::Issues, _) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: train issue cap reached ({measured}/{limit} issues already boarded; {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
+        ),
+        (TrainLimitKind::Files, true) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: single task alone exceeds {threshold}={limit} on empty train ({measured} changed files); split or reduce the task, raise the cap, or park it for the Dispatcher"
+        ),
+        (TrainLimitKind::Files, false) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: train file cap exceeded ({measured} changed files exceeds {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
+        ),
+        (TrainLimitKind::Lines, true) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: single task alone exceeds {threshold}={limit} on empty train ({measured} changed lines); split or reduce the task, raise the cap, or park it for the Dispatcher"
+        ),
+        (TrainLimitKind::Lines, false) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: train line cap exceeded ({measured} changed lines exceeds {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
+        ),
+    }
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(10).collect()
+}
+
+fn fmt_review_gate_failed(failure: &ReviewGateFailure, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let ReviewGateFailure {
+        concert_id,
+        slug,
+        train_branch,
+        tip_sha,
+        failures,
+    } = failure;
+    let recovery = match tip_sha {
+        Some(sha) => format!(
+            "record a current READY attestation with: git symphony record-review --concert {concert_id} --train {slug} --reviewer <reviewer> --verdict READY --sha {sha}"
+        ),
+        None => format!(
+            "restore train branch '{train_branch}' and record a READY review attestation before running mark-landed"
+        ),
+    };
+    write!(
+        f,
+        "mark-landed: train '{slug}' ({train_branch}) in concert '{concert_id}' failed review gate: {}; {recovery}",
+        failures.join("; ")
+    )
+}
 impl std::error::Error for DomainError {}
 
 /// Unified error returned by `symphony-core` operations with explicit exit-code mapping.
