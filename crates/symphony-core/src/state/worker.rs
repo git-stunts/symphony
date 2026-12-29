@@ -13,6 +13,7 @@ use crate::model::{
     DiscoveryStatus, DiscoveryTicket, EjectionHoldStatus, IssueId, Oid, ParkedTask,
     TrainIssueRecord,
 };
+use crate::state::train_limits::{train_caps_reached, validate_train_limits};
 
 /// Input for planning the next claim (`claim-next`).
 #[derive(Debug, Clone)]
@@ -369,6 +370,12 @@ pub fn apply_merge_to_train(
         &input.issue,
     )?;
 
+    let override_max = u64::try_from(input.train_max).unwrap_or(u64::MAX);
+    let effective_limits = state
+        .effective_train_limits()
+        .with_tightened_max_issues(Some(override_max))?;
+    validate_train_limits(state, effective_limits, None, &input.issue)?;
+
     let before_details = compute_frontier_details(
         dag_container,
         &FrontierContext::from_state(state),
@@ -435,7 +442,7 @@ pub fn apply_merge_to_train(
 
     let frontier_remaining = after_details.eligible.len();
     let withheld_count = after_details.withheld.len();
-    let train_ready_to_depart = train_issue_count >= input.train_max
+    let train_ready_to_depart = train_caps_reached(effective_limits, train_issue_count, None)
         || (frontier_remaining == 0 && remaining_self_claims == 0);
 
     Ok(MergeToTrainTransition {

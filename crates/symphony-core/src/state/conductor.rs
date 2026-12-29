@@ -1,8 +1,8 @@
 //! Pure conductor state transitions: `flip-train`, `mark-landed`, `eject`, and `reconcile`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{CoreError, DomainError};
+use crate::error::{CoreError, DomainError, UsageError};
 use crate::graph::{
     FrontierContext, FrontierEntry, check_prereqs_satisfied, compute_frontier_details,
     compute_impacted_downstream,
@@ -11,7 +11,8 @@ use crate::model::identifiers::normalize_issue_key;
 use crate::model::{
     ClaimPayload, ConcertState, DagContainer, DiscoveriesContainer, DiscoveryKind, DiscoveryStatus,
     DiscoveryTicket, EjectedTaskRecord, EjectionHold, EjectionHoldStatus, IssueId, Oid, ParkedTask,
-    ReconciledTaskRecord, TrainInfo, TrainIssueRecord, TrainSlug,
+    ReconciledTaskRecord, ReviewVerdict, TrainInfo, TrainIssueRecord, TrainReviewRecord,
+    TrainReviewStatus, TrainSlug,
 };
 
 /// Input for flipping the active train (`flip-train`).
@@ -150,11 +151,46 @@ pub struct ReconcileTransition {
     pub remaining_ejection_holds: Vec<String>,
 }
 
+/// Input for recording a commit-SHA-bound review attestation (`record-review`).
+#[derive(Debug, Clone)]
+pub struct RecordReviewInput {
+    /// Target active or in-flight train slug.
+    pub train_slug: TrainSlug,
+    /// Reviewer identifier (e.g. `baker-street`).
+    pub reviewer: String,
+    /// Canonical Baker Street verdict.
+    pub verdict: ReviewVerdict,
+    /// Full resolved commit OID supplied by `--sha`.
+    pub sha: Oid,
+    /// Live resolved commit OID of `refs/heads/<train_branch>`.
+    pub train_head_sha: Oid,
+    /// Optional evidence reference (URL, receipt ID, path, etc.).
+    pub evidence: Option<String>,
+    /// Deterministic UTC ISO-8601 timestamp.
+    pub now: String,
+}
+
+/// Output of [`apply_record_review`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordReviewTransition {
+    /// Target train metadata (`active_train` or matching `in_flight_trains` entry).
+    pub train: TrainInfo,
+    /// Newly appended review attestation record.
+    pub review: TrainReviewRecord,
+    /// Updated concert state with the attestation appended under `train_reviews[slug]` and epoch
+    /// incremented.
+    pub state: ConcertState,
+}
+
 /// Applies a pure `flip-train` transition.
 ///
 /// # Errors
 ///
 /// - Returns [`CoreError::Usage`] if deriving the next slug fails validation.
+/// - Returns [`DomainError::TrainEmpty`] if the active train has zero boarded issues.
+/// - Returns [`DomainError::TrainHasEjectionHolds`] if any issue boarded on the active train has
+///   an active entry in `state.ejection_holds` (matched case-insensitively on normalized issue
+///   keys).
 /// - Returns [`DomainError::TrainSlugAlreadyExists`] if the target slug is already used by
 ///   `active_train`, `in_flight_trains`, or `landed_trains`.
 pub fn apply_flip_train(
@@ -165,6 +201,8 @@ pub fn apply_flip_train(
         Some(slug) => slug.clone(),
         None => state.active_train.slug.next_slug()?,
     };
+
+    validate_flip_train_preconditions(state)?;
 
     let already_used = state.active_train.slug == next_slug
         || state.in_flight_trains.iter().any(|t| t.slug == next_slug)
@@ -205,6 +243,49 @@ pub fn apply_flip_train(
         new_active_train,
         state: next_state,
     })
+}
+
+fn validate_flip_train_preconditions(state: &ConcertState) -> Result<(), DomainError> {
+    let active_slug = state.active_train.slug.as_str();
+    let active_entries = state
+        .train_issues
+        .get(active_slug)
+        .map_or(&[][..], Vec::as_slice);
+    if active_entries.is_empty() {
+        return Err(DomainError::TrainEmpty {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: active_slug.to_owned(),
+        });
+    }
+
+    let held_normalized: BTreeSet<String> = state
+        .ejection_holds
+        .iter()
+        .flat_map(|(key, hold)| [key.as_str(), hold.issue.as_str()])
+        .filter(|raw| !raw.is_empty())
+        .map(normalize_issue_key)
+        .collect();
+
+    if !held_normalized.is_empty() {
+        let mut held_by_norm = BTreeMap::new();
+        for entry in active_entries {
+            let norm = normalize_issue_key(&entry.issue);
+            if held_normalized.contains(&norm) {
+                held_by_norm
+                    .entry(norm)
+                    .or_insert_with(|| entry.issue.clone());
+            }
+        }
+        if !held_by_norm.is_empty() {
+            return Err(DomainError::TrainHasEjectionHolds {
+                concert_id: state.concert_id.as_str().to_owned(),
+                slug: active_slug.to_owned(),
+                held_issues: held_by_norm.into_values().collect(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// Plans the Git ancestry checks required before marking `train_slug` landed.
@@ -820,6 +901,110 @@ pub fn apply_reconcile(
         frontier_remaining: after_details.eligible.len(),
         remaining_ejection_holds,
     })
+}
+
+/// Locates an active or in-flight train eligible for review attestation.
+///
+/// Rejects trains that have already been marked landed (including an active train marked landed
+/// directly) before returning a match.
+///
+/// # Errors
+///
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already landed.
+/// - Returns [`DomainError::TrainNotFound`] if the train slug does not exist in `state`.
+pub fn find_reviewable_train(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+) -> Result<TrainInfo, DomainError> {
+    let is_landed = state.landed_trains.iter().any(|t| t.slug == *train_slug)
+        || (state.active_train.slug == *train_slug && state.active_train.landed_at.is_some());
+    if is_landed {
+        return Err(DomainError::TrainAlreadyLanded {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: train_slug.as_str().to_owned(),
+        });
+    }
+    find_active_or_inflight_train(state, train_slug).ok_or_else(|| DomainError::TrainNotFound {
+        concert_id: state.concert_id.as_str().to_owned(),
+        slug: train_slug.as_str().to_owned(),
+    })
+}
+
+/// Applies a pure `record-review` transition, binding a canonical Baker Street verdict to the
+/// live HEAD commit OID of an active or in-flight train.
+///
+/// # Errors
+///
+/// - Returns [`CoreError::Usage`] if `input.reviewer` is empty or whitespace-only.
+/// - Returns [`DomainError::TrainAlreadyLanded`] if the train is already landed.
+/// - Returns [`DomainError::TrainNotFound`] if the train does not exist in `state`.
+/// - Returns [`DomainError::ReviewShaMismatch`] if `input.sha != input.train_head_sha`.
+pub fn apply_record_review(
+    state: &ConcertState,
+    input: &RecordReviewInput,
+) -> Result<RecordReviewTransition, CoreError> {
+    let reviewer = input.reviewer.trim();
+    if reviewer.is_empty() {
+        return Err(UsageError::InvalidPayload {
+            detail: "reviewer must not be empty".to_owned(),
+        }
+        .into());
+    }
+
+    let train = find_reviewable_train(state, &input.train_slug)?;
+    if input.sha != input.train_head_sha {
+        return Err(DomainError::ReviewShaMismatch {
+            train_slug: train.slug.as_str().to_owned(),
+            provided_sha: input.sha.as_str().to_owned(),
+            train_head_sha: input.train_head_sha.as_str().to_owned(),
+        }
+        .into());
+    }
+
+    let review = TrainReviewRecord {
+        reviewer: reviewer.to_owned(),
+        verdict: input.verdict,
+        sha: input.sha.clone(),
+        evidence: input.evidence.clone().filter(|s| !s.is_empty()),
+        recorded_at: input.now.clone(),
+    };
+
+    let mut next_state = state.clone();
+    next_state.epoch = next_state.epoch.saturating_add(1);
+    next_state.updated_at.clone_from(&input.now);
+    next_state
+        .train_reviews
+        .entry(train.slug.as_str().to_owned())
+        .or_default()
+        .push(review.clone());
+
+    Ok(RecordReviewTransition {
+        train,
+        review,
+        state: next_state,
+    })
+}
+
+/// Computes live review status for `train_slug` by comparing the latest recorded attestation's
+/// `sha` against the live `refs/heads/<branch>` commit OID (`None` when the branch ref is absent).
+pub fn compute_train_review_status(
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+    live_head_sha: Option<&Oid>,
+) -> TrainReviewStatus {
+    let latest_review = state
+        .train_reviews
+        .get(train_slug.as_str())
+        .and_then(|records| records.last())
+        .cloned();
+    let review_current = match (&latest_review, live_head_sha) {
+        (Some(review), Some(head)) => review.sha == *head,
+        _ => false,
+    };
+    TrainReviewStatus {
+        latest_review,
+        review_current,
+    }
 }
 
 fn find_active_or_inflight_train(state: &ConcertState, slug: &TrainSlug) -> Option<TrainInfo> {

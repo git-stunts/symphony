@@ -5,6 +5,7 @@
 pub mod concert;
 pub mod conductor;
 pub mod discovery;
+pub mod train_limits;
 pub mod worker;
 
 pub use concert::{
@@ -14,13 +15,18 @@ pub use concert::{
 pub use conductor::{
     AncestryProbe, BoardedCommitCheck, EjectInput, EjectTransition, FlipTrainInput,
     FlipTrainTransition, MarkLandedAncestryPlan, MarkLandedInput, MarkLandedTransition,
-    ReconcileInput, ReconcileTransition, apply_eject, apply_flip_train, apply_mark_landed,
-    apply_reconcile, plan_mark_landed_ancestry, validate_eject_boarding,
-    verify_mark_landed_ancestry,
+    ReconcileInput, ReconcileTransition, RecordReviewInput, RecordReviewTransition, apply_eject,
+    apply_flip_train, apply_mark_landed, apply_reconcile, apply_record_review,
+    compute_train_review_status, find_reviewable_train, plan_mark_landed_ancestry,
+    validate_eject_boarding, verify_mark_landed_ancestry,
 };
 pub use discovery::{
     DiscoveryAddInput, DiscoveryAddTransition, DiscoveryFilter, DiscoveryResolveInput,
     DiscoveryResolveTransition, apply_discovery_add, apply_discovery_resolve, filter_discoveries,
+};
+pub use train_limits::{
+    NumstatEntry, TrainDiffSummary, parse_numstat_z, parse_positive_train_limit,
+    summarize_cumulative_diff, train_caps_reached, validate_train_limits,
 };
 pub use worker::{
     ClaimNextInput, ClaimTransition, MergeToTrainInput, MergeToTrainTransition, ParkInput,

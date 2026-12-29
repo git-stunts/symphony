@@ -20,7 +20,7 @@ use symphony_core::graph::{
 };
 use symphony_core::model::{
     ClaimPayload, ConcertId, DagContainer, IssueSelector, MeterRequest, RepoSlug, TaskaliskDag,
-    TrainSlug,
+    TrainLimits, TrainSlug,
 };
 use symphony_core::state::{
     ClaimNextInput, InitInput, RefreshDagInput, apply_refresh_dag, init_concert, plan_claim_next,
@@ -111,6 +111,7 @@ fn taskalisk_plan_admission_enforces_holds_subtrees_meters_and_dispatch_holds() 
             receipt: None,
             dag,
             admission,
+            train_limits: TrainLimits::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -290,6 +291,7 @@ fn missing_plan_admission_mismatched_hash_and_legacy_dag_fail_closed() {
             receipt: None,
             dag: dag.clone(),
             admission: incomplete,
+            train_limits: TrainLimits::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -455,6 +457,7 @@ fn multi_repo_scope_enforcement_and_ambiguous_numeric_selector_rejection() {
             receipt: None,
             dag: scoped_dag,
             admission: adm,
+            train_limits: TrainLimits::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],

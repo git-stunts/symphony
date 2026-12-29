@@ -22,7 +22,7 @@ use symphony_core::graph::{
 use symphony_core::json::{JsonValue, parse_json};
 use symphony_core::model::{
     ConcertId, ConcertState, EjectionHold, EjectionHoldStatus, IssueId, PendingMergeIntent,
-    TaskaliskDag, TrainSlug,
+    TaskaliskDag, TrainLimits, TrainSlug,
 };
 use symphony_core::state::{InitInput, init_concert};
 
@@ -367,6 +367,7 @@ fn seed_concert(
             receipt: None,
             dag,
             admission,
+            train_limits: TrainLimits::default(),
             now: String::from("2026-12-28T00:00:00Z"),
         },
         &[],

@@ -19,14 +19,17 @@ use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::identifiers::{normalize_issue_key, parse_semaphore_capacity};
 use symphony_core::model::{
-    ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer, DiscoveriesContainer,
-    DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold, IssueSelector, Oid,
-    RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainSlug,
+    ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, DagAdmission, DagContainer,
+    DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold,
+    IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainLimits,
+    TrainReviewRecord, TrainReviewStatus, TrainSlug,
 };
+use symphony_core::state::compute_train_review_status;
 use symphony_core::state::concert::{
     BoardedIssueSpec, InitInput, InitTransition, RefreshDagInput, RefreshDagTransition,
     apply_refresh_dag, init_concert,
 };
+use symphony_core::state::parse_positive_train_limit;
 
 use crate::adapters::{
     ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitError, LockAdapter,
@@ -38,7 +41,8 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--verify-cmd <cmd>] [--remote <name>] [--json]
+                         [--adopt-train <branch>] [--boarded <csv>] [--verify-cmd <cmd>] [--remote <name>]
+                         [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>] [--json]
 ";
 const STATUS_USAGE: &str = "usage: git symphony status --concert <id> [--json]\n";
 const FRONTIER_USAGE: &str = "usage: git symphony frontier --concert <id> [--json]\n";
@@ -498,6 +502,7 @@ struct InitArgs {
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
     verify_cmd: Option<String>,
+    train_limits: TrainLimits,
     json_out: bool,
 }
 
@@ -506,6 +511,10 @@ enum ParseOutcome<T> {
     Args(T),
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI option parser covers all init flags in a single linear loop"
+)]
 fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> {
     let mut concert_raw: Option<String> = None;
     let mut roadmap: Option<String> = None;
@@ -521,6 +530,9 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
     let mut adopt_train: Option<String> = None;
     let mut boarded_csv: Option<String> = None;
     let mut verify_cmd_raw: Option<String> = None;
+    let mut train_max_issues_raw: Option<String> = None;
+    let mut train_max_files_raw: Option<String> = None;
+    let mut train_max_lines_raw: Option<String> = None;
     let mut json_out = false;
 
     let mut idx = 0usize;
@@ -548,6 +560,15 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
             "--boarded" => boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--verify-cmd" => {
                 verify_cmd_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--train-max-issues" => {
+                train_max_issues_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--train-max-files" => {
+                train_max_files_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
+            "--train-max-lines" => {
+                train_max_lines_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
             }
             "--json" => {
                 json_out = true;
@@ -580,6 +601,11 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         Some(raw) => Some(raw),
         None => None,
     };
+    let train_limits = resolve_init_train_limits(
+        train_max_issues_raw.as_deref(),
+        train_max_files_raw.as_deref(),
+        train_max_lines_raw.as_deref(),
+    )?;
 
     Ok(ParseOutcome::Args(InitArgs {
         concert_id,
@@ -596,8 +622,33 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         adopt_train,
         boarded_csv,
         verify_cmd,
+        train_limits,
         json_out,
     }))
+}
+
+fn resolve_init_train_limits(
+    max_issues_raw: Option<&str>,
+    max_files_raw: Option<&str>,
+    max_lines_raw: Option<&str>,
+) -> Result<TrainLimits, CmdError> {
+    let max_issues = match max_issues_raw {
+        Some(raw) => parse_positive_train_limit("--train-max-issues", raw)?,
+        None => match env::var("SYMPHONY_TRAIN_MAX")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            Some(env_raw) => parse_positive_train_limit("SYMPHONY_TRAIN_MAX", &env_raw)?,
+            None => DEFAULT_TRAIN_MAX_ISSUES,
+        },
+    };
+    let max_files = max_files_raw
+        .map(|raw| parse_positive_train_limit("--train-max-files", raw))
+        .transpose()?;
+    let max_lines = max_lines_raw
+        .map(|raw| parse_positive_train_limit("--train-max-lines", raw))
+        .transpose()?;
+    Ok(TrainLimits::new(max_issues, max_files, max_lines)?)
 }
 
 struct InitRollbackGuard<'a> {
@@ -874,6 +925,7 @@ fn execute_locked_init<Out: Write>(
             receipt: loaded.receipt,
             dag: loaded.dag,
             admission: loaded.admission,
+            train_limits: args.train_limits,
             now,
         },
         &all_claims,
@@ -1014,6 +1066,10 @@ fn write_init_output<Out: Write>(
             transition.state.active_train.to_json(),
         );
         out.insert(
+            String::from("train_limits"),
+            transition.state.effective_train_limits().to_json(),
+        );
+        out.insert(
             String::from("merged_tasks"),
             str_vec_json(&transition.state.merged_tasks),
         );
@@ -1137,6 +1193,12 @@ fn cmd_status<Out: Write>(raw_args: &[String], stdout: &mut Out) -> Result<(), C
         merged_caps.insert(k.clone(), v);
     }
 
+    let active_review = resolve_train_status_view(&rt.git, &state, &state.active_train)?;
+    let mut in_flight_views = Vec::with_capacity(state.in_flight_trains.len());
+    for train in &state.in_flight_trains {
+        in_flight_views.push(resolve_train_status_view(&rt.git, &state, train)?);
+    }
+
     if args.json_out {
         let out = build_status_json(
             &state,
@@ -1147,14 +1209,18 @@ fn cmd_status<Out: Write>(raw_args: &[String], stdout: &mut Out) -> Result<(), C
             all_claims.len(),
             &open_discoveries,
             &details,
+            &active_review,
+            &in_flight_views,
         );
         write_json_out(stdout, &out)
     } else {
         let repo_label = effective_repo.unwrap_or("unscoped");
+        let active_review_label = format_train_review_summary(&active_review.review);
         let text = format!(
             concat!(
                 "Concert: {} (epoch {}, repo {})\n",
                 "  active_train:     {} ({})\n",
+                "  active_review:    {}\n",
                 "  in_flight_trains: {}\n",
                 "  landed_trains:    {}\n",
                 "  merged_tasks:     {}\n",
@@ -1169,6 +1235,7 @@ fn cmd_status<Out: Write>(raw_args: &[String], stdout: &mut Out) -> Result<(), C
             repo_label,
             state.active_train.branch,
             state.active_train.worktree,
+            active_review_label,
             state.in_flight_trains.len(),
             state.landed_trains.len(),
             state.merged_tasks.len(),
@@ -1181,6 +1248,67 @@ fn cmd_status<Out: Write>(raw_args: &[String], stdout: &mut Out) -> Result<(), C
             details.withheld.len(),
         );
         write_text(stdout, &text)
+    }
+}
+
+struct TrainStatusView {
+    head_sha: Option<Oid>,
+    review: TrainReviewStatus,
+}
+
+fn resolve_train_status_view(
+    git: &GitAdapter,
+    state: &ConcertState,
+    train: &TrainInfo,
+) -> Result<TrainStatusView, CmdError> {
+    let branch_spec = format!("refs/heads/{}^{{commit}}", train.branch);
+    let head_sha = git
+        .ref_oid(&branch_spec)?
+        .map(|raw| Oid::parse(&raw))
+        .transpose()?;
+    let review = compute_train_review_status(state, &train.slug, head_sha.as_ref());
+    Ok(TrainStatusView { head_sha, review })
+}
+
+fn train_info_with_review_json(train: &TrainInfo, view: &TrainStatusView) -> JsonValue {
+    let mut obj = match train.to_json() {
+        JsonValue::Object(map) => map,
+        _ => JsonObject::new(),
+    };
+    obj.insert(
+        String::from("head_sha"),
+        JsonValue::from(view.head_sha.as_ref().map(Oid::as_str)),
+    );
+    obj.insert(
+        String::from("latest_review"),
+        view.review
+            .latest_review
+            .as_ref()
+            .map_or(JsonValue::Null, TrainReviewRecord::to_json),
+    );
+    obj.insert(
+        String::from("review_current"),
+        JsonValue::from(view.review.review_current),
+    );
+    JsonValue::Object(obj)
+}
+
+fn format_train_review_summary(review: &TrainReviewStatus) -> String {
+    match &review.latest_review {
+        None => String::from("none"),
+        Some(rec) => {
+            let freshness = if review.review_current {
+                "current"
+            } else {
+                "stale"
+            };
+            format!(
+                "{} ({freshness}, {} @ {})",
+                rec.verdict,
+                rec.reviewer,
+                rec.sha.short()
+            )
+        }
     }
 }
 
@@ -1197,8 +1325,10 @@ fn build_status_json(
     all_claims_count: usize,
     open_discoveries: &[&DiscoveryTicket],
     details: &FrontierDetails,
+    active_review: &TrainStatusView,
+    in_flight_views: &[TrainStatusView],
 ) -> JsonValue {
-    let mut out = build_status_state_fields(state);
+    let mut out = build_status_state_fields(state, active_review, in_flight_views);
     out.insert(
         String::from("execution_repo"),
         JsonValue::from(effective_repo),
@@ -1243,7 +1373,11 @@ fn build_status_json(
     JsonValue::Object(out)
 }
 
-fn build_status_state_fields(state: &ConcertState) -> JsonObject {
+fn build_status_state_fields(
+    state: &ConcertState,
+    active_review: &TrainStatusView,
+    in_flight_views: &[TrainStatusView],
+) -> JsonObject {
     let mut out = JsonObject::new();
     out.insert(
         String::from("concert_id"),
@@ -1266,14 +1400,22 @@ fn build_status_state_fields(state: &ConcertState) -> JsonObject {
         String::from("verify_cmd"),
         JsonValue::from(state.verify_cmd.as_deref()),
     );
-    out.insert(String::from("active_train"), state.active_train.to_json());
+    out.insert(
+        String::from("active_train"),
+        train_info_with_review_json(&state.active_train, active_review),
+    );
+    out.insert(
+        String::from("train_limits"),
+        state.effective_train_limits().to_json(),
+    );
     out.insert(
         String::from("in_flight_trains"),
         JsonValue::Array(
             state
                 .in_flight_trains
                 .iter()
-                .map(TrainInfo::to_json)
+                .zip(in_flight_views.iter())
+                .map(|(train, view)| train_info_with_review_json(train, view))
                 .collect(),
         ),
     );
@@ -1307,18 +1449,11 @@ fn build_status_state_fields(state: &ConcertState) -> JsonObject {
     );
     out.insert(
         String::from("train_issues"),
-        JsonValue::Object(
-            state
-                .train_issues
-                .iter()
-                .map(|(slug, recs)| {
-                    (
-                        slug.clone(),
-                        JsonValue::Array(recs.iter().map(TrainIssueRecord::to_json).collect()),
-                    )
-                })
-                .collect(),
-        ),
+        train_issues_status_json(&state.train_issues),
+    );
+    out.insert(
+        String::from("train_reviews"),
+        train_reviews_status_json(&state.train_reviews),
     );
     out.insert(
         String::from("ejected_tasks"),
@@ -1331,6 +1466,36 @@ fn build_status_state_fields(state: &ConcertState) -> JsonObject {
         ),
     );
     out
+}
+
+fn train_issues_status_json(train_issues: &BTreeMap<String, Vec<TrainIssueRecord>>) -> JsonValue {
+    JsonValue::Object(
+        train_issues
+            .iter()
+            .map(|(slug, recs)| {
+                (
+                    slug.clone(),
+                    JsonValue::Array(recs.iter().map(TrainIssueRecord::to_json).collect()),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn train_reviews_status_json(
+    train_reviews: &BTreeMap<String, Vec<TrainReviewRecord>>,
+) -> JsonValue {
+    JsonValue::Object(
+        train_reviews
+            .iter()
+            .map(|(slug, recs)| {
+                (
+                    slug.clone(),
+                    JsonValue::Array(recs.iter().map(TrainReviewRecord::to_json).collect()),
+                )
+            })
+            .collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------

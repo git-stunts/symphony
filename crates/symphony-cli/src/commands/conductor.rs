@@ -1,5 +1,5 @@
 //! Conductor and dispatcher CLI subcommands:
-//! `flip-train`, `mark-landed`, `eject`, `reconcile`, `discoveries`,
+//! `flip-train`, `record-review`, `mark-landed`, `eject`, `reconcile`, `discoveries`,
 //! `discovery-add`, and `discovery-resolve` (`discovery-ack`).
 
 use std::collections::BTreeMap;
@@ -13,12 +13,13 @@ use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::{
     ClaimPayload, ConcertId, ConcertState, DagContainer, DiscoveriesContainer, DiscoveryKind,
-    IssueId, IssueSelector, Oid, TrainInfo, TrainSlug, normalize_issue_key,
+    IssueId, IssueSelector, Oid, ReviewVerdict, TrainInfo, TrainSlug, normalize_issue_key,
 };
 use symphony_core::state::{
     AncestryProbe, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput,
-    FlipTrainInput, MarkLandedInput, ReconcileInput, apply_discovery_add, apply_discovery_resolve,
-    apply_eject, apply_flip_train, apply_mark_landed, apply_reconcile, filter_discoveries,
+    FlipTrainInput, MarkLandedInput, ReconcileInput, RecordReviewInput, RecordReviewTransition,
+    apply_discovery_add, apply_discovery_resolve, apply_eject, apply_flip_train, apply_mark_landed,
+    apply_reconcile, apply_record_review, filter_discoveries, find_reviewable_train,
     plan_mark_landed_ancestry, resolve_issue_selector, validate_eject_boarding,
     verify_mark_landed_ancestry,
 };
@@ -32,6 +33,7 @@ const MAX_EVIDENCE_BYTES: u64 = 16_384;
 
 const USAGE_FLIP_TRAIN: &str =
     "usage: git symphony flip-train --concert <id> [--next <slug>] [--json]\n";
+const USAGE_RECORD_REVIEW: &str = "usage: git symphony record-review --concert <id> --train <slug> --reviewer <name> --verdict <READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED> --sha <commit> [--evidence <ref>] [--json]\n";
 const USAGE_MARK_LANDED: &str =
     "usage: git symphony mark-landed --concert <id> --train <slug> [--base-ref <ref>] [--json]\n";
 const USAGE_EJECT: &str = "usage: git symphony eject --concert <id> --train <slug> --issue <owner/repo#N|N> --merge-sha <sha> --reason <text> [--json]\n";
@@ -52,6 +54,7 @@ pub fn dispatch(
 ) -> Option<u8> {
     let result = match cmd {
         "flip-train" => run_flip_train(args, cwd, stdout),
+        "record-review" => run_record_review(args, cwd, stdout),
         "mark-landed" => run_mark_landed(args, cwd, stdout),
         "eject" => run_eject(args, cwd, stdout),
         "reconcile" => run_reconcile(args, cwd, stdout),
@@ -410,6 +413,230 @@ fn execute_flip_train(
     }
 
     Ok(transition)
+}
+
+// ---------------------------------------------------------------------------
+// record-review
+// ---------------------------------------------------------------------------
+
+struct RecordReviewArgs {
+    concert_id: ConcertId,
+    train_slug: TrainSlug,
+    reviewer: String,
+    verdict: ReviewVerdict,
+    sha_raw: String,
+    evidence: Option<String>,
+    json_out: bool,
+}
+
+fn parse_record_review_args(args: &[String]) -> Result<Option<RecordReviewArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut train_raw: Option<&str> = None;
+    let mut reviewer_raw: Option<&str> = None;
+    let mut verdict_raw: Option<&str> = None;
+    let mut sha_raw: Option<&str> = None;
+    let mut evidence_raw: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--train" => train_raw = Some(next_opt_value(args, &mut idx, "--train")?),
+            "--reviewer" => reviewer_raw = Some(next_opt_value(args, &mut idx, "--reviewer")?),
+            "--verdict" => verdict_raw = Some(next_opt_value(args, &mut idx, "--verdict")?),
+            "--sha" => sha_raw = Some(next_opt_value(args, &mut idx, "--sha")?),
+            "--evidence" => evidence_raw = Some(next_opt_value(args, &mut idx, "--evidence")?),
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "record-review: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("record-review: --concert is required"));
+    };
+    let Some(train_str) = train_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("record-review: --train is required"));
+    };
+    let Some(reviewer_str) = reviewer_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("record-review: --reviewer is required"));
+    };
+    let Some(verdict_str) = verdict_raw else {
+        return Err(CmdError::usage("record-review: --verdict is required"));
+    };
+    let Some(sha_str) = sha_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("record-review: --sha is required"));
+    };
+
+    let concert_id = ConcertId::parse(cid_str)?;
+    let train_slug = TrainSlug::normalize(&concert_id, train_str)?;
+    let verdict = ReviewVerdict::parse(verdict_str)?;
+    let evidence = evidence_raw.filter(|s| !s.is_empty()).map(str::to_owned);
+
+    Ok(Some(RecordReviewArgs {
+        concert_id,
+        train_slug,
+        reviewer: reviewer_str.to_owned(),
+        verdict,
+        sha_raw: sha_str.to_owned(),
+        evidence,
+        json_out,
+    }))
+}
+
+fn run_record_review(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_record_review_args(args)? else {
+        return write_out(stdout, USAGE_RECORD_REVIEW);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+
+    let transition = with_locked(
+        &rt.locks,
+        format!("record-review {cid}/{slug}"),
+        vec![format!("symphony/concerts/{cid}/state")],
+        || execute_record_review(&rt, &parsed),
+    )?;
+
+    format_record_review_output(stdout, &parsed, &transition)
+}
+
+fn execute_record_review(
+    rt: &RuntimeEnv,
+    parsed: &RecordReviewArgs,
+) -> Result<RecordReviewTransition, CmdError> {
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+    let state_ref = cid.state_ref();
+    let (state_oid, state_json) =
+        read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+    let state = ConcertState::from_json_str(&state_json)?;
+
+    let train = find_reviewable_train(&state, slug).map_err(|err| match err {
+        DomainError::TrainAlreadyLanded { concert_id, slug } => CmdError::domain(format!(
+            "record-review: train '{slug}' is already landed in concert '{concert_id}'"
+        )),
+        DomainError::TrainNotFound { concert_id, slug } => CmdError::domain(format!(
+            "record-review: train '{slug}' not found in concert '{concert_id}'"
+        )),
+        other => CmdError::from(other),
+    })?;
+
+    let branch_commit_spec = format!("refs/heads/{}^{{commit}}", train.branch);
+    let Some(raw_train_head) = rt.git.ref_oid(&branch_commit_spec)? else {
+        return Err(CmdError::domain(format!(
+            "record-review: train branch '{}' (refs/heads/{}) does not exist",
+            train.branch, train.branch
+        )));
+    };
+    let train_head_sha = Oid::parse(&raw_train_head)?;
+
+    let Ok(resolved_sha_str) = rt.git.resolve_commit(&parsed.sha_raw, None) else {
+        return Err(CmdError::domain(format!(
+            "record-review: --sha '{}' cannot be resolved to a commit",
+            parsed.sha_raw
+        )));
+    };
+    let resolved_sha = Oid::parse(&resolved_sha_str)?;
+
+    let transition = apply_record_review(
+        &state,
+        &RecordReviewInput {
+            train_slug: slug.clone(),
+            reviewer: parsed.reviewer.clone(),
+            verdict: parsed.verdict,
+            sha: resolved_sha,
+            train_head_sha,
+            evidence: parsed.evidence.clone(),
+            now: rt.clock.now_iso(),
+        },
+    )?;
+
+    let commit_msg = format!(
+        "symphony({cid}): record-review {} {} {} epoch={}",
+        slug, transition.review.reviewer, transition.review.verdict, transition.state.epoch
+    );
+    rt.git.ref_write_json_cas(
+        &state_ref,
+        &transition.state.to_json_pretty(),
+        state_oid.as_deref(),
+        &commit_msg,
+    )?;
+
+    Ok(transition)
+}
+
+fn format_record_review_output(
+    stdout: &mut dyn Write,
+    parsed: &RecordReviewArgs,
+    transition: &RecordReviewTransition,
+) -> Result<(), CmdError> {
+    if parsed.json_out {
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("record-review"));
+        obj.insert(
+            String::from("concert_id"),
+            JsonValue::from(parsed.concert_id.as_str()),
+        );
+        obj.insert(
+            String::from("train"),
+            JsonValue::from(transition.train.slug.as_str()),
+        );
+        obj.insert(
+            String::from("train_branch"),
+            JsonValue::from(transition.train.branch.as_str()),
+        );
+        obj.insert(
+            String::from("reviewer"),
+            JsonValue::from(transition.review.reviewer.as_str()),
+        );
+        obj.insert(
+            String::from("verdict"),
+            JsonValue::from(transition.review.verdict.as_str()),
+        );
+        obj.insert(
+            String::from("sha"),
+            JsonValue::from(transition.review.sha.as_str()),
+        );
+        obj.insert(
+            String::from("evidence"),
+            JsonValue::from(transition.review.evidence.as_deref()),
+        );
+        obj.insert(
+            String::from("recorded_at"),
+            JsonValue::from(transition.review.recorded_at.as_str()),
+        );
+        obj.insert(String::from("review_current"), JsonValue::from(true));
+        obj.insert(
+            String::from("epoch"),
+            JsonValue::from(transition.state.epoch),
+        );
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        let mut msg = format!(
+            "Recorded review for train {} ({}) in concert {} (epoch {})\n  reviewer: {}\n  verdict:  {}\n  sha:      {}\n",
+            transition.train.slug,
+            transition.train.branch,
+            parsed.concert_id,
+            transition.state.epoch,
+            transition.review.reviewer,
+            transition.review.verdict,
+            transition.review.sha,
+        );
+        if let Some(evidence) = &transition.review.evidence {
+            let _ = writeln!(msg, "  evidence: {evidence}");
+        }
+        write_out(stdout, &msg)
+    }
 }
 
 // ---------------------------------------------------------------------------
