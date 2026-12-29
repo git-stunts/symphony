@@ -79,9 +79,13 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
     "$SYMPHONY_BIN" init --concert rev2 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
 
     local train_wt="${wt}/rev2/train-a"
-    local main_head train_head state_before
+    local main_head train_head state_before c1 wt_c1 br_c1
     main_head=$(git rev-parse --verify refs/heads/main)
-    commit_file_in_wt "$train_wt" "work.txt" "v1" "train commit"
+    c1=$("$SYMPHONY_BIN" claim-next --concert rev2 --holder w1 --json)
+    wt_c1=$(jq -r '.worktree' <<<"$c1")
+    br_c1=$(jq -r '.branch' <<<"$c1")
+    commit_file_in_wt "$wt_c1" "work.txt" "v1" "train commit"
+    "$SYMPHONY_BIN" merge-to-train --concert rev2 --issue 1 --branch "$br_c1" >/dev/null
     train_head=$(git -C "$train_wt" rev-parse --verify HEAD)
     state_before=$(git rev-parse refs/symphony/concerts/rev2/state)
 
@@ -102,8 +106,9 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
     state_after=$(git rev-parse refs/symphony/concerts/rev2/state)
     assert_eq "$state_before" "$state_after" "refusals must not mutate concert state"
 
-    # Flip train a -> b, remove train a branch ref -> missing branch fails closed with exit 1.
+    # Flip train a -> b, merge train/rev2/a into main (for mark-landed ancestry), then delete branch ref.
     "$SYMPHONY_BIN" flip-train --concert rev2 >/dev/null
+    git merge --no-ff -m "land train a" train/rev2/a >/dev/null
     git worktree remove --force "$train_wt"
     git branch -D train/rev2/a >/dev/null
     if "$SYMPHONY_BIN" record-review --concert rev2 --train a --reviewer baker-street \
