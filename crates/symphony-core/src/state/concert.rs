@@ -35,14 +35,14 @@ pub struct InitInput {
     pub explicit_repo: Option<RepoSlug>,
     /// Operator `--sem-capacity` configuration.
     pub sem_capacities: BTreeMap<String, u64>,
-    /// Per-concert train backpressure and capacity limits (`train_limits`).
-    pub train_limits: TrainLimits,
     /// Managed worktrees base directory.
     pub worktrees_dir: String,
     /// Optional remote name for multi-clone coordination.
     pub remote: Option<String>,
     /// Base branch name (e.g. `main`).
     pub base_branch: String,
+    /// Optional operator-configured pre-boarding verification command (`--verify-cmd`).
+    pub verify_cmd: Option<String>,
     /// Initial train slug (defaults to `a` when not adopting).
     pub train_slug: TrainSlug,
     /// Active train branch name (`train/<cid>/<slug>` or adopted branch).
@@ -61,6 +61,8 @@ pub struct InitInput {
     pub dag: TaskaliskDag,
     /// Pre-evaluated admission record for the DAG.
     pub admission: DagAdmission,
+    /// Configured hard train boarding limits persisted in concert state.
+    pub train_limits: TrainLimits,
     /// Deterministic UTC ISO-8601 timestamp.
     pub now: String,
 }
@@ -225,7 +227,7 @@ pub fn init_concert(
         input.admission,
     );
 
-    let train_limits = TrainLimits::new(input.train_limits.max_in_flight_trains)?;
+    let train_limits = input.train_limits.validate()?;
 
     let mut seen_shas = BTreeSet::new();
     let mut merged_tasks = Vec::new();
@@ -268,10 +270,10 @@ pub fn init_concert(
         roadmap: input.roadmap.filter(|s| !s.is_empty()),
         execution_repo: exec_repo,
         sem_capacities: input.sem_capacities,
-        train_limits,
         worktrees_dir: input.worktrees_dir,
         remote: input.remote.filter(|s| !s.is_empty()),
         base_branch: input.base_branch.clone(),
+        verify_cmd: input.verify_cmd.filter(|s| !s.trim().is_empty()),
         epoch: 1,
         created_at: input.now.clone(),
         updated_at: input.now.clone(),
@@ -294,6 +296,7 @@ pub fn init_concert(
         train_issues,
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
+        train_limits: Some(train_limits),
     };
 
     let discoveries = DiscoveriesContainer::new(input.concert_id);

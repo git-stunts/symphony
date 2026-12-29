@@ -21,7 +21,7 @@ use symphony_core::graph::{
 use symphony_core::json::{JsonObject, JsonValue};
 use symphony_core::model::{
     ClaimPayload, ConcertId, DiscoveryKind, DiscoveryStatus, EjectionHoldStatus, IssueId, Oid,
-    TaskaliskDag, TrainSlug,
+    TaskaliskDag, TrainLimits, TrainSlug,
 };
 use symphony_core::state::{
     ClaimNextInput, DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput,
@@ -87,10 +87,10 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             roadmap: None,
             explicit_repo: None,
             sem_capacities: BTreeMap::new(),
-            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/ejl1/a".to_owned(),
             train_worktree: "/tmp/wt/ejl1/train-a".to_owned(),
@@ -100,6 +100,7 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             receipt: None,
             dag,
             admission,
+            train_limits: TrainLimits::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -459,10 +460,10 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
             roadmap: None,
             explicit_repo: None,
             sem_capacities: BTreeMap::new(),
-            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/ejcase/a".to_owned(),
             train_worktree: "/tmp/wt/ejcase/train-a".to_owned(),
@@ -472,6 +473,7 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
             receipt: None,
             dag,
             admission: adm,
+            train_limits: TrainLimits::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -707,7 +709,12 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     state = m1b.state;
 
     // Train a is still in-flight (cap = 1) -> bumping cap to 2 lets us exercise duplicate-slug check.
-    state.train_limits.max_in_flight_trains = 2;
+    state.train_limits = Some(
+        state
+            .effective_train_limits()
+            .with_max_in_flight_trains(2)
+            .expect("cap 2"),
+    );
     let dup_flip = apply_flip_train(
         &state,
         &FlipTrainInput {
@@ -814,10 +821,10 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
             roadmap: None,
             explicit_repo: None,
             sem_capacities: BTreeMap::new(),
-            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/deep1/a".to_owned(),
             train_worktree: "/tmp/wt/deep1/train-a".to_owned(),
@@ -827,6 +834,7 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
             receipt: None,
             dag,
             admission: adm,
+            train_limits: TrainLimits::default(),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],

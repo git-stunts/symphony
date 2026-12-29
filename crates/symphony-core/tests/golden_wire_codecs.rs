@@ -33,7 +33,6 @@ fn golden_bash_concert_state_round_trips_with_exact_wire_schema() {
   "roadmap": "git-stunts/symphony#17",
   "execution_repo": "git-stunts/symphony",
   "sem_capacities": { "gpu": 2, "net": 1 },
-  "train_limits": { "max_in_flight_trains": 1 },
   "worktrees_dir": "/tmp/symphony-wt",
   "remote": "origin",
   "base_branch": "main",

@@ -624,6 +624,26 @@ impl GitAdapter {
             .collect())
     }
 
+    /// Returns raw NUL-delimited `git diff --numstat -z <base>...<head> --` bytes.
+    ///
+    /// Uses Git's three-dot merge-base range (`merge-base(base, head)..head`) so unrelated commits
+    /// added onto `base` after branching do not skew the measured diff size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] if `git diff` fails (e.g. an unresolvable ref or missing merge base).
+    pub fn diff_numstat_z(
+        &self,
+        base: &str,
+        head: &str,
+        in_dir: Option<&Path>,
+    ) -> Result<Vec<u8>, GitError> {
+        let dir = in_dir.unwrap_or(&self.repo_dir);
+        let range = format!("{base}...{head}");
+        let out = self.run_checked(dir, &["diff", "--numstat", "-z", &range, "--"])?;
+        Ok(out.stdout)
+    }
+
     /// Lists all registered Git worktrees using `git worktree list --porcelain -z`.
     ///
     /// # Errors

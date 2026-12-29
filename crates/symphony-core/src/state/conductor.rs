@@ -295,7 +295,7 @@ fn validate_flip_train_preconditions(state: &ConcertState) -> Result<(), DomainE
             .collect();
         return Err(DomainError::MaxInFlightTrainsReached {
             concert_id: state.concert_id.as_str().to_owned(),
-            max_in_flight_trains: state.train_limits.max_in_flight_trains,
+            max_in_flight_trains: state.effective_train_limits().max_in_flight_trains,
             in_flight_trains,
         });
     }

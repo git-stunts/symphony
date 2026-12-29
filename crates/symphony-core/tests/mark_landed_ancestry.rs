@@ -46,10 +46,10 @@ fn base_state(cid: &str, active_slug: &str) -> ConcertState {
         roadmap: None,
         execution_repo: Some(RepoSlug::parse("example/demo").expect("repo")),
         sem_capacities: BTreeMap::new(),
-        train_limits: symphony_core::model::TrainLimits::default(),
         worktrees_dir: String::from("/tmp/wt"),
         remote: None,
         base_branch: String::from("main"),
+        verify_cmd: None,
         epoch: 1,
         created_at: NOW.to_owned(),
         updated_at: NOW.to_owned(),
@@ -63,6 +63,7 @@ fn base_state(cid: &str, active_slug: &str) -> ConcertState {
         train_issues,
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
+        train_limits: None,
     }
 }
 

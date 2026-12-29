@@ -279,10 +279,10 @@ impl SeededConcert {
             roadmap: None,
             execution_repo: Some(RepoSlug::parse(repo_slug).expect("repo slug")),
             sem_capacities: BTreeMap::new(),
-            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: wt_root.to_string_lossy().into_owned(),
             remote: None,
             base_branch: String::from("main"),
+            verify_cmd: None,
             epoch: 1,
             created_at: FIXED_NOW.to_owned(),
             updated_at: FIXED_NOW.to_owned(),
@@ -305,6 +305,7 @@ impl SeededConcert {
             train_issues,
             train_reviews: BTreeMap::new(),
             ejected_tasks: Vec::new(),
+            train_limits: None,
         };
 
         let dag_json = build_demo_dag(repo_slug, nodes, edges);
@@ -526,7 +527,12 @@ fn flip_train_supports_explicit_next_slug_and_z_to_t27_progression() {
     );
     // Allow 3 unlanded trains so this test exercises b -> z -> t27 -> t28 slug progression.
     let mut st_prog = seeded.read_state();
-    st_prog.train_limits.max_in_flight_trains = 3;
+    st_prog.train_limits = Some(
+        st_prog
+            .effective_train_limits()
+            .with_max_in_flight_trains(3)
+            .expect("cap 3"),
+    );
     seeded.write_state(&st_prog);
     seeded.board_task("example/demo#1", 1, "f1.txt", "task 1\n");
 

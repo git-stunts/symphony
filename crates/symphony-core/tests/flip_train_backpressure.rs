@@ -63,6 +63,7 @@ fn init_bp_concert(cid: &str, train_limits: TrainLimits) -> (DagContainer, Conce
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: format!("train/{cid}/a"),
             train_worktree: format!("/tmp/wt/{cid}/train-a"),
@@ -137,35 +138,23 @@ fn parse_max_in_flight_trains_accepts_positive_ints_and_rejects_invalid() {
 fn train_limits_json_defaults_legacy_states_to_one_and_rejects_zero() {
     // Oracle: Issue #26 Edge — legacy state without train_limits defaults to 1.
     assert_eq!(DEFAULT_MAX_IN_FLIGHT_TRAINS, 1);
-    assert_eq!(
-        TrainLimits::from_json(None).expect("missing defaults to 1"),
-        TrainLimits {
-            max_in_flight_trains: 1
-        }
-    );
-    assert_eq!(
-        TrainLimits::from_json(Some(&JsonValue::Null)).expect("null defaults to 1"),
-        TrainLimits {
-            max_in_flight_trains: 1
-        }
-    );
     let empty_obj = parse_json("{}").expect("json");
     assert_eq!(
-        TrainLimits::from_json(Some(&empty_obj)).expect("empty object defaults to 1"),
-        TrainLimits {
-            max_in_flight_trains: 1
-        }
+        TrainLimits::from_json(&empty_obj)
+            .expect("empty object defaults to 1")
+            .max_in_flight_trains,
+        1
     );
 
     let zero_obj = parse_json(r#"{"max_in_flight_trains": 0}"#).expect("json");
     assert!(matches!(
-        TrainLimits::from_json(Some(&zero_obj)),
+        TrainLimits::from_json(&zero_obj),
         Err(UsageError::InvalidPayload { .. })
     ));
 
     let wrong_type = parse_json("42").expect("json");
     assert!(matches!(
-        TrainLimits::from_json(Some(&wrong_type)),
+        TrainLimits::from_json(&wrong_type),
         Err(UsageError::InvalidPayload { .. })
     ));
 
@@ -176,8 +165,9 @@ fn train_limits_json_defaults_legacy_states_to_one_and_rejects_zero() {
         map.remove("train_limits");
     }
     let decoded = ConcertState::from_json(&val).expect("legacy concert state decodes");
+    assert_eq!(decoded.train_limits, None);
     assert_eq!(decoded.max_in_flight_trains(), 1);
-    assert_eq!(decoded.train_limits.max_in_flight_trains, 1);
+    assert_eq!(decoded.effective_train_limits().max_in_flight_trains, 1);
 }
 
 #[test]
@@ -194,10 +184,12 @@ fn init_concert_rejects_zero_max_in_flight_trains_with_usage_error() {
             sem_capacities: BTreeMap::new(),
             train_limits: TrainLimits {
                 max_in_flight_trains: 0,
+                ..TrainLimits::default()
             },
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/bad0/a".to_owned(),
             train_worktree: "/tmp/wt/bad0/train-a".to_owned(),
@@ -279,7 +271,12 @@ fn apply_flip_train_default_cap_one_refuses_second_in_flight_and_unblocks_after_
 #[test]
 fn apply_flip_train_custom_cap_two_allows_two_refuses_third_and_refresh_dag_preserves_limits() {
     // Oracle: Issue #26 Edge — cap 2 allows 2 unlanded trains, refuses 3rd naming a and b, survives refresh-dag.
-    let (dag, state) = init_bp_concert("cap2", TrainLimits::new(2).expect("cap 2"));
+    let (dag, state) = init_bp_concert(
+        "cap2",
+        TrainLimits::default()
+            .with_max_in_flight_trains(2)
+            .expect("cap 2"),
+    );
     assert_eq!(state.max_in_flight_trains(), 2);
 
     // Verify refresh-dag preserves train_limits.

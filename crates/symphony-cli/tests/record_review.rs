@@ -561,12 +561,60 @@ fn record_review_resolves_short_and_full_sha_in_sha1_and_sha256_repos() {
     }
 }
 
+fn board_one_issue(repo: &Path, cid: &str, holder: &str, file: &str) -> String {
+    let claim = parse_stdout_json(&run_cli(
+        repo,
+        &["claim-next", "--concert", cid, "--holder", holder, "--json"],
+    ));
+    let issue = claim
+        .get("issue")
+        .and_then(JsonValue::as_str)
+        .expect("issue")
+        .to_owned();
+    let wt = PathBuf::from(
+        claim
+            .get("worktree")
+            .and_then(JsonValue::as_str)
+            .expect("worktree"),
+    );
+    let branch = claim
+        .get("branch")
+        .and_then(JsonValue::as_str)
+        .expect("branch")
+        .to_owned();
+    commit_file(&wt, file, "boarded work\n", &format!("implement {issue}"));
+    let board = run_cli(
+        repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            cid,
+            "--issue",
+            &issue,
+            "--branch",
+            &branch,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        board.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&board)
+    );
+    parse_stdout_json(&board)
+        .get("merge_sha")
+        .and_then(JsonValue::as_str)
+        .expect("merge_sha")
+        .to_owned()
+}
+
 #[test]
 fn record_review_supports_in_flight_trains_and_tracks_their_staleness_independently() {
     // Oracle: Issue #12 acceptance — record-review & status work on active AND in-flight trains.
     let tmp = TempDir::new("inflight");
     let (repo, _wt, train_a_wt) = init_concert_fixture(&tmp, "fl1", None);
-    let head_a = board_task_on_active_train(&repo, "fl1", "a.txt", "train a\n");
+    let head_a = board_one_issue(&repo, "fl1", "w1", "a.txt");
 
     // Flip train a -> b so a becomes in-flight and b becomes active.
     let flip = run_cli(&repo, &["flip-train", "--concert", "fl1", "--json"]);
@@ -735,7 +783,7 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     );
 
     // 5. Missing train branch ref -> fail closed with exit 1!
-    // Flip a -> b, merge train/ref1/a into main (so mark-landed ancestry holds later),
+    // Flip a -> b, merge train/ref1/a to main so mark-landed (#13) can verify ancestry later,
     // then delete train/ref1/a's branch ref cleanly.
     assert_eq!(
         run_cli(&repo, &["flip-train", "--concert", "ref1"])
