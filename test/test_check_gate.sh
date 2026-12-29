@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+TEST_BASE=$(basename -- "${BASH_SOURCE[0]}")
+TEST_SCRIPT_PATH="${SCRIPT_DIR}/${TEST_BASE}"
+export TEST_SCRIPT_PATH
 # shellcheck source=lib/harness.sh
 source "${SCRIPT_DIR}/lib/harness.sh"
 
