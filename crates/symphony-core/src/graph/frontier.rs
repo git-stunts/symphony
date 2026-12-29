@@ -1,0 +1,763 @@
+//! Authoritative rolling frontier evaluation, `.holds`/`.meters` admission checks,
+//! transitive prerequisite satisfaction, and iterative downstream impact analysis.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::json::{JsonObject, JsonValue};
+use crate::model::identifiers::{issue_number_of, normalize_issue_key, repo_of_issue};
+use crate::model::state::str_vec_to_json;
+use crate::model::{
+    AdmissionNode, ClaimPayload, ConcertState, DagContainer, DagNode, EjectionHold, MeterRequest,
+};
+
+/// Sentinel rank/index value matching Bash `999999` fallback when sorting unranked nodes.
+const UNRANKED_SORT_SENTINEL: u64 = 999_999;
+
+/// Read-only state context required to evaluate the frontier (supports both full
+/// [`ConcertState`] and minimal empty-state probes).
+#[derive(Debug, Clone, Default)]
+pub struct FrontierContext<'a> {
+    /// Declared execution repository (`owner/repo`), if any.
+    pub execution_repo: Option<&'a str>,
+    /// Operator semaphore capacities from concert state.
+    pub sem_capacities: Option<&'a BTreeMap<String, u64>>,
+    /// Merged tasks in this concert.
+    pub merged_tasks: &'a [String],
+    /// Parked task keys in this concert.
+    pub parked_keys: Vec<String>,
+    /// Active ejection holds keyed by original issue ID.
+    pub ejection_holds: Option<&'a BTreeMap<String, EjectionHold>>,
+}
+
+impl<'a> FrontierContext<'a> {
+    /// Builds a [`FrontierContext`] directly from a [`ConcertState`].
+    pub fn from_state(state: &'a ConcertState) -> Self {
+        Self {
+            execution_repo: state
+                .execution_repo
+                .as_ref()
+                .map(crate::model::RepoSlug::as_str),
+            sem_capacities: Some(&state.sem_capacities),
+            merged_tasks: state.merged_tasks.as_slice(),
+            parked_keys: state.parked_tasks.keys().cloned().collect(),
+            ejection_holds: Some(&state.ejection_holds),
+        }
+    }
+}
+
+/// An eligible (claimable) task on the ranked rolling frontier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierEntry {
+    /// Original canonical issue identifier from the DAG node.
+    pub id: String,
+    /// Numeric issue number (0 when non-numeric).
+    pub issue_num: u64,
+    /// Issue title.
+    pub title: String,
+    /// Topological wave index.
+    pub wave: u64,
+    /// Optional Taskalisk rank.
+    pub rank: Option<u64>,
+    /// Whether this node lies on the DAG critical path.
+    pub on_critical_path: bool,
+    /// Number of distinct direct downstream dependents.
+    pub unlocks_count: usize,
+    /// Taskalisk exclusive `.holds` keys required by this task.
+    pub holds: Vec<String>,
+    /// Taskalisk capacity-limited `.meters` required by this task.
+    pub meters: Vec<MeterRequest>,
+}
+
+impl FrontierEntry {
+    /// Serializes this [`FrontierEntry`] to wire-compatible JSON matching Bash `frontier --json`.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = JsonObject::new();
+        map.insert("id".to_owned(), JsonValue::from(self.id.as_str()));
+        map.insert("issue_num".to_owned(), JsonValue::from(self.issue_num));
+        map.insert("title".to_owned(), JsonValue::from(self.title.as_str()));
+        map.insert("wave".to_owned(), JsonValue::from(self.wave));
+        map.insert("rank".to_owned(), JsonValue::from(self.rank));
+        map.insert(
+            "on_critical_path".to_owned(),
+            JsonValue::from(self.on_critical_path),
+        );
+        map.insert(
+            "unlocks_count".to_owned(),
+            JsonValue::from(u64::try_from(self.unlocks_count).unwrap_or(u64::MAX)),
+        );
+        map.insert("holds".to_owned(), str_vec_to_json(&self.holds));
+        map.insert(
+            "meters".to_owned(),
+            JsonValue::Array(self.meters.iter().map(MeterRequest::to_json).collect()),
+        );
+        JsonValue::Object(map)
+    }
+}
+
+/// A prerequisite-ready task withheld by dispatch holds, `.holds` conflicts, or `.meters` limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithheldEntry {
+    /// Underlying frontier task metadata.
+    pub entry: FrontierEntry,
+    /// Actionable reasons explaining why this task cannot currently be dispatched.
+    pub reasons: Vec<String>,
+}
+
+impl WithheldEntry {
+    /// Serializes this [`WithheldEntry`] to wire-compatible JSON.
+    pub fn to_json(&self) -> JsonValue {
+        let mut obj = match self.entry.to_json() {
+            JsonValue::Object(map) => map,
+            _ => JsonObject::new(),
+        };
+        obj.insert("reasons".to_owned(), str_vec_to_json(&self.reasons));
+        JsonValue::Object(obj)
+    }
+}
+
+/// Full result of evaluating the rolling frontier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierDetails {
+    /// Ranked claimable tasks with zero hold/meter/dispatch conflicts.
+    pub eligible: Vec<FrontierEntry>,
+    /// Prerequisite-ready tasks currently withheld with actionable reasons.
+    pub withheld: Vec<WithheldEntry>,
+    /// Normalized IDs of nodes transitively satisfied and hold-free.
+    pub effective_satisfied: BTreeSet<String>,
+    /// Normalized IDs of nodes tainted by an unsatisfied, parked, or ejection-held ancestor.
+    pub tainted: BTreeSet<String>,
+}
+
+/// Result of checking whether all prerequisites of a target issue are satisfied and hold-free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrereqCheck {
+    /// `true` iff every direct (and therefore transitive) prerequisite is effectively satisfied.
+    pub ok: bool,
+    /// Direct prerequisites that are unsatisfied or tainted.
+    pub unsatisfied: Vec<String>,
+}
+
+/// Downstream ejection impact analysis result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownstreamImpact {
+    /// All reachable downstream descendants (canonical DAG casing when known).
+    pub all_descendants: Vec<String>,
+    /// Descendants present in `state.merged_tasks`.
+    pub impacted_merged: Vec<String>,
+    /// Descendants present in the supplied `claims` slice.
+    pub impacted_claimed: Vec<String>,
+    /// Sorted deduplicated union of `impacted_merged` and `impacted_claimed`.
+    pub impacted: Vec<String>,
+}
+
+/// Evaluates whether two Taskalisk `.holds` keys conflict across repositories `repo_a` and `repo_b`.
+///
+/// - `host/*` keys are global across all repositories.
+/// - Non-`host/` keys are repo-local: they conflict only within the same repository (or when
+///   either repository scope is empty).
+/// - Conflicts include exact matches, trailing-slash normalized matches, and subtree prefix
+///   containment (e.g. `device/gpu` overlaps `device/gpu/0`, `docs/` overlaps `docs/plans`).
+pub fn hold_conflicts(repo_a: &str, key_a: &str, repo_b: &str, key_b: &str) -> bool {
+    let host_a = key_a.starts_with("host/");
+    let host_b = key_b.starts_with("host/");
+    if host_a != host_b {
+        return false;
+    }
+    if !host_a && !repo_a.is_empty() && !repo_b.is_empty() && repo_a != repo_b {
+        return false;
+    }
+    let trimmed_a = key_a.trim_end_matches('/');
+    let trimmed_b = key_b.trim_end_matches('/');
+    key_a == key_b
+        || trimmed_a == trimmed_b
+        || (key_a.ends_with('/') && key_b.starts_with(key_a))
+        || (key_b.ends_with('/') && key_a.starts_with(key_b))
+        || is_slash_prefix(trimmed_a, key_b)
+        || is_slash_prefix(trimmed_b, key_a)
+}
+
+fn is_slash_prefix(prefix: &str, candidate: &str) -> bool {
+    candidate
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Computes the ranked eligible frontier, withheld tasks, effective satisfaction set, and
+/// transitive taint set with 100% behavioral parity to Bash `compute_frontier_details_json`.
+///
+/// Uses iterative BFS reachability so deep DAG chains (100+ / 1000+ nodes) never stack overflow.
+pub fn compute_frontier_details(
+    dag_container: &DagContainer,
+    ctx: &FrontierContext<'_>,
+    all_claims: &[ClaimPayload],
+    other_concerts_merged: &[String],
+) -> FrontierDetails {
+    let dag = &dag_container.dag;
+    let edges = dag.all_normalized_edges();
+    let (outgoing, incoming) = build_adjacency(&edges);
+
+    let exec_repo = ctx
+        .execution_repo
+        .or(dag_container.execution_repo.as_deref())
+        .or(dag.source.repository.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let merged: BTreeSet<String> = ctx
+        .merged_tasks
+        .iter()
+        .map(|s| normalize_issue_key(s))
+        .collect();
+    let other_m: BTreeSet<String> = other_concerts_merged
+        .iter()
+        .map(|s| normalize_issue_key(s))
+        .collect();
+    let parked: BTreeSet<String> = ctx
+        .parked_keys
+        .iter()
+        .map(|s| normalize_issue_key(s))
+        .collect();
+    let ej_holds: BTreeMap<String, &EjectionHold> = ctx
+        .ejection_holds
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (normalize_issue_key(k), v))
+        .collect();
+    let claimed_ids: BTreeSet<String> = all_claims
+        .iter()
+        .map(|c| normalize_issue_key(&c.issue))
+        .collect();
+
+    let (effective_satisfied, tainted) =
+        compute_transitive_satisfaction(&dag.nodes, &outgoing, &merged, &parked, &ej_holds);
+
+    let mut excluded_ids = BTreeSet::new();
+    excluded_ids.extend(merged.iter().cloned());
+    excluded_ids.extend(other_m.iter().cloned());
+    excluded_ids.extend(parked.iter().cloned());
+    excluded_ids.extend(claimed_ids.iter().cloned());
+
+    let cpath: BTreeSet<String> = dag
+        .critical_path
+        .iter()
+        .map(|s| normalize_issue_key(s))
+        .collect();
+    let orig_frontier: BTreeMap<String, u64> = dag
+        .frontier
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            (
+                normalize_issue_key(id),
+                u64::try_from(idx).unwrap_or(u64::MAX),
+            )
+        })
+        .collect();
+
+    let adm_nodes: BTreeMap<String, &AdmissionNode> =
+        dag_container.admission.as_ref().map_or_default(|a| {
+            a.nodes
+                .iter()
+                .map(|(k, v)| (normalize_issue_key(k), v))
+                .collect()
+        });
+    let dag_node_map: BTreeMap<String, &DagNode> = dag
+        .nodes
+        .iter()
+        .map(|n| (normalize_issue_key(&n.id), n))
+        .collect();
+
+    let sem_caps = merge_sem_capacities(dag_container, ctx.sem_capacities);
+    let (active_holds, active_meters) =
+        collect_active_reservations(all_claims, &adm_nodes, &dag_node_map);
+
+    let eval_ctx = NodeEvalContext {
+        exec_repo: &exec_repo,
+        excluded_ids: &excluded_ids,
+        effective_satisfied: &effective_satisfied,
+        incoming: &incoming,
+        outgoing: &outgoing,
+        cpath: &cpath,
+        orig_frontier: &orig_frontier,
+        adm_nodes: &adm_nodes,
+        dag_node_map: &dag_node_map,
+        ej_holds: &ej_holds,
+        active_holds: &active_holds,
+        active_meters: &active_meters,
+        sem_caps: &sem_caps,
+    };
+
+    let (eligible, withheld) = rank_ready_nodes(&dag.nodes, &eval_ctx);
+
+    FrontierDetails {
+        eligible,
+        withheld,
+        effective_satisfied,
+        tainted,
+    }
+}
+
+struct NodeEvalContext<'a> {
+    exec_repo: &'a str,
+    excluded_ids: &'a BTreeSet<String>,
+    effective_satisfied: &'a BTreeSet<String>,
+    incoming: &'a BTreeMap<String, BTreeSet<String>>,
+    outgoing: &'a BTreeMap<String, BTreeSet<String>>,
+    cpath: &'a BTreeSet<String>,
+    orig_frontier: &'a BTreeMap<String, u64>,
+    adm_nodes: &'a BTreeMap<String, &'a AdmissionNode>,
+    dag_node_map: &'a BTreeMap<String, &'a DagNode>,
+    ej_holds: &'a BTreeMap<String, &'a EjectionHold>,
+    active_holds: &'a [ActiveHold],
+    active_meters: &'a BTreeMap<String, u64>,
+    sem_caps: &'a BTreeMap<String, u64>,
+}
+
+fn rank_ready_nodes(
+    nodes: &[DagNode],
+    ctx: &NodeEvalContext<'_>,
+) -> (Vec<FrontierEntry>, Vec<WithheldEntry>) {
+    let mut candidates: Vec<(FrontierSortKey, FrontierEntry, Vec<String>)> = Vec::new();
+    for node in nodes {
+        if !node.is_open_executable() {
+            continue;
+        }
+        let nid = normalize_issue_key(&node.id);
+        let nrepo = repo_of_issue(&node.id);
+        if !ctx.exec_repo.is_empty() && !nrepo.is_empty() && nrepo != ctx.exec_repo {
+            continue;
+        }
+        if ctx.excluded_ids.contains(&nid) {
+            continue;
+        }
+        if let Some(prereqs) = ctx.incoming.get(&nid)
+            && !prereqs.iter().all(|p| ctx.effective_satisfied.contains(p))
+        {
+            continue;
+        }
+
+        let unlocks_count = ctx.outgoing.get(&nid).map_or(0, BTreeSet::len);
+        let nholds = resolve_node_holds(&nid, ctx.adm_nodes, ctx.dag_node_map);
+        let nmeters = resolve_node_meters(&nid, ctx.adm_nodes, ctx.dag_node_map);
+        let dholds = resolve_node_dispatch_holds(&nid, node, ctx.adm_nodes, ctx.ej_holds);
+
+        let reasons = evaluate_admission_reasons(
+            &nrepo,
+            &nholds,
+            &nmeters,
+            &dholds,
+            ctx.active_holds,
+            ctx.active_meters,
+            ctx.sem_caps,
+        );
+
+        let issue_num = issue_number_of(&node.id).unwrap_or(0);
+        let on_critical_path = ctx.cpath.contains(&nid);
+        let orig_idx = ctx
+            .orig_frontier
+            .get(&nid)
+            .copied()
+            .unwrap_or(UNRANKED_SORT_SENTINEL);
+        let sort_key = FrontierSortKey {
+            rank: node.rank.unwrap_or(UNRANKED_SORT_SENTINEL),
+            orig_idx,
+            wave: node.wave,
+            not_critical: !on_critical_path,
+            neg_unlocks: Reverse(unlocks_count),
+            issue_num,
+            id: node.id.clone(),
+        };
+        let entry = FrontierEntry {
+            id: node.id.clone(),
+            issue_num,
+            title: node.title.clone(),
+            wave: node.wave,
+            rank: node.rank,
+            on_critical_path,
+            unlocks_count,
+            holds: nholds,
+            meters: nmeters,
+        };
+        candidates.push((sort_key, entry, reasons));
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut eligible = Vec::new();
+    let mut withheld = Vec::new();
+    for (_, entry, reasons) in candidates {
+        if reasons.is_empty() {
+            eligible.push(entry);
+        } else {
+            withheld.push(WithheldEntry { entry, reasons });
+        }
+    }
+    (eligible, withheld)
+}
+
+/// Checks whether all direct (and therefore transitive) prerequisites of `canonical_issue` are
+/// satisfied and free of ejection holds.
+pub fn check_prereqs_satisfied(
+    dag_container: &DagContainer,
+    ctx: &FrontierContext<'_>,
+    canonical_issue: &str,
+) -> PrereqCheck {
+    let details = compute_frontier_details(dag_container, ctx, &[], &[]);
+    let tnorm = normalize_issue_key(canonical_issue);
+
+    let mut prereqs = BTreeMap::new();
+    let primary = if dag_container.dag.edges.declared.is_empty() {
+        &dag_container.dag.edges.reduced
+    } else {
+        &dag_container.dag.edges.declared
+    };
+    for edge in primary.iter().chain(dag_container.dag.edges.reduced.iter()) {
+        if normalize_issue_key(&edge.to) == tnorm {
+            prereqs
+                .entry(normalize_issue_key(&edge.from))
+                .or_insert_with(|| edge.from.clone());
+        }
+    }
+
+    let mut unsatisfied: Vec<String> = prereqs
+        .into_iter()
+        .filter(|(norm_p, _)| !details.effective_satisfied.contains(norm_p))
+        .map(|(_, orig)| orig)
+        .collect();
+    unsatisfied.sort();
+
+    PrereqCheck {
+        ok: unsatisfied.is_empty(),
+        unsatisfied,
+    }
+}
+
+/// Computes all transitively reachable downstream descendants of `root_issue` iteratively,
+/// partitioned into `impacted_merged` and `impacted_claimed`.
+pub fn compute_impacted_downstream(
+    dag_container: &DagContainer,
+    merged_tasks: &[String],
+    claims: &[ClaimPayload],
+    root_issue: &str,
+) -> DownstreamImpact {
+    let edges = dag_container.dag.all_normalized_edges();
+    let (outgoing, _) = build_adjacency(&edges);
+    let canon_map: BTreeMap<String, String> = dag_container
+        .dag
+        .nodes
+        .iter()
+        .map(|n| (normalize_issue_key(&n.id), n.id.clone()))
+        .collect();
+
+    let root_norm = normalize_issue_key(root_issue);
+    let desc_norm = bfs_reachable(&[root_norm], &outgoing);
+
+    let all_descendants: Vec<String> = desc_norm
+        .iter()
+        .map(|norm| canon_map.get(norm).cloned().unwrap_or_else(|| norm.clone()))
+        .collect();
+
+    let merged_norm: BTreeSet<String> = merged_tasks
+        .iter()
+        .map(|s| normalize_issue_key(s))
+        .collect();
+    let claimed_norm: BTreeSet<String> = claims
+        .iter()
+        .map(|c| normalize_issue_key(&c.issue))
+        .collect();
+
+    let mut impacted_merged = Vec::new();
+    let mut impacted_claimed = Vec::new();
+    let mut impacted_set = BTreeSet::new();
+
+    for desc in &all_descendants {
+        let norm = normalize_issue_key(desc);
+        let is_m = merged_norm.contains(&norm);
+        let is_c = claimed_norm.contains(&norm);
+        if is_m {
+            impacted_merged.push(desc.clone());
+            impacted_set.insert(desc.clone());
+        }
+        if is_c {
+            impacted_claimed.push(desc.clone());
+            impacted_set.insert(desc.clone());
+        }
+    }
+
+    DownstreamImpact {
+        all_descendants,
+        impacted_merged,
+        impacted_claimed,
+        impacted: impacted_set.into_iter().collect(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FrontierSortKey {
+    rank: u64,
+    orig_idx: u64,
+    wave: u64,
+    not_critical: bool,
+    neg_unlocks: Reverse<usize>,
+    issue_num: u64,
+    id: String,
+}
+
+struct ActiveHold {
+    issue: String,
+    repo: String,
+    key: String,
+}
+
+fn merge_sem_capacities(
+    dag_container: &DagContainer,
+    state_caps: Option<&BTreeMap<String, u64>>,
+) -> BTreeMap<String, u64> {
+    let mut sem_caps = dag_container
+        .admission
+        .as_ref()
+        .map_or_default(|a| a.sem_capacities.clone());
+    if let Some(caps) = state_caps {
+        for (k, &v) in caps {
+            sem_caps.insert(k.clone(), v);
+        }
+    }
+    sem_caps
+}
+
+fn build_adjacency(
+    edges: &[(String, String)],
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (from, to) in edges {
+        outgoing.entry(from.clone()).or_default().insert(to.clone());
+        incoming.entry(to.clone()).or_default().insert(from.clone());
+    }
+    (outgoing, incoming)
+}
+
+fn bfs_reachable(
+    seeds: &[String],
+    outgoing: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seeds {
+        if let Some(neighbors) = outgoing.get(seed) {
+            for next in neighbors {
+                if seen.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(neighbors) = outgoing.get(&curr) {
+            for next in neighbors {
+                if seen.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn compute_transitive_satisfaction(
+    nodes: &[DagNode],
+    outgoing: &BTreeMap<String, BTreeSet<String>>,
+    merged: &BTreeSet<String>,
+    parked: &BTreeSet<String>,
+    ej_holds: &BTreeMap<String, &EjectionHold>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut done_in_dag = BTreeSet::new();
+    let mut all_node_ids = BTreeSet::new();
+    for node in nodes {
+        let nid = normalize_issue_key(&node.id);
+        if node.state == "done" {
+            done_in_dag.insert(nid.clone());
+        }
+        all_node_ids.insert(nid);
+    }
+
+    let mut base_sat = BTreeSet::new();
+    for id in done_in_dag.iter().chain(merged.iter()) {
+        if !parked.contains(id) && !ej_holds.contains_key(id) {
+            base_sat.insert(id.clone());
+        }
+    }
+
+    let mut unsat_seeds: BTreeSet<String> = BTreeSet::new();
+    for id in &all_node_ids {
+        if !base_sat.contains(id) {
+            unsat_seeds.insert(id.clone());
+        }
+    }
+    unsat_seeds.extend(parked.iter().cloned());
+    unsat_seeds.extend(ej_holds.keys().cloned());
+
+    let seed_vec: Vec<String> = unsat_seeds.iter().cloned().collect();
+    let mut tainted = unsat_seeds;
+    tainted.extend(bfs_reachable(&seed_vec, outgoing));
+
+    let effective_satisfied = base_sat
+        .into_iter()
+        .filter(|id| !tainted.contains(id))
+        .collect();
+
+    (effective_satisfied, tainted)
+}
+
+fn resolve_node_holds(
+    nid: &str,
+    adm_nodes: &BTreeMap<String, &AdmissionNode>,
+    dag_node_map: &BTreeMap<String, &DagNode>,
+) -> Vec<String> {
+    if let Some(adm) = adm_nodes.get(nid) {
+        return adm.holds.clone();
+    }
+    dag_node_map.get(nid).map_or_default(|n| n.holds.clone())
+}
+
+fn resolve_node_meters(
+    nid: &str,
+    adm_nodes: &BTreeMap<String, &AdmissionNode>,
+    dag_node_map: &BTreeMap<String, &DagNode>,
+) -> Vec<MeterRequest> {
+    if let Some(adm) = adm_nodes.get(nid) {
+        return adm.meters.clone();
+    }
+    dag_node_map.get(nid).map_or_default(|n| n.meters.clone())
+}
+
+fn resolve_node_dispatch_holds(
+    nid: &str,
+    node: &DagNode,
+    adm_nodes: &BTreeMap<String, &AdmissionNode>,
+    ej_holds: &BTreeMap<String, &EjectionHold>,
+) -> Vec<String> {
+    let mut tags = BTreeSet::new();
+    let eff_status = adm_nodes
+        .get(nid)
+        .map_or(node.status.as_str(), |a| a.status.as_str());
+    if let Some(adm) = adm_nodes.get(nid) {
+        for tag in &adm.dispatch_holds {
+            tags.insert(tag.clone());
+        }
+    }
+    if eff_status == "blocked" {
+        tags.insert("status_blocked".to_owned());
+    }
+    for tag in &node.dispatch_holds {
+        tags.insert(tag.clone());
+    }
+    if let Some(eh) = ej_holds.get(nid) {
+        let reason = if eh.reason.is_empty() {
+            "prerequisite ejected"
+        } else {
+            eh.reason.as_str()
+        };
+        tags.insert(format!("ejection_hold:{reason}"));
+    }
+    tags.into_iter().collect()
+}
+
+fn collect_active_reservations(
+    claims: &[ClaimPayload],
+    adm_nodes: &BTreeMap<String, &AdmissionNode>,
+    dag_node_map: &BTreeMap<String, &DagNode>,
+) -> (Vec<ActiveHold>, BTreeMap<String, u64>) {
+    let mut active_holds = Vec::new();
+    let mut active_meters: BTreeMap<String, u64> = BTreeMap::new();
+
+    for claim in claims {
+        let cid = normalize_issue_key(&claim.issue);
+        let crepo = repo_of_issue(&claim.issue);
+
+        let mut union_holds = BTreeSet::new();
+        for h in &claim.holds {
+            union_holds.insert(h.clone());
+        }
+        for h in resolve_node_holds(&cid, adm_nodes, dag_node_map) {
+            union_holds.insert(h);
+        }
+        for key in union_holds {
+            active_holds.push(ActiveHold {
+                issue: claim.issue.clone(),
+                repo: crepo.clone(),
+                key,
+            });
+        }
+
+        let mut snap_m: BTreeMap<String, u64> = BTreeMap::new();
+        for m in &claim.meters {
+            let e = snap_m.entry(m.name.clone()).or_insert(0);
+            *e = e.saturating_add(m.slots);
+        }
+        let mut curr_m: BTreeMap<String, u64> = BTreeMap::new();
+        for m in resolve_node_meters(&cid, adm_nodes, dag_node_map) {
+            let e = curr_m.entry(m.name).or_insert(0);
+            *e = e.saturating_add(m.slots);
+        }
+        let mut all_names = BTreeSet::new();
+        all_names.extend(snap_m.keys().cloned());
+        all_names.extend(curr_m.keys().cloned());
+        for name in all_names {
+            let s = snap_m.get(&name).copied().unwrap_or(0);
+            let r = curr_m.get(&name).copied().unwrap_or(0);
+            let eff = s.max(r);
+            let total = active_meters.entry(name).or_insert(0);
+            *total = total.saturating_add(eff);
+        }
+    }
+
+    (active_holds, active_meters)
+}
+
+fn evaluate_admission_reasons(
+    nrepo: &str,
+    nholds: &[String],
+    nmeters: &[MeterRequest],
+    dholds: &[String],
+    active_holds: &[ActiveHold],
+    active_meters: &BTreeMap<String, u64>,
+    sem_caps: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for dh in dholds {
+        reasons.push(format!("dispatch hold: {dh}"));
+    }
+
+    let mut hold_conflicts_set = BTreeSet::new();
+    for hk in nholds {
+        for ah in active_holds {
+            if hold_conflicts(nrepo, hk, &ah.repo, &ah.key) {
+                hold_conflicts_set.insert(format!(
+                    "holds conflict: {hk} overlaps {} held by {}",
+                    ah.key, ah.issue
+                ));
+            }
+        }
+    }
+    reasons.extend(hold_conflicts_set);
+
+    let mut meter_conflicts_set = BTreeSet::new();
+    for m in nmeters {
+        let cap = sem_caps.get(&m.name).copied().unwrap_or(1);
+        let used = active_meters.get(&m.name).copied().unwrap_or(0);
+        if used.saturating_add(m.slots) > cap {
+            meter_conflicts_set.insert(format!(
+                "meter {} capacity exceeded (used {used} + need {} > capacity {cap})",
+                m.name, m.slots
+            ));
+        }
+    }
+    reasons.extend(meter_conflicts_set);
+
+    reasons
+}
