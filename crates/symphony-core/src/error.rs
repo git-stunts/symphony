@@ -282,6 +282,20 @@ pub enum DomainError {
         /// Duplicate commit OID.
         merge_sha: String,
     },
+    /// Invalid review verdict supplied to `record-review`.
+    InvalidReviewVerdict {
+        /// The rejected verdict string.
+        value: String,
+    },
+    /// Provided `--sha` does not match the live HEAD of the target train branch.
+    ReviewShaMismatch {
+        /// Target train slug.
+        train_slug: String,
+        /// Resolved full OID supplied by `--sha`.
+        provided_sha: String,
+        /// Live commit OID at `refs/heads/<train_branch>`.
+        train_head_sha: String,
+    },
     /// Marking a train landed was refused because one or more non-ejected boarded commits
     /// (or an adopted train branch tip) are not ancestors of the target base ref.
     TrainCommitsNotLanded {
@@ -369,6 +383,18 @@ impl fmt::Display for DomainError {
                 write!(f, "train '{slug}' not found in concert '{concert_id}'")
             }
             Self::EjectValidationFailed { detail } => write!(f, "eject: {detail}"),
+            Self::DiscoveryNotFound { .. }
+            | Self::DuplicateBoardedMergeSha { .. }
+            | Self::InvalidReviewVerdict { .. }
+            | Self::ReviewShaMismatch { .. }
+            | Self::TrainCommitsNotLanded { .. } => self.fmt_train_and_review(f),
+        }
+    }
+}
+
+impl DomainError {
+    fn fmt_train_and_review(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::DiscoveryNotFound {
                 concert_id,
                 ticket_id,
@@ -376,13 +402,25 @@ impl fmt::Display for DomainError {
                 f,
                 "discovery-resolve: ticket '{ticket_id}' not found in concert '{concert_id}'"
             ),
-            Self::DuplicateBoardedMergeSha { merge_sha } => {
-                let short: String = merge_sha.chars().take(10).collect();
-                write!(
-                    f,
-                    "init: duplicate --boarded merge SHA '{short}' across multiple issues"
-                )
-            }
+            Self::DuplicateBoardedMergeSha { merge_sha } => write!(
+                f,
+                "init: duplicate --boarded merge SHA '{}' across multiple issues",
+                short_sha(merge_sha)
+            ),
+            Self::InvalidReviewVerdict { value } => write!(
+                f,
+                "invalid review verdict '{value}' (expected READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED)"
+            ),
+            Self::ReviewShaMismatch {
+                train_slug,
+                provided_sha,
+                train_head_sha,
+            } => write!(
+                f,
+                "record-review: --sha {} does not match current HEAD {} of train '{train_slug}'",
+                short_sha(provided_sha),
+                short_sha(train_head_sha)
+            ),
             Self::TrainCommitsNotLanded {
                 concert_id,
                 slug,
@@ -393,8 +431,13 @@ impl fmt::Display for DomainError {
                 "mark-landed: train '{slug}' in concert '{concert_id}' has commit(s) not reachable from '{base_ref}': {}",
                 unreached.join("; ")
             ),
+            _ => Ok(()),
         }
     }
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(10).collect()
 }
 
 impl std::error::Error for DomainError {}

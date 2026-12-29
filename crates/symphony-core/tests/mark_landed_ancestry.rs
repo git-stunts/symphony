@@ -60,6 +60,7 @@ fn base_state(cid: &str, active_slug: &str) -> ConcertState {
         ejection_holds: BTreeMap::new(),
         reconciled_tasks: Vec::new(),
         train_issues,
+        train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
     }
 }

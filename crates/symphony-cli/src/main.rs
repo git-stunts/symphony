@@ -35,6 +35,7 @@ Worker commands:
 
 Conductor & Dispatcher commands:
   flip-train         Create stacked next train off active train; mark prior train in-flight
+  record-review      Record a commit-SHA-bound review attestation for an active or in-flight train
   mark-landed        Mark a train as landed on main
   eject              Cleanly revert (-m 1) a boarded merge and hold impacted downstream tasks
   reconcile          Clear an ejection hold on an impacted task once its prerequisites are restored
@@ -80,8 +81,8 @@ where
         "park" => ExitCode::from(worker::cmd_park(&rest, stdout, stderr)),
         "unpark" => ExitCode::from(worker::cmd_unpark(&rest, stdout, stderr)),
         "reclaim" | "unclaim" => ExitCode::from(worker::cmd_reclaim(&rest, stdout, stderr)),
-        "flip-train" | "mark-landed" | "eject" | "reconcile" | "discoveries" | "discovery-add"
-        | "discovery-resolve" | "discovery-ack" => {
+        "flip-train" | "record-review" | "mark-landed" | "eject" | "reconcile" | "discoveries"
+        | "discovery-add" | "discovery-resolve" | "discovery-ack" => {
             let cwd = match env::current_dir() {
                 Ok(dir) => dir,
                 Err(err) => {
