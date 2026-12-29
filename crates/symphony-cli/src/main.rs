@@ -28,6 +28,7 @@ Concert commands:
 
 Worker commands:
   claim-next         Atomically claim highest-priority admissible frontier task under git-locks
+                     (--issue <owner/repo#N|N> claims exactly that task, or refuses with the rule)
   merge-to-train     Atomically merge (--no-ff) task branch onto active train, enforcing hard size caps
   park               Move task to parked, preserve branch, release claim/resources, file discovery
   unpark             Return a parked task to rolling frontier eligibility

@@ -8,19 +8,23 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use symphony_core::error::{CoreError, DomainError};
-use symphony_core::graph::{FrontierContext, compute_frontier_details};
+use symphony_core::graph::{
+    ClaimViolation, ClaimViolationRule, FrontierContext, InadmissibleQuery,
+    compute_frontier_details, explain_inadmissible,
+};
 use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::{
     AdmissionLedger, ClaimPayload, ConcertId, ConcertState, DagContainer, DiscoveriesContainer,
     DiscoveryKind, IssueId, IssueSelector, Oid, PendingMergeIntent, TrainLimits,
+    normalize_issue_key,
 };
 use symphony_core::state::{
     ClaimNextInput, MergeToTrainInput, ParkInput, ReclaimInput, TrainDiffSummary, UnparkInput,
     VerifiedTipEvidence, apply_merge_to_train, apply_park, apply_reclaim, apply_unpark,
-    parse_numstat_z, parse_positive_train_limit, plan_claim_next, resolve_issue_selector,
-    summarize_cumulative_diff, train_caps_reached, validate_board_preconditions,
-    validate_train_limits, validate_verified_tip,
+    build_claim_transition, parse_numstat_z, parse_positive_train_limit, plan_claim_next,
+    resolve_issue_selector, summarize_cumulative_diff, train_caps_reached,
+    validate_board_preconditions, validate_train_limits, validate_verified_tip,
 };
 
 use crate::adapters::{
@@ -35,8 +39,7 @@ const REMOTE_CLAIM_MAX_ATTEMPTS: usize = 10;
 const REMOTE_ADMISSION_RELEASE_ATTEMPTS: usize = 5;
 const ADMISSION_REF: &str = "refs/symphony/admission";
 
-const CLAIM_NEXT_USAGE: &str =
-    "usage: git symphony claim-next --concert <id> [--holder <id>] [--remote <name>] [--json]\n";
+const CLAIM_NEXT_USAGE: &str = "usage: git symphony claim-next --concert <id> [--issue <owner/repo#N|N>] [--holder <id>] [--remote <name>] [--json]\n";
 const MERGE_TO_TRAIN_USAGE: &str = "\
 usage: git symphony merge-to-train --concert <id> --issue <owner/repo#N|N> [--branch <branch>] [--remote <name>] [--train-max <n>] [--json]
   Note: --train-max <n> (or SYMPHONY_TRAIN_MAX) may only tighten, never bypass, the concert's persisted train_limits.max_issues cap.
@@ -342,6 +345,7 @@ fn default_claim_holder() -> String {
 
 struct ClaimNextOpts {
     concert_id: ConcertId,
+    issue_selector: Option<IssueSelector>,
     holder: String,
     remote: Option<String>,
     json_out: bool,
@@ -352,6 +356,7 @@ fn parse_claim_next_args(
     stdout: &mut dyn Write,
 ) -> Result<Option<ClaimNextOpts>, CmdError> {
     let mut concert_raw: Option<String> = None;
+    let mut issue_selector: Option<IssueSelector> = None;
     let mut holder: Option<String> = None;
     let mut remote: Option<String> = None;
     let mut json_out = false;
@@ -361,6 +366,13 @@ fn parse_claim_next_args(
         match arg.as_str() {
             "--concert" => {
                 concert_raw = Some(require_arg_value(args, idx, "--concert")?.to_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--issue" => {
+                // Validate immediately so an empty or malformed value is always a usage error
+                // (exit 2), never a fallback to claiming the top-ranked task.
+                let val = require_arg_value(args, idx, "--issue")?;
+                issue_selector = Some(IssueSelector::parse(val)?);
                 idx = idx.saturating_add(2);
             }
             "--holder" => {
@@ -395,6 +407,7 @@ fn parse_claim_next_args(
 
     Ok(Some(ClaimNextOpts {
         concert_id,
+        issue_selector,
         holder,
         remote,
         json_out,
@@ -1074,8 +1087,18 @@ fn locked_claim_next(
     };
 
     let mut outcome: Option<ClaimOutcome> = None;
+    let mut last_named_issue: Option<IssueId> = None;
     for _ in 0..max_attempts {
-        let attempt = try_claim_attempt(rt, &loaded, opts, effective_remote, &other_merged, &now)?;
+        let attempt = try_claim_attempt(
+            rt,
+            &loaded,
+            opts,
+            effective_remote,
+            &other_merged,
+            &now,
+            &mut last_named_issue,
+            stdout,
+        )?;
         match attempt {
             ClaimAttempt::Claimed(claimed) => {
                 outcome = Some(*claimed);
@@ -1087,6 +1110,21 @@ fn locked_claim_next(
     }
 
     let Some(claimed) = outcome else {
+        if let Some(named_issue) = last_named_issue {
+            let violations = [ClaimViolation {
+                rule: ClaimViolationRule::ClaimContention,
+                detail: String::from(
+                    "another worker or clone changed the claim or admission refs concurrently; retry",
+                ),
+            }];
+            return refuse_named_claim(
+                &opts.concert_id,
+                named_issue.as_str(),
+                &violations,
+                opts.json_out,
+                stdout,
+            );
+        }
         return Err(CmdError::domain(format!(
             "all frontier candidates were claimed concurrently for concert '{}'",
             opts.concert_id
@@ -1096,12 +1134,54 @@ fn locked_claim_next(
     render_claim_next_output(&claimed, opts.json_out, stdout)
 }
 
+/// Refuses `claim-next --issue` with exit 1, emitting one structured JSON object on stdout
+/// when `--json` is set and summarizing every violated rule on stderr.
+fn refuse_named_claim(
+    concert_id: &ConcertId,
+    issue: &str,
+    violations: &[ClaimViolation],
+    json_out: bool,
+    stdout: &mut dyn Write,
+) -> Result<(), CmdError> {
+    let summary = violations
+        .iter()
+        .map(|v| format!("{} ({})", v.rule, v.detail))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if json_out {
+        let primary_rule = violations
+            .first()
+            .map_or("not-on-frontier", |v| v.rule.as_str());
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("claim-refused"));
+        obj.insert(
+            String::from("concert_id"),
+            JsonValue::from(concert_id.as_str()),
+        );
+        obj.insert(String::from("issue"), JsonValue::from(issue));
+        obj.insert(String::from("rule"), JsonValue::from(primary_rule));
+        obj.insert(
+            String::from("violations"),
+            JsonValue::Array(violations.iter().map(ClaimViolation::to_json).collect()),
+        );
+        let text = format!("{}\n", JsonValue::Object(obj).to_pretty_string());
+        write_out(stdout, &text)?;
+    }
+    Err(CmdError::domain(format!(
+        "claim-next refused for {issue} in concert '{concert_id}': {summary}"
+    )))
+}
+
 enum ClaimAttempt {
     Claimed(Box<ClaimOutcome>),
     RemoteConflict,
     AllClaimedConcurrently,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "claim attempt coordinates remote fetch, frontier evaluation, named selector refusal, and CAS claim"
+)]
 fn try_claim_attempt(
     rt: &WorkerRuntime,
     loaded: &LoadedConcert,
@@ -1109,6 +1189,8 @@ fn try_claim_attempt(
     effective_remote: Option<&str>,
     other_merged: &[String],
     now: &str,
+    last_named_issue: &mut Option<IssueId>,
+    stdout: &mut dyn Write,
 ) -> Result<ClaimAttempt, CmdError> {
     let rem_adm_oid = if let Some(remote) = effective_remote {
         // Fetch admission ledger BEFORE claims so claims published prior to this OID are visible.
@@ -1126,6 +1208,23 @@ fn try_claim_attempt(
         &all_claims,
         other_merged,
     );
+
+    if let Some(selector) = &opts.issue_selector {
+        return try_claim_named_attempt(
+            rt,
+            loaded,
+            opts,
+            selector,
+            effective_remote,
+            rem_adm_oid.as_deref(),
+            &all_claims,
+            other_merged,
+            &details,
+            now,
+            last_named_issue,
+            stdout,
+        );
+    }
 
     if details.eligible.is_empty() {
         let withheld_summary = if details.withheld.is_empty() {
@@ -1202,6 +1301,101 @@ fn try_claim_attempt(
     }
 
     Ok(ClaimAttempt::AllClaimedConcurrently)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "named claim attempt enforces frontier admissibility and remote admission CAS on the exact selected issue"
+)]
+fn try_claim_named_attempt(
+    rt: &WorkerRuntime,
+    loaded: &LoadedConcert,
+    opts: &ClaimNextOpts,
+    selector: &IssueSelector,
+    effective_remote: Option<&str>,
+    rem_adm_oid: Option<&str>,
+    all_claims: &[ClaimPayload],
+    other_merged: &[String],
+    details: &symphony_core::graph::FrontierDetails,
+    now: &str,
+    last_named_issue: &mut Option<IssueId>,
+    stdout: &mut dyn Write,
+) -> Result<ClaimAttempt, CmdError> {
+    let named_issue =
+        resolve_issue_selector(&loaded.dag, Some(&loaded.state), all_claims, selector)?;
+    *last_named_issue = Some(named_issue.clone());
+
+    let named_key = named_issue.normalized();
+    let eligible_entry = details
+        .eligible
+        .iter()
+        .find(|entry| normalize_issue_key(&entry.id) == named_key)
+        .cloned();
+
+    let Some(entry) = eligible_entry else {
+        let query = InadmissibleQuery {
+            dag_container: &loaded.dag,
+            state: &loaded.state,
+            all_claims,
+            other_concerts_merged: other_merged,
+            details,
+        };
+        let violations = explain_inadmissible(&query, named_issue.as_str());
+        refuse_named_claim(
+            &opts.concert_id,
+            named_issue.as_str(),
+            &violations,
+            opts.json_out,
+            stdout,
+        )?;
+        return Ok(ClaimAttempt::AllClaimedConcurrently);
+    };
+
+    if find_claim_ref_for_issue(&rt.git, &named_issue)?.is_some() {
+        return Ok(if effective_remote.is_some() {
+            ClaimAttempt::RemoteConflict
+        } else {
+            ClaimAttempt::AllClaimedConcurrently
+        });
+    }
+
+    let transition = build_claim_transition(&loaded.state, entry, &opts.holder, now)?;
+    let cref = transition
+        .claim
+        .claim_ref
+        .clone()
+        .unwrap_or_else(|| named_issue.claim_ref());
+    let claim_json = transition.claim.to_json().to_pretty_string();
+    let claim_msg = format!(
+        "symphony({}): claim {} by {}",
+        opts.concert_id, transition.claim.issue, opts.holder
+    );
+
+    let claim_oid = match rt
+        .git
+        .ref_try_create_json_cas(&cref, &claim_json, &claim_msg)
+    {
+        Ok(oid) => oid,
+        Err(GitError::CasConflict { .. }) => {
+            return Ok(if effective_remote.is_some() {
+                ClaimAttempt::RemoteConflict
+            } else {
+                ClaimAttempt::AllClaimedConcurrently
+            });
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    finalize_claimed_candidate(
+        rt,
+        loaded,
+        opts,
+        effective_remote,
+        rem_adm_oid,
+        &cref,
+        &claim_oid,
+        transition,
+    )
 }
 
 #[allow(

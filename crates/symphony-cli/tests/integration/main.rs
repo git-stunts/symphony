@@ -2,6 +2,7 @@
 
 mod black_box_parity;
 mod check_gate;
+mod claim_issue_selector;
 mod cli_smoke;
 mod clock_adapter;
 mod concert;

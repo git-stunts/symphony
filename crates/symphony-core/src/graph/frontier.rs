@@ -9,7 +9,7 @@ use crate::model::identifiers::{issue_number_of, normalize_issue_key, repo_of_is
 use crate::model::state::str_vec_to_json;
 use crate::model::{
     AdmissionNode, ClaimPayload, ConcertState, DagContainer, DagNode, EjectionHold, MeterRequest,
-    TrainIssueRecord,
+    RepoSlug, TrainIssueRecord,
 };
 
 /// Sentinel rank/index value matching Bash `999999` fallback when sorting unranked nodes.
@@ -395,6 +395,328 @@ fn rank_ready_nodes(
         }
     }
     (eligible, withheld)
+}
+
+/// Rule identifier explaining why a named issue is inadmissible for `claim-next --issue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ClaimViolationRule {
+    /// Issue is not present in the concert DAG.
+    UnknownIssue,
+    /// Issue is already claimed in this or another concert.
+    AlreadyClaimed,
+    /// Issue carries an active ejection hold.
+    EjectionHold,
+    /// Issue is already boarded in this or another concert.
+    AlreadyBoarded,
+    /// Issue is parked with a discovery ticket.
+    Parked,
+    /// Issue is already marked `done` in the DAG.
+    Done,
+    /// Issue is an opaque non-dispatchable DAG node.
+    Opaque,
+    /// Issue is an untrusted non-dispatchable DAG node.
+    Untrusted,
+    /// Issue belongs to a repository outside the concert's `execution_repo`.
+    ExecutionScope,
+    /// One or more direct/transitive prerequisites are unsatisfied or held.
+    Prerequisites,
+    /// Taskalisk dispatch hold (e.g. `status_blocked` or lifecycle violation).
+    DispatchHold,
+    /// Exclusive `.holds` resource conflicts with an active claim.
+    HoldsConflict,
+    /// Capacity-limited `.meters` resource lacks available slots.
+    MeterCapacity,
+    /// Concurrent local or remote CAS contention prevented claiming the issue.
+    ClaimContention,
+    /// Generic fallback when an issue is absent from the eligible frontier for another reason.
+    NotOnFrontier,
+}
+
+impl ClaimViolationRule {
+    /// Returns the canonical wire rule string matching `claim-next --issue --json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownIssue => "unknown-issue",
+            Self::AlreadyClaimed => "already-claimed",
+            Self::EjectionHold => "ejection-hold",
+            Self::AlreadyBoarded => "already-boarded",
+            Self::Parked => "parked",
+            Self::Done => "done",
+            Self::Opaque => "opaque",
+            Self::Untrusted => "untrusted",
+            Self::ExecutionScope => "execution-scope",
+            Self::Prerequisites => "prerequisites",
+            Self::DispatchHold => "dispatch-hold",
+            Self::HoldsConflict => "holds-conflict",
+            Self::MeterCapacity => "meter-capacity",
+            Self::ClaimContention => "claim-contention",
+            Self::NotOnFrontier => "not-on-frontier",
+        }
+    }
+}
+
+impl std::fmt::Display for ClaimViolationRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One violated admission rule explaining why `claim-next --issue` refused a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimViolation {
+    /// Canonical rule identifier.
+    pub rule: ClaimViolationRule,
+    /// Human-readable detail naming the conflicting holder, prerequisite, hold, or meter.
+    pub detail: String,
+}
+
+impl ClaimViolation {
+    /// Serializes this [`ClaimViolation`] to wire-compatible JSON (`{"rule": ..., "detail": ...}`).
+    #[must_use]
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = JsonObject::new();
+        map.insert("rule".to_owned(), JsonValue::from(self.rule.as_str()));
+        map.insert("detail".to_owned(), JsonValue::from(self.detail.as_str()));
+        JsonValue::Object(map)
+    }
+}
+
+/// Read-only snapshot passed to [`explain_inadmissible`].
+///
+/// `details` must come from [`compute_frontier_details`] for the same inputs: `compute_frontier_details`
+/// remains the sole authority on eligibility, and [`explain_inadmissible`] only explains refusals.
+#[derive(Debug, Clone, Copy)]
+pub struct InadmissibleQuery<'a> {
+    /// Concert DAG container.
+    pub dag_container: &'a DagContainer,
+    /// Current concert state.
+    pub state: &'a ConcertState,
+    /// Active claims visible across concerts/remotes.
+    pub all_claims: &'a [ClaimPayload],
+    /// Tasks merged in other concerts.
+    pub other_concerts_merged: &'a [String],
+    /// Frontier evaluation computed for the same inputs.
+    pub details: &'a FrontierDetails,
+}
+
+/// Names every rule keeping `canonical_issue` off the eligible frontier, ordered with the most
+/// specific rule first (matching `explain_inadmissible_json`).
+#[must_use]
+pub fn explain_inadmissible(
+    query: &InadmissibleQuery<'_>,
+    canonical_issue: &str,
+) -> Vec<ClaimViolation> {
+    let nid = normalize_issue_key(canonical_issue);
+    let dag = &query.dag_container.dag;
+    let node = dag.nodes.iter().find(|n| normalize_issue_key(&n.id) == nid);
+
+    let mut violations = Vec::new();
+    if node.is_none() {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::UnknownIssue,
+            detail: format!("{canonical_issue} is not in the concert DAG"),
+        });
+    }
+
+    collect_claim_and_state_violations(query, canonical_issue, &nid, &mut violations);
+
+    if let Some(dag_node) = node {
+        collect_node_attribute_violations(query, canonical_issue, &nid, dag_node, &mut violations);
+    }
+
+    collect_prereq_and_withheld_violations(query, &nid, &mut violations);
+
+    if violations.is_empty() {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::NotOnFrontier,
+            detail: format!("{canonical_issue} is not on the admissible frontier"),
+        });
+    }
+    violations
+}
+
+fn collect_claim_and_state_violations(
+    query: &InadmissibleQuery<'_>,
+    canonical_issue: &str,
+    nid: &str,
+    violations: &mut Vec<ClaimViolation>,
+) {
+    for claim in query.all_claims {
+        if normalize_issue_key(&claim.issue) == nid {
+            let holder = if claim.holder.is_empty() {
+                "unknown"
+            } else {
+                claim.holder.as_str()
+            };
+            let concert = if claim.concert_id.is_empty() {
+                "unknown"
+            } else {
+                claim.concert_id.as_str()
+            };
+            violations.push(ClaimViolation {
+                rule: ClaimViolationRule::AlreadyClaimed,
+                detail: format!("claimed by {holder} in concert {concert}"),
+            });
+        }
+    }
+
+    for (key, hold) in &query.state.ejection_holds {
+        if normalize_issue_key(key) == nid {
+            let reason = if hold.reason.is_empty() {
+                "prerequisite ejected"
+            } else {
+                hold.reason.as_str()
+            };
+            violations.push(ClaimViolation {
+                rule: ClaimViolationRule::EjectionHold,
+                detail: format!("{key} is held: {reason}"),
+            });
+        }
+    }
+
+    if query
+        .state
+        .merged_tasks
+        .iter()
+        .any(|id| normalize_issue_key(id) == nid)
+    {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::AlreadyBoarded,
+            detail: format!("{canonical_issue} is already boarded in this concert"),
+        });
+    } else if query
+        .other_concerts_merged
+        .iter()
+        .any(|id| normalize_issue_key(id) == nid)
+    {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::AlreadyBoarded,
+            detail: format!("{canonical_issue} is already boarded in another concert"),
+        });
+    }
+
+    for (key, parked) in &query.state.parked_tasks {
+        if normalize_issue_key(key) == nid {
+            let ticket_id = if parked.ticket_id.is_empty() {
+                "unknown"
+            } else {
+                parked.ticket_id.as_str()
+            };
+            let reason = if parked.reason.is_empty() {
+                "no reason recorded"
+            } else {
+                parked.reason.as_str()
+            };
+            violations.push(ClaimViolation {
+                rule: ClaimViolationRule::Parked,
+                detail: format!("parked by ticket {ticket_id}: {reason}"),
+            });
+        }
+    }
+}
+
+fn collect_node_attribute_violations(
+    query: &InadmissibleQuery<'_>,
+    canonical_issue: &str,
+    nid: &str,
+    node: &DagNode,
+    violations: &mut Vec<ClaimViolation>,
+) {
+    if node.state == "done" {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::Done,
+            detail: format!("{canonical_issue} is done in the DAG"),
+        });
+    }
+    if node.opaque {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::Opaque,
+            detail: format!("{canonical_issue} is an opaque node"),
+        });
+    }
+    if node.untrusted {
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::Untrusted,
+            detail: format!("{canonical_issue} is an untrusted node"),
+        });
+    }
+    let exec_repo = query
+        .state
+        .execution_repo
+        .as_ref()
+        .map(RepoSlug::as_str)
+        .or(query.dag_container.execution_repo.as_deref())
+        .or(query.dag_container.dag.source.repository.as_deref())
+        .unwrap_or("");
+    if !exec_repo.is_empty() && nid.contains('#') {
+        let issue_repo = repo_of_issue(nid);
+        if issue_repo != exec_repo.to_ascii_lowercase() {
+            violations.push(ClaimViolation {
+                rule: ClaimViolationRule::ExecutionScope,
+                detail: format!("the concert executes only {exec_repo}"),
+            });
+        }
+    }
+}
+
+fn collect_prereq_and_withheld_violations(
+    query: &InadmissibleQuery<'_>,
+    nid: &str,
+    violations: &mut Vec<ClaimViolation>,
+) {
+    let dag = &query.dag_container.dag;
+    let primary = if dag.edges.declared.is_empty() {
+        &dag.edges.reduced
+    } else {
+        &dag.edges.declared
+    };
+    let mut unsatisfied = BTreeSet::new();
+    for edge in primary.iter().chain(dag.edges.reduced.iter()) {
+        if normalize_issue_key(&edge.to) == nid
+            && !query
+                .details
+                .effective_satisfied
+                .contains(&normalize_issue_key(&edge.from))
+        {
+            unsatisfied.insert(edge.from.clone());
+        }
+    }
+    if !unsatisfied.is_empty() {
+        let list: Vec<&str> = unsatisfied.iter().map(String::as_str).collect();
+        violations.push(ClaimViolation {
+            rule: ClaimViolationRule::Prerequisites,
+            detail: format!("unsatisfied or held prerequisite(s): {}", list.join(", ")),
+        });
+    }
+
+    for withheld in &query.details.withheld {
+        if normalize_issue_key(&withheld.entry.id) != nid {
+            continue;
+        }
+        for reason in &withheld.reasons {
+            let rule = classify_withheld_reason(reason);
+            if rule != ClaimViolationRule::EjectionHold {
+                violations.push(ClaimViolation {
+                    rule,
+                    detail: reason.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn classify_withheld_reason(reason: &str) -> ClaimViolationRule {
+    if reason.starts_with("dispatch hold: ejection_hold:") {
+        ClaimViolationRule::EjectionHold
+    } else if reason.starts_with("dispatch hold: ") {
+        ClaimViolationRule::DispatchHold
+    } else if reason.starts_with("holds conflict: ") {
+        ClaimViolationRule::HoldsConflict
+    } else {
+        ClaimViolationRule::MeterCapacity
+    }
 }
 
 /// Checks whether all direct (and therefore transitive) prerequisites of `canonical_issue` are
