@@ -251,6 +251,22 @@ pub enum DomainError {
         /// Duplicate train slug.
         slug: String,
     },
+    /// Active train cannot depart because it has zero boarded issues.
+    TrainEmpty {
+        /// Concert identifier.
+        concert_id: String,
+        /// Active train slug that has no boarded issues.
+        slug: String,
+    },
+    /// Active train cannot depart because one or more boarded issues carry active ejection holds.
+    TrainHasEjectionHolds {
+        /// Concert identifier.
+        concert_id: String,
+        /// Active train slug that carries held boarded issues.
+        slug: String,
+        /// Sorted canonical identifiers of held boarded issues on the departing train.
+        held_issues: Vec<String>,
+    },
     /// Train slug is already marked landed.
     TrainAlreadyLanded {
         /// Concert identifier.
@@ -348,6 +364,19 @@ impl fmt::Display for DomainError {
             Self::TrainSlugAlreadyExists { concert_id, slug } => write!(
                 f,
                 "flip-train: train slug '{slug}' already exists in concert '{concert_id}'"
+            ),
+            Self::TrainEmpty { concert_id, slug } => write!(
+                f,
+                "flip-train: refusing to depart empty train '{slug}' in concert '{concert_id}' (board at least one issue first)"
+            ),
+            Self::TrainHasEjectionHolds {
+                concert_id,
+                slug,
+                held_issues,
+            } => write!(
+                f,
+                "flip-train: refusing to depart train '{slug}' in concert '{concert_id}': active ejection hold(s) on boarded issue(s): {} (reconcile or eject held issue(s) first)",
+                held_issues.join(", ")
             ),
             Self::TrainAlreadyLanded { concert_id, slug } => write!(
                 f,
