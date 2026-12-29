@@ -1590,6 +1590,10 @@ fn locked_merge_to_train(
 
     let train_wt =
         verify_merge_branch_and_train(&rt.git, &loaded.state, &opts.concert_id, &branch)?;
+    let before_train_sha = rt.git.resolve_commit("HEAD", Some(&train_wt))?;
+    let task_tip_sha = rt
+        .git
+        .resolve_commit(&format!("refs/heads/{branch}"), None)?;
     let (effective_limits, cumulative_diff) = resolve_and_enforce_train_limits(
         &rt.git,
         &loaded.state,
@@ -1598,12 +1602,9 @@ fn locked_merge_to_train(
         &canonical,
         &branch,
         &task_wt,
+        &before_train_sha,
+        &task_tip_sha,
     )?;
-
-    let before_train_sha = rt.git.resolve_commit("HEAD", Some(&train_wt))?;
-    let task_tip_sha = rt
-        .git
-        .resolve_commit(&format!("refs/heads/{branch}"), None)?;
     verify_locked_tip_and_cleanliness(
         &rt.git,
         &loaded.state,
@@ -1828,6 +1829,10 @@ fn emit_post_merge_report(
     render_merge_output(&report, opts.json_out, stdout)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "limit enforcement binds exact train and candidate OIDs alongside recovery context"
+)]
 fn resolve_and_enforce_train_limits(
     git: &GitAdapter,
     state: &ConcertState,
@@ -1836,13 +1841,17 @@ fn resolve_and_enforce_train_limits(
     canonical: &IssueId,
     branch: &str,
     task_wt: &str,
+    before_train_sha: &str,
+    task_tip_sha: &str,
 ) -> Result<(TrainLimits, Option<TrainDiffSummary>), CmdError> {
     let effective_limits = state
         .effective_train_limits()
         .with_tightened_max_issues(train_max_override)?;
     // Check issue count first before invoking any git diff subprocesses.
     if let Err(err) = validate_train_limits(state, effective_limits, None, canonical) {
-        return Err(format_train_limit_error(&err, state, branch, task_wt));
+        return Err(format_train_limit_error(
+            &err, state, canonical, branch, task_wt,
+        ));
     }
 
     if !effective_limits.has_diff_limits() {
@@ -1854,30 +1863,77 @@ fn resolve_and_enforce_train_limits(
     } else {
         state.active_train.base_ref.as_str()
     };
-    let train_raw = git.diff_numstat_z(base_ref, "HEAD", Some(train_wt))?;
-    let cand_ref = format!("refs/heads/{branch}");
-    let cand_raw = git.diff_numstat_z("HEAD", &cand_ref, Some(train_wt))?;
-    let train_entries = parse_numstat_z(&train_raw)?;
-    let cand_entries = parse_numstat_z(&cand_raw)?;
-    let summary = summarize_cumulative_diff(&train_entries, &cand_entries);
+    let summary =
+        measure_prospective_train_diff(git, train_wt, base_ref, before_train_sha, task_tip_sha)?;
 
     if let Err(err) = validate_train_limits(state, effective_limits, Some(summary), canonical) {
-        return Err(format_train_limit_error(&err, state, branch, task_wt));
+        return Err(format_train_limit_error(
+            &err, state, canonical, branch, task_wt,
+        ));
     }
 
     Ok((effective_limits, Some(summary)))
 }
 
+fn measure_prospective_train_diff(
+    git: &GitAdapter,
+    train_wt: &Path,
+    base_ref: &str,
+    before_train_sha: &str,
+    task_tip_sha: &str,
+) -> Result<TrainDiffSummary, CmdError> {
+    if let Some(merged_tree) =
+        git.merge_tree_write_tree(before_train_sha, task_tip_sha, Some(train_wt))?
+    {
+        let mb_train = git.merge_base(base_ref, before_train_sha, Some(train_wt))?;
+        let effective_base = match git.merge_base(base_ref, task_tip_sha, Some(train_wt)) {
+            Ok(mb_task)
+                if mb_task != mb_train
+                    && git.is_ancestor(&mb_train, &mb_task, Some(train_wt))? =>
+            {
+                mb_task
+            }
+            _ => mb_train,
+        };
+        let merged_raw = git.diff_trees_numstat_z(&effective_base, &merged_tree, Some(train_wt))?;
+        let merged_entries = parse_numstat_z(&merged_raw)?;
+        return Ok(summarize_cumulative_diff(&merged_entries, &[]));
+    }
+
+    // Fallback when merge-tree --write-tree detects a conflict (letting merge_no_ff produce the
+    // clean merge-conflict error if conservative caps pass) or on Git < 2.38 lacking --write-tree.
+    let train_raw = git.diff_numstat_z(base_ref, before_train_sha, Some(train_wt))?;
+    let cand_raw = git.diff_numstat_z(before_train_sha, task_tip_sha, Some(train_wt))?;
+    let train_entries = parse_numstat_z(&train_raw)?;
+    let cand_entries = parse_numstat_z(&cand_raw)?;
+    Ok(summarize_cumulative_diff(&train_entries, &cand_entries))
+}
+
 fn format_train_limit_error(
     err: &DomainError,
     state: &ConcertState,
+    canonical: &IssueId,
     branch: &str,
     task_wt: &str,
 ) -> CmdError {
-    CmdError::domain_raw(format!(
-        "{PROGRAM_NAME}: {err}\n  Your claim, branch ({branch}), and worktree ({task_wt}) have been preserved.\n  Recovery: run 'git symphony flip-train --concert {}' to start a new train, then retry merge-to-train.\n",
-        state.concert_id
-    ))
+    let train_is_empty = matches!(
+        err,
+        DomainError::TrainLimitExceeded {
+            train_is_empty: true,
+            ..
+        }
+    );
+    if train_is_empty {
+        CmdError::domain_raw(format!(
+            "{PROGRAM_NAME}: {err}\n  Your claim, branch ({branch}), and worktree ({task_wt}) have been preserved.\n  Recovery: this single task exceeds the cap on an empty train (flip-train refuses an empty train). Split or reduce the task, raise the cap, or run 'git symphony park --concert {} --issue {canonical} --kind blocked --reason \"exceeds train cap\"' for the Dispatcher.\n",
+            state.concert_id
+        ))
+    } else {
+        CmdError::domain_raw(format!(
+            "{PROGRAM_NAME}: {err}\n  Your claim, branch ({branch}), and worktree ({task_wt}) have been preserved.\n  Recovery: run 'git symphony flip-train --concert {}' to start a new train, then retry merge-to-train.\n",
+            state.concert_id
+        ))
+    }
 }
 
 #[allow(
@@ -2036,7 +2092,7 @@ fn execute_or_recover_merge(
         &intent_msg,
     )?;
 
-    let merge_sha = match rt.git.merge_no_ff(train_wt, branch, merge_msg) {
+    let merge_sha = match rt.git.merge_no_ff(train_wt, task_tip_sha, merge_msg) {
         Ok(sha) => sha,
         Err(GitError::MergeConflict { .. }) => {
             let _ = rt.git.ref_delete_cas(pending_ref, &new_pending_oid);

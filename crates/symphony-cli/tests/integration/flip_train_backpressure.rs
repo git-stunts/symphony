@@ -710,3 +710,90 @@ fn concurrent_flip_train_at_cap_minus_one_allows_exactly_one_under_git_locks() {
         Some("c")
     );
 }
+
+#[test]
+fn mark_landed_on_active_train_does_not_block_subsequent_flip_trains() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXNL — landing active train a directly, then flipping a -> b
+    // and b -> c must succeed with default max_in_flight_trains = 1.
+    let fx = BpFixture::new("landed-active");
+    let init = fx.init_concert("bpland", None);
+    assert_eq!(init.status.code(), Some(0));
+
+    // Board #1 on active train a, merge a into main, record READY review, and mark-landed a directly.
+    fx.claim_and_board("bpland", "w1", "f1.txt", "1\n");
+    let a_head = rev_parse(&fx.repo, "refs/heads/train/bpland/a");
+    let rev = run_cli(
+        &fx.repo,
+        &[
+            "record-review",
+            "--concert",
+            "bpland",
+            "--train",
+            "a",
+            "--reviewer",
+            "baker-street",
+            "--verdict",
+            "READY",
+            "--sha",
+            &a_head,
+        ],
+    );
+    assert_eq!(rev.status.code(), Some(0), "stderr: {}", stderr_str(&rev));
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&fx.repo)
+            .args(["merge", "--no-ff", "--no-edit", "train/bpland/a"])
+            .status()
+            .expect("git merge")
+            .success()
+    );
+    let land_a = run_cli(
+        &fx.repo,
+        &[
+            "mark-landed",
+            "--concert",
+            "bpland",
+            "--train",
+            "a",
+            "--base-ref",
+            "main",
+        ],
+    );
+    assert_eq!(
+        land_a.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&land_a)
+    );
+
+    // Flip a -> b: in_flight_trains remains empty because a was already landed.
+    let flip_ab = run_cli(&fx.repo, &["flip-train", "--concert", "bpland", "--json"]);
+    assert_eq!(
+        flip_ab.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&flip_ab)
+    );
+    let st_ab = parse_stdout_json(&run_cli(
+        &fx.repo,
+        &["status", "--concert", "bpland", "--json"],
+    ));
+    assert_eq!(
+        st_ab
+            .get("in_flight_trains")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(0)
+    );
+
+    // Board #2 on b and flip b -> c: succeeds under default cap 1!
+    fx.claim_and_board("bpland", "w2", "f2.txt", "2\n");
+    let flip_bc = run_cli(&fx.repo, &["flip-train", "--concert", "bpland", "--json"]);
+    assert_eq!(
+        flip_bc.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&flip_bc)
+    );
+}

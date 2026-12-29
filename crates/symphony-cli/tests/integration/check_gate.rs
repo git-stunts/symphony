@@ -338,6 +338,24 @@ fn check_gate_help_usage_and_malformed_pr_gate_json_fail_closed() {
         ],
     );
     assert_eq!(both.status.code(), Some(2));
+}
+
+#[test]
+fn check_gate_malformed_and_incomplete_pr_gate_json_fail_closed_on_passing_train() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXMh — invalid --pr-gate-json snapshots must fail with
+    // exit 1 and parse refusal on stderr even on a boarded train whose local gates pass.
+    let tmp = TempDir::new("malformed-pr-json");
+    let (repo, _wt) = init_concert(&tmp, "gm1", None);
+    let (_i1, head_sha) = claim_and_board(&repo, "gm1", "w1", "seed-gate.txt");
+    record_review(&repo, "gm1", "a", "baker-street", "READY", &head_sha);
+
+    let local_ok = run_cli(&repo, &["check-gate", "--concert", "gm1", "--train", "a"]);
+    assert_eq!(
+        local_ok.status.code(),
+        Some(0),
+        "baseline local gate must pass before invalid-snapshot checks; stderr={}",
+        stderr_str(&local_ok)
+    );
 
     // Malformed JSON -> exit 1 (parse refusal, never defaults to green)
     let malformed_path = tmp.path().join("bad.json");
@@ -347,7 +365,7 @@ fn check_gate_help_usage_and_malformed_pr_gate_json_fail_closed() {
         &[
             "check-gate",
             "--concert",
-            "gu1",
+            "gm1",
             "--train",
             "a",
             "--pr-gate-json",
@@ -355,6 +373,16 @@ fn check_gate_help_usage_and_malformed_pr_gate_json_fail_closed() {
         ],
     );
     assert_eq!(malformed.status.code(), Some(1));
+    assert!(
+        stderr_str(&malformed).contains("invalid --pr-gate-json"),
+        "expected parse refusal on stderr, got: {}",
+        stderr_str(&malformed)
+    );
+    assert_eq!(
+        stdout_str(&malformed),
+        "",
+        "parse refusal must not emit a gate report on stdout"
+    );
 
     // Missing required PR gate fields -> exit 1 (never default unresolved_threads or ci to green)
     let incomplete_path = tmp.path().join("incomplete.json");
@@ -368,7 +396,7 @@ fn check_gate_help_usage_and_malformed_pr_gate_json_fail_closed() {
         &[
             "check-gate",
             "--concert",
-            "gu1",
+            "gm1",
             "--train",
             "a",
             "--pr-gate-json",
@@ -376,6 +404,16 @@ fn check_gate_help_usage_and_malformed_pr_gate_json_fail_closed() {
         ],
     );
     assert_eq!(incomplete.status.code(), Some(1));
+    assert!(
+        stderr_str(&incomplete).contains("invalid --pr-gate-json"),
+        "expected parse refusal on stderr, got: {}",
+        stderr_str(&incomplete)
+    );
+    assert_eq!(
+        stdout_str(&incomplete),
+        "",
+        "parse refusal must not emit a gate report on stdout"
+    );
 }
 
 #[test]
@@ -844,5 +882,100 @@ fn check_gate_supports_in_flight_trains_and_sha256_repos() {
     assert_eq!(
         gj.get("head_sha").and_then(JsonValue::as_str),
         Some(head_sha.as_str())
+    );
+}
+
+#[test]
+fn check_gate_honors_persisted_review_policy_and_unions_cli_require_reviewer() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXM6 — check-gate evaluates persisted review_policy
+    // (including --require-review and --no-review-gate) and unions CLI --require-reviewer flags.
+    let tmp = TempDir::new("policy-union");
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    init_git_repo(&repo, None);
+    let (dag, plan) = write_dag_and_plan(tmp.path());
+
+    // 1. Persisted multi-reviewer policy (baker-street + codex): baker-street alone refuses.
+    let init_multi = run_cli(
+        &repo,
+        &[
+            "init",
+            "--concert",
+            "gpol1",
+            "--dag-file",
+            &dag.to_string_lossy(),
+            "--plan-file",
+            &plan.to_string_lossy(),
+            "--worktrees",
+            &wt.to_string_lossy(),
+            "--require-review",
+            "baker-street",
+            "--require-review",
+            "codex",
+        ],
+    );
+    assert_eq!(init_multi.status.code(), Some(0));
+    let (_i1, head1) = claim_and_board(&repo, "gpol1", "w1", "p1.txt");
+    record_review(&repo, "gpol1", "a", "baker-street", "READY", &head1);
+    let missing_codex = run_cli(
+        &repo,
+        &["check-gate", "--concert", "gpol1", "--train", "a", "--json"],
+    );
+    assert_eq!(missing_codex.status.code(), Some(1));
+    assert_eq!(
+        refusal_codes(&parse_stdout_json(&missing_codex)),
+        vec!["review_missing"]
+    );
+    assert!(stdout_str(&missing_codex).contains("codex"));
+
+    // 2. Disabled policy (--no-review-gate): boarded train with zero reviews passes check-gate,
+    //    while explicit CLI --require-reviewer codex still enforces codex.
+    let repo2 = tmp.path().join("repo2");
+    let wt2 = tmp.path().join("wt2");
+    init_git_repo(&repo2, None);
+    let init_off = run_cli(
+        &repo2,
+        &[
+            "init",
+            "--concert",
+            "gpol2",
+            "--dag-file",
+            &dag.to_string_lossy(),
+            "--plan-file",
+            &plan.to_string_lossy(),
+            "--worktrees",
+            &wt2.to_string_lossy(),
+            "--no-review-gate",
+        ],
+    );
+    assert_eq!(init_off.status.code(), Some(0));
+    let (_i2, _head2) = claim_and_board(&repo2, "gpol2", "w1", "p2.txt");
+    let off_ok = run_cli(
+        &repo2,
+        &["check-gate", "--concert", "gpol2", "--train", "a", "--json"],
+    );
+    assert_eq!(
+        off_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&off_ok)
+    );
+    let off_cli = run_cli(
+        &repo2,
+        &[
+            "check-gate",
+            "--concert",
+            "gpol2",
+            "--train",
+            "a",
+            "--require-reviewer",
+            "codex",
+            "--json",
+        ],
+    );
+    assert_eq!(off_cli.status.code(), Some(1));
+    assert_eq!(
+        refusal_codes(&parse_stdout_json(&off_cli)),
+        vec!["review_missing"]
     );
 }

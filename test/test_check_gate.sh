@@ -70,6 +70,15 @@ test_check_gate_golden_and_local_refusals() {
     out=$("$SYMPHONY_BIN" check-gate --concert gate1 --train a --pr-gate-json "$pr_ok" --json)
     assert_jq_eq "$out" '.ok' "true" "golden PR gate JSON passes"
     assert_jq_eq "$out" '.refusals | length' "0" "golden PR gate JSON has zero refusals"
+
+    # 6. Malformed --pr-gate-json on an otherwise-passing train fails with parse refusal (exit 1).
+    local pr_malformed="${tmp}/malformed-pass.json" err_file="${tmp}/malformed-pass.err" err_text=""
+    printf '{broken\n' >"$pr_malformed"
+    rc=0
+    if "$SYMPHONY_BIN" check-gate --concert gate1 --train a --pr-gate-json "$pr_malformed" >/dev/null 2>"$err_file"; then rc=0; else rc=$?; fi
+    assert_eq "1" "$rc" "malformed --pr-gate-json on passing train must exit 1"
+    err_text=$(cat -- "$err_file")
+    assert_contains "$err_text" "invalid --pr-gate-json" "malformed --pr-gate-json reports parse refusal"
   )
 }
 
@@ -99,12 +108,14 @@ test_check_gate_pr_refusals_holds_and_malformed_json() {
       "train_empty,review_missing,pr_head_sha_mismatch,pr_ci_failed,pr_unresolved_threads,pr_changes_requested,pr_admin_bypass" \
       "all simultaneous refusals emitted in deterministic order"
 
-    # Malformed PR gate JSON fails closed with exit 1; unreadable file exits 2.
-    local pr_malformed="${tmp}/malformed.json"
+    # Malformed PR gate JSON fails closed with parse refusal (exit 1); unreadable file exits 2.
+    local pr_malformed="${tmp}/malformed.json" err_file="${tmp}/malformed.err" err_text=""
     printf '{broken\n' >"$pr_malformed"
     rc=0
-    if "$SYMPHONY_BIN" check-gate --concert gate2 --train a --pr-gate-json "$pr_malformed" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+    if "$SYMPHONY_BIN" check-gate --concert gate2 --train a --pr-gate-json "$pr_malformed" >/dev/null 2>"$err_file"; then rc=0; else rc=$?; fi
     assert_eq "1" "$rc" "malformed --pr-gate-json must exit 1"
+    err_text=$(cat -- "$err_file")
+    assert_contains "$err_text" "invalid --pr-gate-json" "malformed --pr-gate-json emits parse refusal on stderr"
 
     rc=0
     if "$SYMPHONY_BIN" check-gate --concert gate2 --train a --pr-gate-json "${tmp}/missing.json" >/dev/null 2>&1; then rc=0; else rc=$?; fi

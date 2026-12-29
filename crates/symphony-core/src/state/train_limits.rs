@@ -3,6 +3,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::error::{DomainError, TrainLimitKind, UsageError};
@@ -11,14 +12,23 @@ use crate::model::{ConcertState, IssueId, TrainLimits};
 /// One parsed file entry from `git diff --numstat -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumstatEntry {
-    /// File path (new path for renames/copies).
-    pub path: String,
+    /// Raw Git file path bytes (new path for renames/copies), preserved losslessly so distinct
+    /// non-UTF-8 Unix paths do not collide under lossy display conversion.
+    pub path: Vec<u8>,
     /// Lines added (`0` for binary files reported as `-`).
     pub added: u64,
     /// Lines deleted (`0` for binary files reported as `-`).
     pub deleted: u64,
     /// `true` when Git reported `-` for line counts (binary file).
     pub is_binary: bool,
+}
+
+impl NumstatEntry {
+    /// Renders `path` lossily as UTF-8 for display/logging only.
+    #[must_use]
+    pub fn display_path(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.path)
+    }
 }
 
 /// Aggregated cumulative diff size across train + candidate branch numstat outputs.
@@ -99,9 +109,9 @@ pub fn parse_numstat_z(raw: &[u8]) -> Result<Vec<NumstatEntry>, UsageError> {
                         .to_owned(),
                 }
             })?;
-            String::from_utf8_lossy(new_path).into_owned()
+            new_path.to_vec()
         } else {
-            String::from_utf8_lossy(path_bytes).into_owned()
+            path_bytes.to_vec()
         };
 
         entries.push(NumstatEntry {
@@ -148,11 +158,11 @@ pub fn summarize_cumulative_diff(
     train_entries: &[NumstatEntry],
     candidate_entries: &[NumstatEntry],
 ) -> TrainDiffSummary {
-    let mut unique_files: BTreeSet<&str> = BTreeSet::new();
+    let mut unique_files: BTreeSet<&[u8]> = BTreeSet::new();
     let mut changed_lines: u64 = 0;
 
     for entry in train_entries.iter().chain(candidate_entries.iter()) {
-        unique_files.insert(entry.path.as_str());
+        unique_files.insert(entry.path.as_slice());
         changed_lines = changed_lines
             .saturating_add(entry.added)
             .saturating_add(entry.deleted);
@@ -186,6 +196,8 @@ pub fn validate_train_limits(
     let current_issues =
         u64::try_from(state.train_issues.get(train_slug).map_or(0, Vec::len)).unwrap_or(u64::MAX);
 
+    let train_is_empty = current_issues == 0;
+
     if current_issues >= effective_limits.max_issues {
         return Err(DomainError::TrainLimitExceeded {
             concert_id: state.concert_id.as_str().to_owned(),
@@ -195,6 +207,7 @@ pub fn validate_train_limits(
             kind: TrainLimitKind::Issues,
             measured: current_issues,
             limit: effective_limits.max_issues,
+            train_is_empty,
         });
     }
 
@@ -210,6 +223,7 @@ pub fn validate_train_limits(
                 kind: TrainLimitKind::Files,
                 measured: diff.changed_files,
                 limit: max_files,
+                train_is_empty,
             });
         }
         if let Some(max_lines) = effective_limits.max_lines
@@ -223,6 +237,7 @@ pub fn validate_train_limits(
                 kind: TrainLimitKind::Lines,
                 measured: diff.changed_lines,
                 limit: max_lines,
+                train_is_empty,
             });
         }
     }

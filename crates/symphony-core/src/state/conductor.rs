@@ -191,8 +191,8 @@ pub struct RecordReviewTransition {
 /// - Returns [`DomainError::TrainHasEjectionHolds`] if any issue boarded on the active train has
 ///   an active entry in `state.ejection_holds` (matched case-insensitively on normalized issue
 ///   keys).
-/// - Returns [`DomainError::MaxInFlightTrainsReached`] if `state.in_flight_trains.len() >=
-///   state.max_in_flight_trains()`.
+/// - Returns [`DomainError::MaxInFlightTrainsReached`] if the count of unlanded trains in
+///   `state.in_flight_trains` is `>= state.max_in_flight_trains()`.
 /// - Returns [`DomainError::TrainSlugAlreadyExists`] if the target slug is already used by
 ///   `active_train`, `in_flight_trains`, or `landed_trains`.
 pub fn apply_flip_train(
@@ -234,7 +234,9 @@ pub fn apply_flip_train(
     let mut next_state = state.clone();
     next_state.epoch = next_state.epoch.saturating_add(1);
     next_state.updated_at.clone_from(&input.now);
-    next_state.in_flight_trains.push(previous_train.clone());
+    if is_unlanded_train(state, &previous_train) {
+        next_state.in_flight_trains.push(previous_train.clone());
+    }
     next_state.active_train = new_active_train.clone();
     next_state
         .train_issues
@@ -287,20 +289,25 @@ fn validate_flip_train_preconditions(state: &ConcertState) -> Result<(), DomainE
         }
     }
 
-    if state.in_flight_trains.len() >= state.max_in_flight_trains() {
-        let in_flight_trains = state
-            .in_flight_trains
-            .iter()
-            .map(|t| t.slug.as_str().to_owned())
-            .collect();
+    let unlanded_in_flight: Vec<String> = state
+        .in_flight_trains
+        .iter()
+        .filter(|t| is_unlanded_train(state, t))
+        .map(|t| t.slug.as_str().to_owned())
+        .collect();
+    if unlanded_in_flight.len() >= state.max_in_flight_trains() {
         return Err(DomainError::MaxInFlightTrainsReached {
             concert_id: state.concert_id.as_str().to_owned(),
             max_in_flight_trains: state.effective_train_limits().max_in_flight_trains,
-            in_flight_trains,
+            in_flight_trains: unlanded_in_flight,
         });
     }
 
     Ok(())
+}
+
+fn is_unlanded_train(state: &ConcertState, train: &TrainInfo) -> bool {
+    train.landed_at.is_none() && !state.landed_trains.iter().any(|l| l.slug == train.slug)
 }
 
 /// Plans the Git ancestry checks required before marking `train_slug` landed.

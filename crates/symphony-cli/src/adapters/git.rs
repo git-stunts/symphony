@@ -399,6 +399,34 @@ impl GitAdapter {
         Ok(commit_oid)
     }
 
+    /// Creates a commit containing `payload.json` and updates `reference` in a single atomic
+    /// `git update-ref --stdin -z` transaction that also verifies every `(verify_ref, expected_oid)`
+    /// precondition.
+    ///
+    /// If `reference` or any verified ref moved concurrently, no ref is modified and
+    /// [`GitError::CasConflict`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::CasConflict`] if `reference` or any entry in `verify_refs` does not
+    /// match its expected OID.
+    pub fn ref_write_json_cas_with_verify(
+        &self,
+        reference: &str,
+        json_payload: &str,
+        expected_old_oid: Option<&str>,
+        commit_msg: &str,
+        verify_refs: &[(&str, &str)],
+    ) -> Result<String, GitError> {
+        if verify_refs.is_empty() {
+            return self.ref_write_json_cas(reference, json_payload, expected_old_oid, commit_msg);
+        }
+        let old_oid = expected_old_oid.unwrap_or_else(|| self.zero_oid());
+        let commit_oid = self.build_json_commit(json_payload, expected_old_oid, commit_msg)?;
+        self.update_ref_cas_with_verify(reference, &commit_oid, old_oid, verify_refs)?;
+        Ok(commit_oid)
+    }
+
     /// Atomically creates a new commit-backed JSON ref expecting the ref to be absent.
     ///
     /// # Errors
@@ -644,6 +672,83 @@ impl GitAdapter {
         Ok(out.stdout)
     }
 
+    /// Returns raw NUL-delimited `git diff --numstat -z <base> <target> --` bytes comparing two
+    /// commits or trees directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] if `git diff` fails.
+    pub fn diff_trees_numstat_z(
+        &self,
+        base: &str,
+        target: &str,
+        in_dir: Option<&Path>,
+    ) -> Result<Vec<u8>, GitError> {
+        let dir = in_dir.unwrap_or(&self.repo_dir);
+        let out = self.run_checked(dir, &["diff", "--numstat", "-z", base, target, "--"])?;
+        Ok(out.stdout)
+    }
+
+    /// Resolves the best common ancestor commit OID of `rev_a` and `rev_b` (`git merge-base`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] if `git merge-base` fails.
+    pub fn merge_base(
+        &self,
+        rev_a: &str,
+        rev_b: &str,
+        in_dir: Option<&Path>,
+    ) -> Result<String, GitError> {
+        let dir = in_dir.unwrap_or(&self.repo_dir);
+        self.run_stdout_trimmed(dir, &["merge-base", rev_a, rev_b])
+    }
+
+    /// Computes the prospective merged tree OID of `head` and `other` without modifying any
+    /// worktree, index, or ref (`git merge-tree --write-tree <head> <other>`).
+    ///
+    /// Returns `Ok(Some(tree_oid))` on a clean prospective merge, or `Ok(None)` if the merge
+    /// would conflict (exit 1) or if the installed Git binary predates `--write-tree` (exit 129).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] on unexpected Git execution failures or invalid UTF-8 output.
+    pub fn merge_tree_write_tree(
+        &self,
+        head: &str,
+        other: &str,
+        in_dir: Option<&Path>,
+    ) -> Result<Option<String>, GitError> {
+        let dir = in_dir.unwrap_or(&self.repo_dir);
+        let out = self.run_raw(dir, &["merge-tree", "--write-tree", head, other], None, &[])?;
+        match out.status.code() {
+            Some(0) => {
+                let text =
+                    String::from_utf8(out.stdout).map_err(|err| GitError::InvalidOutput {
+                        context: String::from("merge-tree --write-tree"),
+                        detail: err.to_string(),
+                    })?;
+                let tree_oid = text.lines().next().unwrap_or_default().trim().to_owned();
+                if tree_oid.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(tree_oid))
+                }
+            }
+            Some(1 | 129) => Ok(None),
+            code => Err(GitError::CommandFailed {
+                args: vec![
+                    String::from("merge-tree"),
+                    String::from("--write-tree"),
+                    head.to_owned(),
+                    other.to_owned(),
+                ],
+                status: code,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
+        }
+    }
+
     /// Lists all registered Git worktrees using `git worktree list --porcelain -z`.
     ///
     /// # Errors
@@ -764,7 +869,8 @@ impl GitAdapter {
             .collect())
     }
 
-    /// Performs a `--no-ff` merge of `branch` into `worktree_path`, cleanly aborting on conflict.
+    /// Performs a `--no-ff` merge of `commit_or_branch` (a commit OID or branch name) into
+    /// `worktree_path`, cleanly aborting on conflict.
     ///
     /// # Errors
     ///
@@ -772,12 +878,19 @@ impl GitAdapter {
     pub fn merge_no_ff(
         &self,
         worktree_path: &Path,
-        branch: &str,
+        commit_or_branch: &str,
         message: &str,
     ) -> Result<String, GitError> {
         let out = self.run_raw(
             worktree_path,
-            &["merge", "--no-ff", "--no-edit", "-m", message, branch],
+            &[
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                message,
+                commit_or_branch,
+            ],
             None,
             &[],
         )?;
@@ -790,7 +903,7 @@ impl GitAdapter {
         if in_merge || is_conflict_text(&detail) {
             let _ = self.run_raw(worktree_path, &["merge", "--abort"], None, &[]);
             return Err(GitError::MergeConflict {
-                branch: branch.to_owned(),
+                branch: commit_or_branch.to_owned(),
                 worktree: worktree_path.to_path_buf(),
                 detail,
             });
@@ -803,7 +916,7 @@ impl GitAdapter {
                 String::from("--no-edit"),
                 String::from("-m"),
                 message.to_owned(),
-                branch.to_owned(),
+                commit_or_branch.to_owned(),
             ],
             status: out.status.code(),
             stderr: detail,
@@ -1231,6 +1344,62 @@ impl GitAdapter {
                 reference.to_owned(),
                 new_oid.to_owned(),
                 expected_old_oid.to_owned(),
+            ],
+            status: out.status.code(),
+            stderr,
+        })
+    }
+
+    fn update_ref_cas_with_verify(
+        &self,
+        reference: &str,
+        new_oid: &str,
+        expected_old_oid: &str,
+        verify_refs: &[(&str, &str)],
+    ) -> Result<(), GitError> {
+        let mut script = Vec::new();
+        for (verify_ref, verify_oid) in verify_refs {
+            script.extend_from_slice(b"verify ");
+            script.extend_from_slice(verify_ref.as_bytes());
+            script.push(0);
+            script.extend_from_slice(verify_oid.as_bytes());
+            script.push(0);
+        }
+        script.extend_from_slice(b"update ");
+        script.extend_from_slice(reference.as_bytes());
+        script.push(0);
+        script.extend_from_slice(new_oid.as_bytes());
+        script.push(0);
+        script.extend_from_slice(expected_old_oid.as_bytes());
+        script.push(0);
+
+        let out = self.run_raw(
+            &self.repo_dir,
+            &["update-ref", "--stdin", "-z"],
+            Some(&script),
+            &[],
+        )?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if is_cas_stderr(&stderr) {
+            let (failed_ref, failed_oid) = verify_refs
+                .iter()
+                .find(|(vref, _)| stderr.contains(*vref))
+                .copied()
+                .unwrap_or((reference, expected_old_oid));
+            return Err(GitError::CasConflict {
+                reference: failed_ref.to_owned(),
+                expected_oid: failed_oid.to_owned(),
+                detail: stderr,
+            });
+        }
+        Err(GitError::CommandFailed {
+            args: vec![
+                String::from("update-ref"),
+                String::from("--stdin"),
+                String::from("-z"),
             ],
             status: out.status.code(),
             stderr,

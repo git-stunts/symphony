@@ -1222,11 +1222,17 @@ fn execute_mark_landed(
         "symphony({cid}): mark-landed train {slug} epoch={}",
         transition.state.epoch
     );
-    rt.git.ref_write_json_cas(
+    let train_ref = format!("refs/heads/{}", plan.train_branch);
+    let verify_refs: Vec<(&str, &str)> = match &train_tip_oid {
+        Some(tip) => vec![(train_ref.as_str(), tip.as_str())],
+        None => Vec::new(),
+    };
+    rt.git.ref_write_json_cas_with_verify(
         &state_ref,
         &transition.state.to_json_pretty(),
         state_oid.as_deref(),
         &commit_msg,
+        &verify_refs,
     )?;
     Ok((now, transition.state.epoch))
 }

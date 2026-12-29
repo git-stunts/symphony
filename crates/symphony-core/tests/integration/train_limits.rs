@@ -180,25 +180,26 @@ fn parse_numstat_z_handles_text_binary_renames_spaces_and_malformed_input() {
         entries,
         vec![
             NumstatEntry {
-                path: "new name with space.txt".to_owned(),
+                path: b"new name with space.txt".to_vec(),
                 added: 0,
                 deleted: 0,
                 is_binary: false,
             },
             NumstatEntry {
-                path: "assets/logo.png".to_owned(),
+                path: b"assets/logo.png".to_vec(),
                 added: 0,
                 deleted: 0,
                 is_binary: true,
             },
             NumstatEntry {
-                path: "src/lib.rs".to_owned(),
+                path: b"src/lib.rs".to_vec(),
                 added: 12,
                 deleted: 3,
                 is_binary: false,
             },
         ]
     );
+    assert_eq!(entries[0].display_path(), "new name with space.txt");
 
     // Empty diff produces empty entry list.
     assert_eq!(parse_numstat_z(b"").expect("empty"), Vec::new());
@@ -214,13 +215,13 @@ fn parse_numstat_z_handles_text_binary_renames_spaces_and_malformed_input() {
 fn summarize_cumulative_diff_deduplicates_files_handles_binaries_and_saturates() {
     let train = vec![
         NumstatEntry {
-            path: "shared.rs".to_owned(),
+            path: b"shared.rs".to_vec(),
             added: 10,
             deleted: 2,
             is_binary: false,
         },
         NumstatEntry {
-            path: "bin.dat".to_owned(),
+            path: b"bin.dat".to_vec(),
             added: 0,
             deleted: 0,
             is_binary: true,
@@ -228,13 +229,13 @@ fn summarize_cumulative_diff_deduplicates_files_handles_binaries_and_saturates()
     ];
     let candidate = vec![
         NumstatEntry {
-            path: "shared.rs".to_owned(),
+            path: b"shared.rs".to_vec(),
             added: 4,
             deleted: 1,
             is_binary: false,
         },
         NumstatEntry {
-            path: "new.rs".to_owned(),
+            path: b"new.rs".to_vec(),
             added: 3,
             deleted: 0,
             is_binary: false,
@@ -253,7 +254,7 @@ fn summarize_cumulative_diff_deduplicates_files_handles_binaries_and_saturates()
 
     // Saturating addition prevents arithmetic overflow on extreme counts.
     let huge = vec![NumstatEntry {
-        path: "huge.txt".to_owned(),
+        path: b"huge.txt".to_vec(),
         added: u64::MAX,
         deleted: 10,
         is_binary: false,
@@ -261,6 +262,18 @@ fn summarize_cumulative_diff_deduplicates_files_handles_binaries_and_saturates()
     let sat = summarize_cumulative_diff(&huge, &[]);
     assert_eq!(sat.changed_files, 1);
     assert_eq!(sat.changed_lines, u64::MAX);
+}
+
+#[test]
+fn parse_numstat_z_and_summarize_preserve_non_utf8_path_bytes_distinctly() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXNT — distinct non-UTF-8 Unix filenames must not collapse
+    // into the same lossy UTF-8 replacement string when counting changed files.
+    let raw = b"1\t0\tfile-\xfe.txt\x001\t0\tfile-\xff.txt\x00";
+    let entries = parse_numstat_z(raw).expect("parse non-utf8 numstat");
+    assert_eq!(entries.len(), 2);
+    let summary = summarize_cumulative_diff(&entries, &[]);
+    assert_eq!(summary.changed_files, 2);
+    assert_eq!(summary.changed_lines, 2);
 }
 
 #[test]
@@ -374,6 +387,57 @@ fn validate_train_limits_enforces_exact_boundaries_and_reports_actionable_recove
     assert!(msg_lines.contains("train_max_lines=10"));
     assert!(msg_lines.contains("11"));
     assert!(msg_lines.contains("git symphony flip-train --concert limc"));
+
+    // Empty train exceeding files/lines sets train_is_empty=true and does NOT advise flip-train.
+    let state_empty = minimal_state(Some(limits), 0);
+    let err_empty_files = validate_train_limits(
+        &state_empty,
+        limits,
+        Some(TrainDiffSummary {
+            changed_files: 4,
+            changed_lines: 5,
+        }),
+        &issue,
+    )
+    .expect_err("empty train file cap exceeded");
+    assert!(matches!(
+        err_empty_files,
+        DomainError::TrainLimitExceeded {
+            kind: TrainLimitKind::Files,
+            measured: 4,
+            limit: 3,
+            train_is_empty: true,
+            ..
+        }
+    ));
+    let msg_empty_files = err_empty_files.to_string();
+    assert!(msg_empty_files.contains("empty train"));
+    assert!(!msg_empty_files.contains("flip-train"));
+    assert!(msg_empty_files.contains("split"));
+
+    let err_empty_lines = validate_train_limits(
+        &state_empty,
+        limits,
+        Some(TrainDiffSummary {
+            changed_files: 2,
+            changed_lines: 11,
+        }),
+        &issue,
+    )
+    .expect_err("empty train line cap exceeded");
+    assert!(matches!(
+        err_empty_lines,
+        DomainError::TrainLimitExceeded {
+            kind: TrainLimitKind::Lines,
+            measured: 11,
+            limit: 10,
+            train_is_empty: true,
+            ..
+        }
+    ));
+    let msg_empty_lines = err_empty_lines.to_string();
+    assert!(msg_empty_lines.contains("empty train"));
+    assert!(!msg_empty_lines.contains("flip-train"));
 }
 
 #[test]

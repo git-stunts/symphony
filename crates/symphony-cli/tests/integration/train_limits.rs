@@ -1100,3 +1100,197 @@ fn concurrent_merge_to_train_at_max_issues_minus_one_boards_exactly_one_worker()
         assert!(wt3.is_dir(), "loser #3 worktree preserved");
     }
 }
+
+#[test]
+fn merge_to_train_reports_oversized_single_task_on_empty_train_without_suggesting_flip_train() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXMZ — when active_train is empty and one task alone exceeds
+    // max_files/max_lines, explain the single task exceeds the cap on an empty train and recommend
+    // splitting/reducing/raising the cap/parking rather than flip-train.
+    let tmp = TempDir::new("oversized-empty");
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    let dag = tmp.path().join("dag.json");
+    setup_repo(&repo);
+    fs::write(&dag, FOUR_INDEPENDENT_DAG).expect("write dag");
+    let dag_s = dag.to_string_lossy().into_owned();
+    let wt_s = wt.to_string_lossy().into_owned();
+
+    let _ = symphony_json(
+        &repo,
+        &[
+            "init",
+            "--concert",
+            "ov1",
+            "--dag-file",
+            &dag_s,
+            "--allow-unadmitted-dag",
+            "--worktrees",
+            &wt_s,
+            "--train-max-files",
+            "1",
+            "--json",
+        ],
+    );
+
+    let (i1, br1, wt1) = claim_next(&repo, "ov1", "w1");
+    fs::write(wt1.join("a.txt"), "a\n").expect("write a");
+    fs::write(wt1.join("b.txt"), "b\n").expect("write b");
+    git_in(&wt1, &["add", "a.txt", "b.txt"]);
+    git_in(&wt1, &["commit", "-qm", "two files"]);
+
+    let refused = symphony(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "ov1",
+            "--issue",
+            &i1,
+            "--branch",
+            &br1,
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("empty train"),
+        "expected empty-train diagnostic, got: {err}"
+    );
+    assert!(
+        !err.contains("run 'git symphony flip-train"),
+        "must not recommend flip-train on an empty train, got: {err}"
+    );
+    assert!(
+        err.contains("split") || err.contains("Split"),
+        "expected split/reduce recovery guidance, got: {err}"
+    );
+}
+
+#[test]
+fn merge_to_train_measures_prospective_merged_diff_for_overwrites_and_renames() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXNg — measure the prospective merged tree against the train
+    // base so overwriting or renaming a train-added file does not overcount lines or files.
+    let tmp = TempDir::new("prospective-diff");
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    let dag = tmp.path().join("dag.json");
+    setup_repo(&repo);
+    fs::write(&dag, FOUR_INDEPENDENT_DAG).expect("write dag");
+    let dag_s = dag.to_string_lossy().into_owned();
+    let wt_s = wt.to_string_lossy().into_owned();
+
+    // Case 1: max_lines=2; task 1 adds f.txt ("old\n"), task 2 branches from train and replaces
+    // with "new\n". Final merged diff vs main has 1 line (<= 2), not 3!
+    let _ = symphony_json(
+        &repo,
+        &[
+            "init",
+            "--concert",
+            "pd1",
+            "--dag-file",
+            &dag_s,
+            "--allow-unadmitted-dag",
+            "--worktrees",
+            &wt_s,
+            "--train-max-issues",
+            "5",
+            "--train-max-lines",
+            "2",
+            "--json",
+        ],
+    );
+    let (i1, br1, wt1) = claim_next(&repo, "pd1", "w1");
+    commit_text_file(&wt1, "f.txt", "old\n", "add f.txt");
+    let _ = symphony_json(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "pd1",
+            "--issue",
+            &i1,
+            "--branch",
+            &br1,
+            "--json",
+        ],
+    );
+
+    let (i2, br2, wt2) = claim_next(&repo, "pd1", "w2");
+    commit_text_file(&wt2, "f.txt", "new\n", "replace f.txt");
+    let m2 = symphony_json(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "pd1",
+            "--issue",
+            &i2,
+            "--branch",
+            &br2,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        m2.get("train_ready_to_depart").and_then(JsonValue::as_bool),
+        Some(false),
+        "1 changed line < max_lines=2 must not falsely set train_ready_to_depart"
+    );
+
+    // Case 2: max_files=1; task 1 adds a.txt, task 2 renames a.txt -> b.txt. Final merged diff
+    // vs main changes 1 file (b.txt), not 2!
+    let _ = symphony_json(
+        &repo,
+        &[
+            "init",
+            "--concert",
+            "pd2",
+            "--dag-file",
+            &dag_s,
+            "--allow-unadmitted-dag",
+            "--worktrees",
+            &wt_s,
+            "--train-max-issues",
+            "5",
+            "--train-max-files",
+            "1",
+            "--json",
+        ],
+    );
+    let (j1, jbr1, jwt1) = claim_next(&repo, "pd2", "w1");
+    commit_text_file(&jwt1, "a.txt", "hello\n", "add a.txt");
+    let _ = symphony_json(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "pd2",
+            "--issue",
+            &j1,
+            "--branch",
+            &jbr1,
+            "--json",
+        ],
+    );
+    let (j2, jbr2, jwt2) = claim_next(&repo, "pd2", "w2");
+    git_in(&jwt2, &["mv", "a.txt", "b.txt"]);
+    git_in(&jwt2, &["commit", "-qm", "rename a.txt to b.txt"]);
+    let jm2 = symphony(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "pd2",
+            "--issue",
+            &j2,
+            "--branch",
+            &jbr2,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        jm2.status.code(),
+        Some(0),
+        "renaming train-added file still changes 1 file vs base; stderr: {}",
+        String::from_utf8_lossy(&jm2.stderr)
+    );
+}

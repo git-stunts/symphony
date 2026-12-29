@@ -359,3 +359,86 @@ fn apply_flip_train_custom_cap_two_allows_two_refuses_third_and_refresh_dag_pres
     .expect("c -> d succeeds once in_flight drops to 1 < 2");
     assert_eq!(f3.new_active_train.slug.as_str(), "d");
 }
+
+#[test]
+fn apply_flip_train_excludes_already_landed_trains_from_in_flight_backpressure_cap() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXNL — marking active train landed then flipping must not
+    // consume an in-flight backpressure slot, and legacy states with landed in_flight_trains
+    // entries must not count or report them against max_in_flight_trains.
+    let (dag, state) = init_bp_concert("landedbp", TrainLimits::default());
+    assert_eq!(state.max_in_flight_trains(), 1);
+
+    // 1. Board #1 on active train a, mark active train a landed directly, then flip a -> b.
+    let s1 = board_next(&dag, &state, "w1", '1', "2026-12-29T00:01:00Z");
+    let landed_a = apply_mark_landed(
+        &s1,
+        &MarkLandedInput {
+            train_slug: TrainSlug::parse("a").expect("a"),
+            now: "2026-12-29T00:02:00Z".to_owned(),
+        },
+    )
+    .expect("mark active train a landed");
+    assert!(landed_a.state.active_train.landed_at.is_some());
+
+    let f_ab = apply_flip_train(
+        &landed_a.state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:03:00Z".to_owned(),
+        },
+    )
+    .expect("flip landed active train a -> b succeeds");
+    assert_eq!(
+        f_ab.state.in_flight_trains.len(),
+        0,
+        "already-landed train a must not be pushed into in_flight_trains"
+    );
+
+    // Board #2 on train b and flip b -> c: must succeed with default cap 1!
+    let s2 = board_next(&dag, &f_ab.state, "w2", '2', "2026-12-29T00:04:00Z");
+    let f_bc = apply_flip_train(
+        &s2,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:05:00Z".to_owned(),
+        },
+    )
+    .expect("flip b -> c must succeed when a is already landed");
+    assert_eq!(f_bc.new_active_train.slug.as_str(), "c");
+
+    // 2. Persisted legacy state that already has a landed train inside in_flight_trains:
+    //    must neither block flipping nor appear in the unlanded diagnostic list.
+    let mut legacy_state = s2;
+    let mut stale_landed_a = landed_a.state.active_train.clone();
+    stale_landed_a.flipped_at = Some("2026-12-29T00:03:00Z".to_owned());
+    legacy_state.in_flight_trains.push(stale_landed_a);
+    let f_legacy = apply_flip_train(
+        &legacy_state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:06:00Z".to_owned(),
+        },
+    )
+    .expect("persisted landed entry in in_flight_trains must not block flip-train");
+    assert_eq!(f_legacy.new_active_train.slug.as_str(), "c");
+
+    // Now f_legacy has both stale_landed_a (landed) and b (unlanded) in in_flight_trains.
+    // Boarding #3 on c and trying to flip c -> d must fail naming ONLY b (not a).
+    let s3 = board_next(&dag, &f_legacy.state, "w3", '3', "2026-12-29T00:07:00Z");
+    let err = apply_flip_train(
+        &s3,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:08:00Z".to_owned(),
+        },
+    )
+    .expect_err("unlanded train b must still enforce cap 1");
+    assert!(matches!(
+        err,
+        CoreError::Domain(DomainError::MaxInFlightTrainsReached {
+            max_in_flight_trains: 1,
+            ref in_flight_trains,
+            ..
+        }) if in_flight_trains == &vec!["b".to_owned()]
+    ));
+}

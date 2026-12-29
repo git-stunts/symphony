@@ -239,6 +239,32 @@ fn parse_graphql_ci_status(pr: &JsonObject) -> Result<PrCiStatus, UsageError> {
     }
 }
 
+fn require_complete_graphql_page(
+    connection: &JsonObject,
+    field_name: &str,
+) -> Result<(), UsageError> {
+    let page_info = connection
+        .get("pageInfo")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| UsageError::InvalidPayload {
+            detail: format!("GraphQL {field_name} missing object 'pageInfo'"),
+        })?;
+    let has_next_page = page_info
+        .get("hasNextPage")
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| UsageError::InvalidPayload {
+            detail: format!("GraphQL {field_name}.pageInfo missing boolean 'hasNextPage'"),
+        })?;
+    if has_next_page {
+        return Err(UsageError::InvalidPayload {
+            detail: format!(
+                "GraphQL {field_name} page truncated (hasNextPage=true); refusing incomplete results"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn parse_graphql_unresolved_threads(pr: &JsonObject) -> Result<u64, UsageError> {
     let threads = pr
         .get("reviewThreads")
@@ -246,17 +272,7 @@ fn parse_graphql_unresolved_threads(pr: &JsonObject) -> Result<u64, UsageError> 
         .ok_or_else(|| UsageError::InvalidPayload {
             detail: "GraphQL pullRequest missing 'reviewThreads'".to_owned(),
         })?;
-    if threads
-        .get("pageInfo")
-        .and_then(JsonValue::as_object)
-        .and_then(|p| p.get("hasNextPage"))
-        .and_then(JsonValue::as_bool)
-        == Some(true)
-    {
-        return Err(UsageError::InvalidPayload {
-            detail: "GraphQL reviewThreads page truncated (hasNextPage=true); refusing to assume 0 unresolved threads".to_owned(),
-        });
-    }
+    require_complete_graphql_page(threads, "reviewThreads")?;
     let nodes = threads
         .get("nodes")
         .and_then(JsonValue::as_array)
@@ -290,33 +306,35 @@ fn parse_graphql_changes_requested(pr: &JsonObject) -> Result<bool, UsageError> 
         .ok_or_else(|| UsageError::InvalidPayload {
             detail: "GraphQL 'latestReviews' must be an object".to_owned(),
         })?;
-    if reviews
-        .get("pageInfo")
-        .and_then(JsonValue::as_object)
-        .and_then(|p| p.get("hasNextPage"))
-        .and_then(JsonValue::as_bool)
-        == Some(true)
-    {
-        return Err(UsageError::InvalidPayload {
-            detail: "GraphQL latestReviews page truncated (hasNextPage=true)".to_owned(),
-        });
-    }
+    require_complete_graphql_page(reviews, "latestReviews")?;
     let nodes = reviews
         .get("nodes")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| UsageError::InvalidPayload {
             detail: "GraphQL latestReviews missing 'nodes' array".to_owned(),
         })?;
+    let mut changes_requested = false;
     for node in nodes {
-        let state = node
-            .as_object()
-            .and_then(|o| o.get("state"))
-            .and_then(JsonValue::as_str);
-        if state.is_some_and(|s| s.eq_ignore_ascii_case("CHANGES_REQUESTED")) {
-            return Ok(true);
+        let obj = node.as_object().ok_or_else(|| UsageError::InvalidPayload {
+            detail: "GraphQL latestReviews node must be an object".to_owned(),
+        })?;
+        let state = obj
+            .get("state")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| UsageError::InvalidPayload {
+                detail: "GraphQL latestReviews node missing string 'state'".to_owned(),
+            })?;
+        match state.trim().to_ascii_uppercase().as_str() {
+            "CHANGES_REQUESTED" => changes_requested = true,
+            "APPROVED" | "COMMENTED" | "DISMISSED" | "PENDING" => {}
+            other => {
+                return Err(UsageError::InvalidPayload {
+                    detail: format!("unrecognized GraphQL review state '{other}'"),
+                });
+            }
         }
     }
-    Ok(false)
+    Ok(changes_requested)
 }
 
 fn parse_opt_string(
@@ -444,7 +462,7 @@ pub fn evaluate_train_gate(
     required_reviewers: &[String],
     pr_gate: Option<&PrGateSnapshot>,
 ) -> TrainGateReport {
-    let effective_reviewers = normalize_required_reviewers(required_reviewers);
+    let effective_reviewers = resolve_effective_required_reviewers(state, required_reviewers);
     let mut refusals = Vec::new();
 
     let train_lookup = locate_train_for_gate(state, train_slug);
@@ -543,21 +561,26 @@ fn locate_train_for_gate(state: &ConcertState, slug: &TrainSlug) -> TrainGateLoo
     TrainGateLookup::NotFound
 }
 
-fn normalize_required_reviewers(raw: &[String]) -> Vec<String> {
+fn resolve_effective_required_reviewers(
+    state: &ConcertState,
+    cli_required_reviewers: &[String],
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for item in raw {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let key = trimmed.to_ascii_lowercase();
-        if seen.insert(key) {
-            out.push(trimmed.to_owned());
+    let policy = state.effective_review_policy();
+    if policy.enabled {
+        for item in &policy.required_reviewers {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
         }
     }
-    if out.is_empty() {
-        out.push(String::from(DEFAULT_REQUIRED_REVIEWER));
+    for item in cli_required_reviewers {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
     }
     out
 }
@@ -614,10 +637,7 @@ fn check_required_reviews(
         .map_or(&[][..], Vec::as_slice);
 
     for reviewer in required_reviewers {
-        let latest = reviews
-            .iter()
-            .rev()
-            .find(|r| r.reviewer.eq_ignore_ascii_case(reviewer));
+        let latest = reviews.iter().rev().find(|r| r.reviewer == *reviewer);
         let Some(record) = latest else {
             refusals.push(GateRefusal::new(
                 "review_missing",

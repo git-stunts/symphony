@@ -389,6 +389,9 @@ pub enum DomainError {
         measured: u64,
         /// Configured hard limit that was exceeded.
         limit: u64,
+        /// `true` when the active train currently has zero boarded issues (meaning a single task
+        /// alone exceeds the cap and `flip-train` cannot resolve it).
+        train_is_empty: bool,
     },
     /// Invalid review verdict supplied to `record-review`.
     InvalidReviewVerdict {
@@ -619,22 +622,31 @@ fn fmt_train_limit_exceeded(err: &DomainError, f: &mut fmt::Formatter<'_>) -> fm
         kind,
         measured,
         limit,
+        train_is_empty,
         ..
     } = err
     else {
         return Ok(());
     };
     let threshold = kind.threshold_name();
-    match kind {
-        TrainLimitKind::Issues => write!(
+    match (kind, train_is_empty) {
+        (TrainLimitKind::Issues, _) => write!(
             f,
             "refusing to board {issue} onto {train_branch}: train issue cap reached ({measured}/{limit} issues already boarded; {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
         ),
-        TrainLimitKind::Files => write!(
+        (TrainLimitKind::Files, true) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: single task alone exceeds {threshold}={limit} on empty train ({measured} changed files); split or reduce the task, raise the cap, or park it for the Dispatcher"
+        ),
+        (TrainLimitKind::Files, false) => write!(
             f,
             "refusing to board {issue} onto {train_branch}: train file cap exceeded ({measured} changed files exceeds {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
         ),
-        TrainLimitKind::Lines => write!(
+        (TrainLimitKind::Lines, true) => write!(
+            f,
+            "refusing to board {issue} onto {train_branch}: single task alone exceeds {threshold}={limit} on empty train ({measured} changed lines); split or reduce the task, raise the cap, or park it for the Dispatcher"
+        ),
+        (TrainLimitKind::Lines, false) => write!(
             f,
             "refusing to board {issue} onto {train_branch}: train line cap exceeded ({measured} changed lines exceeds {threshold}={limit}); run 'git symphony flip-train --concert {concert_id}'"
         ),

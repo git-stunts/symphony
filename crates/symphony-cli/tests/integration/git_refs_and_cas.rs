@@ -361,3 +361,72 @@ fn discover_outside_git_repository_fails_closed_with_exit_two() {
         GitError::UsageOrEnv(UsageOrEnvError::NotAGitRepository { .. })
     ));
 }
+
+#[test]
+fn ref_write_json_cas_with_verify_aborts_atomically_when_verified_ref_moves() {
+    // Oracle: PR #30 PRRT_kwDOWkppNc7KLXMK — landing CAS write verifies the reviewed train tip
+    // OID in the same git update-ref --stdin transaction as updating state_ref.
+    let tmp = TempDir::new("cas-verify");
+    init_repo(tmp.path(), ObjectFormat::Sha1);
+    let git = GitAdapter::discover(tmp.path(), fixed_clock()).expect("discover");
+
+    let state_ref = "refs/symphony/concerts/c1/state";
+    let train_ref = "refs/heads/main";
+    let train_oid_1 = git
+        .ref_oid(train_ref)
+        .expect("read main oid")
+        .expect("main exists");
+    let state_oid_1 = git
+        .ref_try_create_json_cas(state_ref, r#"{"epoch":1}"#, "init state")
+        .expect("create state");
+
+    // 1. Matching verified ref succeeds atomically.
+    let state_oid_2 = git
+        .ref_write_json_cas_with_verify(
+            state_ref,
+            r#"{"epoch":2}"#,
+            Some(&state_oid_1),
+            "land epoch 2",
+            &[(train_ref, &train_oid_1)],
+        )
+        .expect("matching verify + state CAS must succeed");
+    assert_eq!(
+        git.ref_oid(state_ref).expect("state oid").as_deref(),
+        Some(state_oid_2.as_str())
+    );
+
+    // 2. Advance train_ref directly with git, then attempt CAS with the stale train_oid_1 ->
+    //    must fail with CasConflict and leave state_ref untouched at state_oid_2!
+    fs::write(tmp.path().join("moved.txt"), "drift\n").expect("write moved");
+    let add = Command::new("git")
+        .current_dir(tmp.path())
+        .args(["add", "moved.txt"])
+        .status()
+        .expect("git add");
+    assert!(add.success());
+    let commit = Command::new("git")
+        .current_dir(tmp.path())
+        .args(["commit", "-qm", "direct git update to train branch"])
+        .status()
+        .expect("git commit");
+    assert!(commit.success());
+
+    let err = git
+        .ref_write_json_cas_with_verify(
+            state_ref,
+            r#"{"epoch":3}"#,
+            Some(&state_oid_2),
+            "land epoch 3",
+            &[(train_ref, &train_oid_1)],
+        )
+        .expect_err("moved train_ref must abort transaction");
+    assert!(
+        matches!(err, GitError::CasConflict { ref reference, .. } if reference == train_ref),
+        "expected CasConflict naming {train_ref}, got: {err:?}"
+    );
+    assert_eq!(
+        git.ref_oid(state_ref).expect("state unchanged").as_deref(),
+        Some(state_oid_2.as_str()),
+        "state_ref must remain untouched when train verify fails"
+    );
+}
