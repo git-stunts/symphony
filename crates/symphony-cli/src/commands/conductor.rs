@@ -5,10 +5,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use symphony_core::error::{CoreError, DomainError, UsageError};
+use symphony_core::gate::{PrGateSnapshot, TrainGateReport, evaluate_train_gate};
 use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
 use symphony_core::model::{
@@ -39,6 +41,7 @@ ejection holds on boarded issues, or when in_flight_trains has reached
 train_limits.max_in_flight_trains (configured at `init --max-in-flight-trains`, default 1).
 ";
 const USAGE_RECORD_REVIEW: &str = "usage: git symphony record-review --concert <id> --train <slug> --reviewer <name> --verdict <READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED> --sha <commit> [--evidence <ref>] [--json]\n";
+const USAGE_CHECK_GATE: &str = "usage: git symphony check-gate --concert <id> --train <slug> [--require-reviewer <name>]... [--pr <number> | --pr-gate-json <file>] [--json]\n";
 const USAGE_MARK_LANDED: &str =
     "usage: git symphony mark-landed --concert <id> --train <slug> [--base-ref <ref>] [--json]\n";
 const USAGE_EJECT: &str = "usage: git symphony eject --concert <id> --train <slug> --issue <owner/repo#N|N> --merge-sha <sha> --reason <text> [--json]\n";
@@ -57,6 +60,16 @@ pub fn dispatch(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Option<u8> {
+    if cmd == "check-gate" {
+        return Some(match run_check_gate(args, cwd, stdout) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = writeln!(stderr, "{PROGRAM_NAME}: {}", err.message);
+                err.exit_code
+            }
+        });
+    }
+
     let result = match cmd {
         "flip-train" => run_flip_train(args, cwd, stdout),
         "record-review" => run_record_review(args, cwd, stdout),
@@ -639,6 +652,352 @@ fn format_record_review_output(
         );
         if let Some(evidence) = &transition.review.evidence {
             let _ = writeln!(msg, "  evidence: {evidence}");
+        }
+        write_out(stdout, &msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// check-gate
+// ---------------------------------------------------------------------------
+
+const GH_PR_GATE_QUERY: &str = "\
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      reviewDecision
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+            }
+          }
+        }
+      }
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { isResolved isOutdated }
+      }
+      latestReviews(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { state }
+      }
+    }
+  }
+}";
+
+enum PrGateSource {
+    None,
+    File(PathBuf),
+    LivePr(u64),
+}
+
+struct CheckGateArgs {
+    concert_id: ConcertId,
+    train_slug: TrainSlug,
+    require_reviewers: Vec<String>,
+    pr_source: PrGateSource,
+    json_out: bool,
+}
+
+fn parse_positive_pr_number(raw: &str) -> Result<u64, CmdError> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 9
+        && !raw.starts_with('0')
+        && raw.bytes().all(|b| b.is_ascii_digit());
+    if !valid {
+        return Err(CmdError::usage(format!(
+            "check-gate: invalid --pr value '{raw}' (expected positive integer)"
+        )));
+    }
+    raw.parse::<u64>().map_err(|_| {
+        CmdError::usage(format!(
+            "check-gate: invalid --pr value '{raw}' (expected positive integer)"
+        ))
+    })
+}
+
+fn parse_check_gate_args(args: &[String]) -> Result<Option<CheckGateArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut train_raw: Option<&str> = None;
+    let mut require_reviewers: Vec<String> = Vec::new();
+    let mut pr_raw: Option<&str> = None;
+    let mut pr_gate_json_raw: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--train" => train_raw = Some(next_opt_value(args, &mut idx, "--train")?),
+            "--require-reviewer" => {
+                let raw = next_opt_value(args, &mut idx, "--require-reviewer")?.trim();
+                if raw.is_empty() {
+                    return Err(CmdError::usage(
+                        "check-gate: --require-reviewer must not be empty",
+                    ));
+                }
+                require_reviewers.push(raw.to_owned());
+            }
+            "--pr" => pr_raw = Some(next_opt_value(args, &mut idx, "--pr")?),
+            "--pr-gate-json" => {
+                pr_gate_json_raw = Some(next_opt_value(args, &mut idx, "--pr-gate-json")?);
+            }
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "check-gate: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("check-gate: --concert is required"));
+    };
+    let Some(train_str) = train_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("check-gate: --train is required"));
+    };
+
+    if pr_raw.is_some() && pr_gate_json_raw.is_some() {
+        return Err(CmdError::usage(
+            "check-gate: --pr and --pr-gate-json are mutually exclusive",
+        ));
+    }
+
+    let pr_source = if let Some(raw_num) = pr_raw {
+        PrGateSource::LivePr(parse_positive_pr_number(raw_num)?)
+    } else if let Some(raw_path) = pr_gate_json_raw {
+        if raw_path.trim().is_empty() {
+            return Err(CmdError::usage(
+                "check-gate: --pr-gate-json must not be empty",
+            ));
+        }
+        let path = PathBuf::from(raw_path);
+        if !path.is_file() || File::open(&path).is_err() {
+            return Err(CmdError::usage(format!(
+                "check-gate: --pr-gate-json file not readable: {raw_path}"
+            )));
+        }
+        PrGateSource::File(path)
+    } else {
+        PrGateSource::None
+    };
+
+    let concert_id = ConcertId::parse(cid_str)?;
+    let train_slug = TrainSlug::normalize(&concert_id, train_str)?;
+    Ok(Some(CheckGateArgs {
+        concert_id,
+        train_slug,
+        require_reviewers,
+        pr_source,
+        json_out,
+    }))
+}
+
+fn load_pr_gate_snapshot(
+    rt: &RuntimeEnv,
+    state: &ConcertState,
+    source: &PrGateSource,
+    cwd: &Path,
+) -> Result<Option<PrGateSnapshot>, CmdError> {
+    match source {
+        PrGateSource::None => Ok(None),
+        PrGateSource::File(path) => {
+            let raw = fs::read_to_string(path).map_err(|err| {
+                CmdError::usage(format!(
+                    "check-gate: failed reading --pr-gate-json '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            let snapshot = PrGateSnapshot::from_json_str(&raw).map_err(|err| {
+                CmdError::domain(format!(
+                    "check-gate: invalid --pr-gate-json '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some(snapshot))
+        }
+        PrGateSource::LivePr(pr_num) => {
+            let (owner, repo_name) = resolve_pr_repo_slug(rt, state, cwd)?;
+            let raw = fetch_pr_graphql_json(cwd, &owner, &repo_name, *pr_num)?;
+            let snapshot = PrGateSnapshot::from_json_str(&raw).map_err(|err| {
+                CmdError::domain(format!(
+                    "check-gate: invalid GitHub GraphQL response for PR #{pr_num}: {err}"
+                ))
+            })?;
+            Ok(Some(snapshot))
+        }
+    }
+}
+
+fn resolve_pr_repo_slug(
+    rt: &RuntimeEnv,
+    state: &ConcertState,
+    cwd: &Path,
+) -> Result<(String, String), CmdError> {
+    if let Some(repo) = &state.execution_repo
+        && let Some((owner, name)) = repo.as_str().split_once('/')
+    {
+        return Ok((owner.to_owned(), name.to_owned()));
+    }
+    if let Some(dag_json) = rt.git.ref_read_json(&state.concert_id.dag_ref())?
+        && let Ok(dag) = DagContainer::from_json_str(&dag_json)
+        && let Some(repo_str) =
+            dag.execution_repo
+                .as_deref()
+                .or(dag.dag.source.repository.as_deref())
+        && let Some((owner, name)) = repo_str.split_once('/')
+    {
+        return Ok((owner.to_owned(), name.to_owned()));
+    }
+
+    let out = Command::new("gh")
+        .current_dir(cwd)
+        .args([
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".nameWithOwner",
+        ])
+        .output()
+        .map_err(|err| map_gh_spawn_error(&err))?;
+    if !out.status.success() {
+        return Err(CmdError::domain(format!(
+            "check-gate: cannot determine repository for --pr (gh repo view failed: {})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let slug = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let Some((owner, name)) = slug.split_once('/') else {
+        return Err(CmdError::domain(format!(
+            "check-gate: unexpected repository slug from gh repo view: '{slug}'"
+        )));
+    };
+    Ok((owner.to_owned(), name.to_owned()))
+}
+
+fn fetch_pr_graphql_json(
+    cwd: &Path,
+    owner: &str,
+    repo_name: &str,
+    pr_num: u64,
+) -> Result<String, CmdError> {
+    let out = Command::new("gh")
+        .current_dir(cwd)
+        .args([
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={GH_PR_GATE_QUERY}"),
+            "-F",
+            &format!("owner={owner}"),
+            "-F",
+            &format!("name={repo_name}"),
+            "-F",
+            &format!("number={pr_num}"),
+        ])
+        .output()
+        .map_err(|err| map_gh_spawn_error(&err))?;
+    if !out.status.success() {
+        return Err(CmdError::domain(format!(
+            "check-gate: gh api graphql failed for {owner}/{repo_name}#{pr_num}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    String::from_utf8(out.stdout).map_err(|err| {
+        CmdError::domain(format!(
+            "check-gate: gh api graphql returned non-UTF-8 output: {err}"
+        ))
+    })
+}
+
+fn map_gh_spawn_error(err: &io::Error) -> CmdError {
+    if err.kind() == io::ErrorKind::NotFound {
+        CmdError::usage(
+            "check-gate: missing required dependency: gh (install GitHub CLI or pass --pr-gate-json <file>)",
+        )
+    } else {
+        CmdError::domain(format!("check-gate: failed to execute gh: {err}"))
+    }
+}
+
+fn run_check_gate(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<u8, CmdError> {
+    let Some(parsed) = parse_check_gate_args(args)? else {
+        write_out(stdout, USAGE_CHECK_GATE)?;
+        return Ok(0);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    rt.locks.check_available()?;
+
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+    let (_, state_json) = read_required_ref(
+        &rt.git,
+        &cid.state_ref(),
+        format!("concert '{cid}' not found"),
+    )?;
+    let state = ConcertState::from_json_str(&state_json)?;
+    let pr_snapshot = load_pr_gate_snapshot(&rt, &state, &parsed.pr_source, cwd)?;
+
+    let live_head_sha = match find_active_or_inflight_train(&state, slug) {
+        Some(train) => {
+            let spec = format!("refs/heads/{}^{{commit}}", train.branch);
+            match rt.git.ref_oid(&spec)? {
+                Some(raw) => Some(Oid::parse(&raw)?),
+                None => None,
+            }
+        }
+        None => None,
+    };
+
+    let report = evaluate_train_gate(
+        &state,
+        slug,
+        live_head_sha.as_ref(),
+        &parsed.require_reviewers,
+        pr_snapshot.as_ref(),
+    );
+
+    format_check_gate_output(stdout, &report, parsed.json_out)?;
+    Ok(if report.ok { 0 } else { EXIT_DOMAIN })
+}
+
+fn format_check_gate_output(
+    stdout: &mut dyn Write,
+    report: &TrainGateReport,
+    json_out: bool,
+) -> Result<(), CmdError> {
+    if json_out {
+        return write_json_line(stdout, &report.to_json());
+    }
+    let head_short = report
+        .head_sha
+        .as_ref()
+        .map_or_else(|| String::from("-"), Oid::short);
+    if report.ok {
+        write_out(
+            stdout,
+            &format!(
+                "Gate PASSED for train {} in concert {} (head {head_short})\n",
+                report.train, report.concert_id
+            ),
+        )
+    } else {
+        let mut msg = format!(
+            "Gate REFUSED for train {} in concert {} (head {head_short}):\n",
+            report.train, report.concert_id
+        );
+        for refusal in &report.refusals {
+            let _ = writeln!(msg, "  - [{}] {}", refusal.code, refusal.message);
         }
         write_out(stdout, &msg)
     }
