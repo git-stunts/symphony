@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, realpathSync, readdirSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { ensureDocker } from './vendor/docker-guard/src/index.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const containerGuard = '/opt/symphony-runtime/node_modules/@git-stunts/docker-guard/src/index.js';
+const { ensureDocker } = await import(existsSync(containerGuard) ? pathToFileURL(containerGuard).href : '@git-stunts/docker-guard');
 
 // Upstream's environment-only check also accepts GITHUB_ACTIONS on a host.
 // Supply verified container evidence instead; neither environment variable is a bypass.

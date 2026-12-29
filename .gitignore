@@ -23,3 +23,6 @@ Icon?
 .shellcheckrc.local
 .test-results/
 .parley/
+
+# npm
+node_modules/
