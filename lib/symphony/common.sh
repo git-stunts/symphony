@@ -3,11 +3,13 @@
 # Caller state: defines SYMPHONY_* constants and helper functions; does not modify shell options.
 
 readonly SYMPHONY_VERSION="0.2.0"
-if [[ $(git rev-parse --show-object-format 2>/dev/null || printf 'sha1') == "sha256" ]]; then
+symphony_object_format=$(git rev-parse --show-object-format 2>/dev/null || printf 'sha1')
+if [[ $symphony_object_format == "sha256" ]]; then
   readonly SYMPHONY_ZERO_OID="0000000000000000000000000000000000000000000000000000000000000000"
 else
   readonly SYMPHONY_ZERO_OID="0000000000000000000000000000000000000000"
 fi
+unset symphony_object_format
 
 die() {
   local msg=$1
