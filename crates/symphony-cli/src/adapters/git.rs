@@ -265,6 +265,18 @@ impl GitAdapter {
         Ok(canonical)
     }
 
+    /// Rebinds this adapter to the stable main repository root (the main worktree root,
+    /// or `--git-common-dir` for a bare repository) so subsequent Git commands never run
+    /// from a linked worktree that gets deleted mid-command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] if resolving the main repository root fails.
+    pub fn into_stable_root(mut self) -> Result<Self, GitError> {
+        self.repo_dir = self.repo_main_root()?;
+        Ok(self)
+    }
+
     /// Resolves the default base branch (`main` if present, otherwise current symbolic `HEAD`).
     ///
     /// # Errors

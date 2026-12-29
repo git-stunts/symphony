@@ -163,6 +163,27 @@ impl WorkerRuntime {
         locks.check_available()?;
         Ok(Self { clock, git, locks })
     }
+
+    /// Initializes the runtime bound to the stable main repository root (or common git dir
+    /// for a bare repo) and moves the process cwd there before taking `git-locks`.
+    ///
+    /// Commands that delete worktrees (`merge-to-train`, `reclaim`) use this so child `git`
+    /// and `git-locks` invocations never fail after removing the caller's worktree.
+    fn init_stable(cwd: &Path) -> Result<Self, CmdError> {
+        let clock = ClockAdapter::from_env()?;
+        let git = GitAdapter::discover(cwd, clock.clone())?.into_stable_root()?;
+        let stable_root = git.repo_dir().to_path_buf();
+        env::set_current_dir(&stable_root).map_err(|err| {
+            CmdError::domain(format!(
+                "cannot enter repository root {}: {err}",
+                stable_root.display()
+            ))
+        })?;
+        let lock_cfg = LockConfig::from_env()?;
+        let locks = LockAdapter::new(&stable_root, lock_cfg);
+        locks.check_available()?;
+        Ok(Self { clock, git, locks })
+    }
 }
 
 /// Dispatches `claim-next` and returns the CLI exit code (`0`, `1`, or `2`).
@@ -193,7 +214,7 @@ pub fn cmd_merge_to_train(args: &[String], stdout: &mut dyn Write, stderr: &mut 
             return Ok(());
         };
         let cwd = current_working_dir()?;
-        let rt = WorkerRuntime::init(&cwd)?;
+        let rt = WorkerRuntime::init_stable(&cwd)?;
         let verified = pre_boarding_verify(&rt, &opts, stdout)?;
         let req = LockRequest {
             note: format!("merge-to-train {} {}", opts.concert_id, opts.issue_raw),
@@ -255,7 +276,7 @@ pub fn cmd_reclaim(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
             return Ok(());
         };
         let cwd = current_working_dir()?;
-        let rt = WorkerRuntime::init(&cwd)?;
+        let rt = WorkerRuntime::init_stable(&cwd)?;
         let req = LockRequest {
             note: format!("reclaim {} {}", opts.concert_id, opts.issue_raw),
             keys: vec![
@@ -2232,8 +2253,7 @@ fn verify_two_parent_merge(
                 .is_ok()
         {
             let _ = Command::new("git")
-                .arg("-C")
-                .arg(train_wt)
+                .current_dir(train_wt)
                 .args(["read-tree", "--reset", "-u", "HEAD"])
                 .output();
         }

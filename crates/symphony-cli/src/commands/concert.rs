@@ -196,6 +196,29 @@ impl Runtime {
         let git = GitAdapter::discover(&cwd, clock.clone())?;
         Ok(Self { git, locks, clock })
     }
+
+    /// Opens the runtime bound to the stable main repository root (or common git dir for a bare
+    /// repo) and moves the process cwd there before taking `git-locks`.
+    ///
+    /// Used by `cleanup` because it removes concert worktrees that may contain the caller's cwd.
+    fn open_stable() -> Result<Self, CmdError> {
+        let cwd = env::current_dir().map_err(|err| {
+            CmdError::domain(format!("cannot determine working directory: {err}"))
+        })?;
+        let lock_cfg = LockConfig::from_env()?;
+        LockAdapter::new(&cwd, lock_cfg.clone()).check_available()?;
+        let clock = ClockAdapter::from_env()?;
+        let git = GitAdapter::discover(&cwd, clock.clone())?.into_stable_root()?;
+        let stable_root = git.repo_dir().to_path_buf();
+        env::set_current_dir(&stable_root).map_err(|err| {
+            CmdError::domain(format!(
+                "cannot enter repository root {}: {err}",
+                stable_root.display()
+            ))
+        })?;
+        let locks = LockAdapter::new(&stable_root, lock_cfg);
+        Ok(Self { git, locks, clock })
+    }
 }
 
 fn next_opt_value<'a>(opt: &str, args: &'a [String], idx: &mut usize) -> Result<&'a str, CmdError> {
@@ -2660,7 +2683,7 @@ fn cmd_cleanup<Out: Write>(raw_args: &[String], stdout: &mut Out) -> Result<(), 
         ParseOutcome::Args(a) => a,
     };
 
-    let rt = Runtime::open()?;
+    let rt = Runtime::open_stable()?;
     let lock_req = LockRequest {
         note: format!("cleanup concert {}", args.concert_id),
         keys: vec![
