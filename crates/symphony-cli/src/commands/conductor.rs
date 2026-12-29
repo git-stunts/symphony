@@ -31,8 +31,13 @@ use crate::adapters::{
 
 const MAX_EVIDENCE_BYTES: u64 = 16_384;
 
-const USAGE_FLIP_TRAIN: &str =
-    "usage: git symphony flip-train --concert <id> [--next <slug>] [--json]\n";
+const USAGE_FLIP_TRAIN: &str = "\
+usage: git symphony flip-train --concert <id> [--next <slug>] [--json]
+
+Refuses to depart when the active train has zero boarded issues, carries active
+ejection holds on boarded issues, or when in_flight_trains has reached
+train_limits.max_in_flight_trains (configured at `init --max-in-flight-trains`, default 1).
+";
 const USAGE_RECORD_REVIEW: &str = "usage: git symphony record-review --concert <id> --train <slug> --reviewer <name> --verdict <READY|CHANGES_REQUIRED|INVESTIGATION_REQUIRED|BLOCKED> --sha <commit> [--evidence <ref>] [--json]\n";
 const USAGE_MARK_LANDED: &str =
     "usage: git symphony mark-landed --concert <id> --train <slug> [--base-ref <ref>] [--json]\n";

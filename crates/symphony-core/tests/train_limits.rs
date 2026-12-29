@@ -96,6 +96,7 @@ fn train_limits_json_round_trip_defaults_and_rejects_zero() {
             max_issues: 5,
             max_files: Some(8),
             max_lines: None,
+            max_in_flight_trains: 1,
         }
     );
 

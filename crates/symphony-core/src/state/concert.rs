@@ -227,6 +227,8 @@ pub fn init_concert(
         input.admission,
     );
 
+    let train_limits = input.train_limits.validate()?;
+
     let mut seen_shas = BTreeSet::new();
     let mut merged_tasks = Vec::new();
     let mut train_list = Vec::new();
@@ -294,7 +296,7 @@ pub fn init_concert(
         train_issues,
         train_reviews: BTreeMap::new(),
         ejected_tasks: Vec::new(),
-        train_limits: Some(input.train_limits),
+        train_limits: Some(train_limits),
     };
 
     let discoveries = DiscoveriesContainer::new(input.concert_id);
