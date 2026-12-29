@@ -177,7 +177,7 @@ Every `git symphony` subcommand maps to one role and operates atomically under `
 | `status` | All | Inspect concert state, execution scope, active/in-flight/landed trains, claims, ejection holds, withheld ready tasks, discoveries, and admissible frontier. |
 | `frontier` | All | Compute the ranked admissible rolling frontier honoring transitive prerequisites, ejection holds, dispatch holds, and active resource reservations. |
 | `resume` | All | Reconcile missing train worktrees, audit orphaned and ejection-held claims, and display the admissible frontier. |
-| `claim-next` | Worker | Atomically claim the top admissible frontier task under `git-locks`, reserve its `.holds`/`.meters` in the qualified claim ref, and create or resume its task worktree. |
+| `claim-next` | Worker | Atomically claim the top admissible frontier task under `git-locks`, reserve its `.holds`/`.meters` in the qualified claim ref, and create or resume its task worktree. Pass `--issue <owner/repo#N\|N>` to claim exactly that task if every admission rule allows it. |
 | `merge-to-train` | Worker | Refuse held or prerequisite-invalidated claims without losing work; otherwise merge `--no-ff` onto the active train, release reservations, and re-evaluate the frontier dynamically. |
 | `park` / `unpark` | Worker / Dispatcher | Park a blocked task while keeping its branch, releasing its claim/resources, and filing a discovery ticket; unpark once resolved. |
 | `reclaim` | Recovery | Release an orphaned claim and its resource reservations while preserving its task branch (alias: `unclaim`). |
@@ -196,12 +196,27 @@ Pass `--help` to any subcommand to inspect its exact flags and defaults.
 
 You can run `merge-to-train`, `reclaim`, and `cleanup` from any directory of the repository, including the worktree that the command removes. After the command succeeds, change your shell to a directory that still exists before you run another command.
 
+### Claim a specific task
+
+A coordinator can assign one frontier task with `claim-next --issue`, as shown in the illustrative command in Listing 7. The option selects a task; it does not bypass any rule.
+
+```bash
+CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"
+ISSUE_ID="${ISSUE_ID:?set ISSUE_ID to owner/repo#N}"
+
+git symphony claim-next --concert "$CONCERT_ID" --issue "$ISSUE_ID" --holder worker-1 --json
+```
+
+_Listing 7. Illustrative claim of a named task. The success JSON is the same as for `claim-next` without `--issue`._
+
+If the task is not admissible, the command changes no ref, prints every violated rule on stderr, and exits `1`. With `--json` it also prints `{"event": "claim-refused", "issue": ..., "rule": ..., "violations": [{"rule": ..., "detail": ...}]}` on stdout. The values of `rule` are `unknown-issue`, `already-claimed`, `ejection-hold`, `already-boarded`, `parked`, `done`, `opaque`, `untrusted`, `execution-scope`, `prerequisites`, `dispatch-hold`, `holds-conflict`, `meter-capacity`, `claim-contention` (retry), and `not-on-frontier`. An ambiguous bare number exits `2`.
+
 ### Teardown with `cleanup`
 
 > [!WARNING]
 > `git symphony cleanup` permanently deletes the concert's managed worktrees, concert-owned `train/<id>/*` and `symphony/<id>/*` branches, and `refs/symphony/concerts/<id>/*` refs. It refuses with exit `1` while any claim remains active. Inspect `git symphony status --concert "$CONCERT_ID" --json` first to confirm all trains are landed and zero claims or uncommitted edits remain, and back up any branch you still need before running cleanup.
 
-Run the illustrative teardown and verification commands in Listing 7 only after every train has landed on `main`.
+Run the illustrative teardown and verification commands in Listing 8 only after every train has landed on `main`.
 
 ```bash
 CONCERT_ID="${CONCERT_ID:?set CONCERT_ID first}"
@@ -210,7 +225,7 @@ git symphony status --concert "$CONCERT_ID" --json
 git symphony cleanup --concert "$CONCERT_ID"
 ```
 
-_Listing 7. Illustrative pre-check and teardown for a finished concert. Confirming zero active claims and zero in-flight trains prevents losing unlanded work._
+_Listing 8. Illustrative pre-check and teardown for a finished concert. Confirming zero active claims and zero in-flight trains prevents losing unlanded work._
 
 After cleanup finishes, `git worktree list` and `git for-each-ref "refs/symphony/concerts/${CONCERT_ID}"` return no entries for that concert.
 
@@ -230,7 +245,7 @@ Check exit status before parsing stdout in automated worker loops.
 
 ## Testing
 
-All lint and test suites run inside a hermetic, copy-in, offline Docker container (`--network=none`, read-only rootfs, zero host bind mounts, zero git remotes) enforced by [`@git-stunts/docker-guard`](https://github.com/git-stunts/docker-guard). Run the runnable Make targets in Listing 8 from the repository root with Docker running.
+All lint and test suites run inside a hermetic, copy-in, offline Docker container (`--network=none`, read-only rootfs, zero host bind mounts, zero git remotes) enforced by [`@git-stunts/docker-guard`](https://github.com/git-stunts/docker-guard). Run the runnable Make targets in Listing 9 from the repository root with Docker running.
 
 ```bash
 make lint
@@ -238,7 +253,7 @@ make test
 make test-repeat
 ```
 
-_Listing 8. Runnable Docker-guarded verification targets. `make lint` runs `bash -n` and `shellcheck --severity=style --check-sourced`; `make test` runs boundary, core, and multi-concert CAS suites; `make test-repeat` executes three consecutive determinism passes._
+_Listing 9. Runnable Docker-guarded verification targets. `make lint` runs `bash -n` and `shellcheck --severity=style --check-sourced`; `make test` runs the boundary, core, multi-concert CAS, admission, and claim-selector suites; `make test-repeat` executes three consecutive determinism passes._
 
 Running `make test-container` directly on the host fails closed with `HOST EXECUTION PROHIBITED` (exit `2`), confirming the container guard stays active.
 

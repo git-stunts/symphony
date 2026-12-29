@@ -2,15 +2,22 @@
 # Worker commands: claim-next, merge-to-train, park, unpark, reclaim.
 
 cmd_claim_next() {
-  local concert_id="" holder="" remote="" json_out=0
+  local concert_id="" issue_raw="" holder="" remote="" json_out=0
   while (($#)); do
     case "$1" in
       --concert) require_value "$1" "$#"; concert_id=$2; shift 2 ;;
+      --issue)
+        # Validated here so an empty value is a usage error, never a fallback to the top-ranked task.
+        require_value "$1" "$#"
+        issue_raw=$2
+        extract_issue_num "$issue_raw" >/dev/null
+        shift 2
+        ;;
       --holder) require_value "$1" "$#"; holder=$2; shift 2 ;;
       --remote) require_value "$1" "$#"; remote=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       --help | -h)
-        printf 'usage: git symphony claim-next --concert <id> [--holder <id>] [--remote <name>] [--json]\n'
+        printf 'usage: git symphony claim-next --concert <id> [--issue <owner/repo#N|N>] [--holder <id>] [--remote <name>] [--json]\n'
         return 0
         ;;
       *) die_usage "claim-next: unknown option: $1" ;;
@@ -24,11 +31,27 @@ cmd_claim_next() {
     .git/ \
     "symphony/claims/" \
     "symphony/concerts/${concert_id}/state" \
-    -- claim-next "$concert_id" "$holder" "$remote" "$json_out"
+    -- claim-next "$concert_id" "$holder" "$remote" "$json_out" "$issue_raw"
+}
+
+# Refuses `claim-next --issue` with exit 1: every violated rule on stderr, plus one JSON
+# object on stdout under --json so a coordinator can branch on .rule.
+refuse_named_claim() {
+  local concert_id=$1 issue=$2 violations_json=$3 json_out=$4
+  local summary
+  summary=$(jq -r 'map("\(.rule) (\(.detail))") | join("; ")' <<<"$violations_json")
+  if ((json_out)); then
+    jq -n \
+      --arg cid "$concert_id" \
+      --arg issue "$issue" \
+      --argjson violations "$violations_json" \
+      '{event: "claim-refused", concert_id: $cid, issue: $issue, rule: $violations[0].rule, violations: $violations}'
+  fi
+  die "claim-next refused for ${issue} in concert '${concert_id}': ${summary}" 1
 }
 
 locked_claim_next() {
-  local concert_id=$1 holder=$2 remote_arg=$3 json_out=$4
+  local concert_id=$1 holder=$2 remote_arg=$3 json_out=$4 issue_raw=$5
 
   local state_ref dag_ref state_oid
   state_ref=$(concert_state_ref "$concert_id")
@@ -70,7 +93,7 @@ locked_claim_next() {
     max_attempts=10
   fi
 
-  local attempt=0 claimed_json=""
+  local attempt=0 claimed_json="" named_issue=""
   for ((attempt = 0; attempt < max_attempts; attempt++)); do
     local rem_adm_oid="$SYMPHONY_ZERO_OID"
     if [[ -n $remote ]]; then
@@ -85,6 +108,21 @@ locked_claim_next() {
     details_json=$(compute_frontier_details_json "$dag_container" "$state_json" "$all_claims" "$other_merged")
     frontier_json=$(jq -c '.eligible' <<<"$details_json")
     withheld_json=$(jq -c '.withheld' <<<"$details_json")
+
+    # With --issue, the named task is the only candidate, and only if it is eligible.
+    if [[ -n $issue_raw ]]; then
+      named_issue=$(resolve_issue_selector_or_die "$dag_container" "$state_json" "$all_claims" "$issue_raw")
+      local named_key
+      named_key=$(normalize_issue_key "$named_issue")
+      frontier_json=$(jq -c --arg key "$named_key" '
+        map(select((.id | split("#")) as $p | "\($p[0] | ascii_downcase)#\($p[1] | tonumber? // $p[1])" == $key))
+      ' <<<"$frontier_json")
+      if [[ $frontier_json == "[]" ]]; then
+        local violations_json
+        violations_json=$(explain_inadmissible_json "$dag_container" "$state_json" "$all_claims" "$other_merged" "$details_json" "$named_issue")
+        refuse_named_claim "$concert_id" "$named_issue" "$violations_json" "$json_out"
+      fi
+    fi
 
     local count
     count=$(jq 'length' <<<"$frontier_json")
@@ -210,6 +248,11 @@ locked_claim_next() {
   done
 
   if [[ -z $claimed_json ]]; then
+    if [[ -n $named_issue ]]; then
+      refuse_named_claim "$concert_id" "$named_issue" \
+        '[{"rule": "claim-contention", "detail": "another worker or clone changed the claim or admission refs concurrently; retry"}]' \
+        "$json_out"
+    fi
     die "all frontier candidates were claimed concurrently for concert '${concert_id}'" 1
   fi
 

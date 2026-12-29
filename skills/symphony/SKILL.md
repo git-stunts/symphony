@@ -105,6 +105,8 @@ git symphony claim-next --concert "$CONCERT_ID" --holder "$WORKER_ID" --json
 
 _Listing 5. Illustrative worker task claim. `claim-next` returns the task's `branch` and isolated `worktree` path._
 
+   When a coordinator assigned you a specific task, add `--issue "$ISSUE_ID"` (`owner/repo#N`). The command then claims exactly that task, or exits `1` with the violated rule on stderr and, with `--json`, in `.rule` on stdout (for example `prerequisites`, `already-claimed`, `holds-conflict`, or `parked`). Report a refusal to the coordinator; do not claim a different task instead. Retry only when `.rule` is `claim-contention`.
+
 2. Implement RED to GREEN strictly inside the returned `worktree` on `branch`: write a failing test observing the contract, implement the fix or feature, run focused checks until green, and commit verified changes cleanly on `branch`.
 
 3. Board the verified branch onto the active train with the illustrative command in Listing 6. On merge conflict (exit `1`), `merge-to-train` aborts cleanly leaving the train worktree untouched; merge `active_train.branch` into `$TASK_BRANCH`, resolve conflicts, re-verify tests, and retry `merge-to-train`. On success, read `newly_unlocked` and `train_ready_to_depart`, notify the Train Conductor when `train_ready_to_depart` is `true`, and loop to Step 1.

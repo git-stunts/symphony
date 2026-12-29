@@ -613,6 +613,82 @@ compute_frontier_json() {
   compute_frontier_details_json "$dag_container" "$state_json" "$all_claims_json" "$other_merged_json" | jq '.eligible'
 }
 
+# Names every rule that keeps an issue off the eligible frontier, as [{rule, detail}] with the
+# most specific rule first. <details> is the compute_frontier_details_json result for the same
+# inputs: it stays the only authority on eligibility, and this function only explains it.
+explain_inadmissible_json() {
+  local dag_container=$1
+  local state_json=$2
+  local all_claims_json=$3
+  local other_merged_json=$4
+  local details_json=$5
+  local canonical_issue=$6
+
+  jq -n \
+    --argjson dag_doc "$dag_container" \
+    --argjson state "$state_json" \
+    --argjson claims "$all_claims_json" \
+    --argjson other_merged "$other_merged_json" \
+    --argjson details "$details_json" \
+    --arg target "$canonical_issue" \
+    '
+    def norm_id($id):
+      ($id | tostring) as $s
+      | if ($s | contains("#")) then
+          ($s | split("#")) as $p
+          | "\($p[0] | ascii_downcase)#\(($p[1] | tonumber? // $p[1]))"
+        else
+          ($s | ascii_downcase)
+        end;
+    def withheld_rule($reason):
+      if ($reason | startswith("dispatch hold: ejection_hold:")) then "ejection-hold"
+      elif ($reason | startswith("dispatch hold: ")) then "dispatch-hold"
+      elif ($reason | startswith("holds conflict: ")) then "holds-conflict"
+      else "meter-capacity"
+      end;
+    (norm_id($target)) as $nid
+    | ($dag_doc.dag) as $dag
+    | ([($dag.nodes // [])[] | select(norm_id(.id) == $nid)] | .[0]) as $node
+    | (($state.execution_repo // $dag_doc.execution_repo // $dag.source.repository // "")) as $exec_repo
+    | ($nid | split("#")[0]) as $repo
+    | ($details.effective_satisfied // []) as $satisfied
+    | ([(($dag.edges.declared // $dag.edges.reduced // []) + ($dag.edges.reduced // []))[]
+        | select(norm_id(.to) == $nid) | .from
+        | select(norm_id(.) as $p | ($satisfied | index($p)) == null)] | unique) as $unsatisfied
+    | ([($details.withheld // [])[] | select(norm_id(.id) == $nid) | .reasons[]]) as $withheld
+    | [
+        (if $node == null then {rule: "unknown-issue", detail: "\($target) is not in the concert DAG"} else empty end),
+        ($claims[] | select(norm_id(.issue // "") == $nid)
+          | {rule: "already-claimed", detail: "claimed by \(.holder // "unknown") in concert \(.concert_id // "unknown")"}),
+        (($state.ejection_holds // {}) | to_entries[] | select(norm_id(.key) == $nid)
+          | {rule: "ejection-hold", detail: "\(.key) is held: \(.value.reason // "prerequisite ejected")"}),
+        (if (($state.merged_tasks // []) | any(norm_id(.) == $nid)) then
+           {rule: "already-boarded", detail: "\($target) is already boarded in this concert"}
+         elif ($other_merged | any(norm_id(.) == $nid)) then
+           {rule: "already-boarded", detail: "\($target) is already boarded in another concert"}
+         else empty end),
+        (($state.parked_tasks // {}) | to_entries[] | select(norm_id(.key) == $nid)
+          | {rule: "parked", detail: "parked by ticket \(.value.ticket_id // "unknown"): \(.value.reason // "no reason recorded")"}),
+        (if $node == null then empty
+         else
+           (if ($node.state // "") == "done" then {rule: "done", detail: "\($target) is done in the DAG"} else empty end),
+           (if ($node.opaque // false) then {rule: "opaque", detail: "\($target) is an opaque node"} else empty end),
+           (if ($node.untrusted // false) then {rule: "untrusted", detail: "\($target) is an untrusted node"} else empty end),
+           (if $exec_repo != "" and ($nid | contains("#")) and $repo != ($exec_repo | ascii_downcase) then
+              {rule: "execution-scope", detail: "the concert executes only \($exec_repo)"}
+            else empty end)
+         end),
+        (if ($unsatisfied | length) > 0 then
+           {rule: "prerequisites", detail: "unsatisfied or held prerequisite(s): \($unsatisfied | join(", "))"}
+         else empty end),
+        ($withheld[] | {rule: withheld_rule(.), detail: .} | select(.rule != "ejection-hold"))
+      ]
+    | if length == 0 then
+        [{rule: "not-on-frontier", detail: "\($target) is not on the admissible frontier"}]
+      else . end
+    '
+}
+
 # Checks whether all direct (and therefore transitive) prerequisites of an issue
 # are satisfied and free of ejection holds.
 check_prereqs_satisfied_json() {
