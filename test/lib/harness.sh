@@ -5,8 +5,28 @@ SYMPHONY_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 # shellcheck source=../scripts/require-docker.sh
 source "${SYMPHONY_REPO_ROOT}/scripts/require-docker.sh"
 
-SYMPHONY_BIN="${SYMPHONY_REPO_ROOT}/bin/git-symphony"
-export SYMPHONY_BIN
+SYMPHONY_TARGET_DIR="${CARGO_TARGET_DIR:-${SYMPHONY_REPO_ROOT}/target}"
+if [[ $SYMPHONY_TARGET_DIR != /* ]]; then
+  if [[ -d $SYMPHONY_TARGET_DIR ]]; then
+    SYMPHONY_TARGET_DIR=$(cd -- "$SYMPHONY_TARGET_DIR" && pwd -P)
+  else
+    SYMPHONY_TARGET_DIR="${PWD%/}/${SYMPHONY_TARGET_DIR#./}"
+  fi
+fi
+SYMPHONY_BIN_DIR="${SYMPHONY_TARGET_DIR}/debug"
+if [[ ! -x "${SYMPHONY_BIN_DIR}/git-symphony" && -x "${SYMPHONY_TARGET_DIR}/release/git-symphony" ]]; then
+  SYMPHONY_BIN_DIR="${SYMPHONY_TARGET_DIR}/release"
+fi
+SYMPHONY_BIN="${SYMPHONY_BIN_DIR}/git-symphony"
+if [[ ! -x $SYMPHONY_BIN ]]; then
+  printf 'harness: missing compiled Rust binary at %s (run cargo build --offline --locked --bin git-symphony)\n' "$SYMPHONY_BIN" >&2
+  exit 2
+fi
+if [[ ! -e "${SYMPHONY_BIN_DIR}/symphony" ]]; then
+  ln -sf git-symphony "${SYMPHONY_BIN_DIR}/symphony"
+fi
+PATH="${SYMPHONY_BIN_DIR}:${PATH}"
+export PATH SYMPHONY_BIN
 export SYMPHONY_NOW="2026-12-28T00:00:00Z"
 export SYMPHONY_LOCK_TTL="30"
 export SYMPHONY_LOCK_WAIT="10"

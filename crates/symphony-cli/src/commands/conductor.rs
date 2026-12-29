@@ -1,0 +1,1539 @@
+//! Conductor and dispatcher CLI subcommands:
+//! `flip-train`, `mark-landed`, `eject`, `reconcile`, `discoveries`,
+//! `discovery-add`, and `discovery-resolve` (`discovery-ack`).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+
+use symphony_core::error::{CoreError, DomainError, UsageError};
+use symphony_core::json::{JsonObject, JsonValue, parse_json};
+use symphony_core::metadata::PROGRAM_NAME;
+use symphony_core::model::{
+    ClaimPayload, ConcertId, ConcertState, DagContainer, DiscoveriesContainer, DiscoveryKind,
+    IssueId, IssueSelector, Oid, TrainInfo, TrainSlug, normalize_issue_key,
+};
+use symphony_core::state::{
+    DiscoveryAddInput, DiscoveryFilter, DiscoveryResolveInput, EjectInput, FlipTrainInput,
+    MarkLandedInput, ReconcileInput, apply_discovery_add, apply_discovery_resolve, apply_eject,
+    apply_flip_train, apply_mark_landed, apply_reconcile, filter_discoveries,
+    resolve_issue_selector, validate_eject_boarding,
+};
+
+use crate::adapters::{
+    ClockAdapter, ClockError, EXIT_DOMAIN, EXIT_USAGE_OR_ENV, GitAdapter, GitError, LockAdapter,
+    LockConfig, LockError, LockRequest, WorktreeAddSpec, WorktreeRemoveMode,
+};
+
+const MAX_EVIDENCE_BYTES: u64 = 16_384;
+
+const USAGE_FLIP_TRAIN: &str =
+    "usage: git symphony flip-train --concert <id> [--next <slug>] [--json]\n";
+const USAGE_MARK_LANDED: &str =
+    "usage: git symphony mark-landed --concert <id> --train <slug> [--json]\n";
+const USAGE_EJECT: &str = "usage: git symphony eject --concert <id> --train <slug> --issue <owner/repo#N|N> --merge-sha <sha> --reason <text> [--json]\n";
+const USAGE_RECONCILE: &str = "usage: git symphony reconcile --concert <id> --issue <owner/repo#N|N> [--reason <text>] [--json]\n";
+const USAGE_DISCOVERIES: &str =
+    "usage: git symphony discoveries --concert <id> [--status all|open|resolved] [--json]\n";
+const USAGE_DISCOVERY_ADD: &str = "usage: git symphony discovery-add --concert <id> --kind <failed|missing-edge|new-task|blocked> --reason <text> [--issue <owner/repo#N|N>] [--evidence <file>] [--json]\n";
+const USAGE_DISCOVERY_RESOLVE: &str = "usage: git symphony discovery-resolve --concert <id> --id <ticket_id> --resolution <text> [--json]\n";
+
+/// Dispatches conductor and dispatcher subcommands, returning `Some(exit_code)` when handled
+/// or `None` if `cmd` is not a conductor/dispatcher command.
+pub fn dispatch(
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Option<u8> {
+    let result = match cmd {
+        "flip-train" => run_flip_train(args, cwd, stdout),
+        "mark-landed" => run_mark_landed(args, cwd, stdout),
+        "eject" => run_eject(args, cwd, stdout),
+        "reconcile" => run_reconcile(args, cwd, stdout),
+        "discoveries" => run_discoveries(args, cwd, stdout),
+        "discovery-add" => run_discovery_add(args, cwd, stdout),
+        "discovery-resolve" | "discovery-ack" => run_discovery_resolve(args, cwd, stdout),
+        _ => return None,
+    };
+
+    match result {
+        Ok(()) => Some(0),
+        Err(err) => {
+            let _ = writeln!(stderr, "{PROGRAM_NAME}: {}", err.message);
+            Some(err.exit_code)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CmdError {
+    exit_code: u8,
+    message: String,
+}
+
+impl CmdError {
+    fn domain(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_DOMAIN,
+            message: msg.into(),
+        }
+    }
+
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_USAGE_OR_ENV,
+            message: msg.into(),
+        }
+    }
+}
+
+impl From<UsageError> for CmdError {
+    fn from(err: UsageError) -> Self {
+        Self::usage(err.to_string())
+    }
+}
+
+impl From<DomainError> for CmdError {
+    fn from(err: DomainError) -> Self {
+        Self::domain(err.to_string())
+    }
+}
+
+impl From<CoreError> for CmdError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::Domain(d) => Self::from(d),
+            CoreError::Usage(u) => Self::from(u),
+        }
+    }
+}
+
+impl From<ClockError> for CmdError {
+    fn from(err: ClockError) -> Self {
+        Self {
+            exit_code: err.exit_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<GitError> for CmdError {
+    fn from(err: GitError) -> Self {
+        Self {
+            exit_code: err.exit_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<LockError> for CmdError {
+    fn from(err: LockError) -> Self {
+        Self {
+            exit_code: err.exit_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+struct RuntimeEnv {
+    clock: ClockAdapter,
+    git: GitAdapter,
+    locks: LockAdapter,
+}
+
+impl RuntimeEnv {
+    fn discover(cwd: &Path) -> Result<Self, CmdError> {
+        let clock = ClockAdapter::from_env()?;
+        let git = GitAdapter::discover(cwd, clock.clone())?;
+        let lock_cfg = LockConfig::from_env()?;
+        let locks = LockAdapter::new(git.repo_dir(), lock_cfg);
+        Ok(Self { clock, git, locks })
+    }
+}
+
+fn next_opt_value<'a>(args: &'a [String], idx: &mut usize, opt: &str) -> Result<&'a str, CmdError> {
+    let next_idx = idx.saturating_add(1);
+    let Some(val) = args.get(next_idx) else {
+        return Err(CmdError::usage(format!("option {opt} requires a value")));
+    };
+    *idx = next_idx.saturating_add(1);
+    Ok(val.as_str())
+}
+
+fn write_out(stdout: &mut dyn Write, text: &str) -> Result<(), CmdError> {
+    stdout
+        .write_all(text.as_bytes())
+        .map_err(|err| CmdError::domain(format!("failed writing stdout: {err}")))
+}
+
+fn write_json_line(stdout: &mut dyn Write, value: &JsonValue) -> Result<(), CmdError> {
+    let mut text = value.to_pretty_string();
+    text.push('\n');
+    write_out(stdout, &text)
+}
+
+fn read_required_ref(
+    git: &GitAdapter,
+    reference: &str,
+    not_found_msg: String,
+) -> Result<(Option<String>, String), CmdError> {
+    let oid = git.ref_oid(reference)?;
+    let Some(payload) = git.ref_read_json(reference)? else {
+        return Err(CmdError::domain(not_found_msg));
+    };
+    Ok((oid, payload))
+}
+
+fn list_all_claims(
+    git: &GitAdapter,
+    remote_filter: Option<&str>,
+) -> Result<Vec<ClaimPayload>, CmdError> {
+    let mut owned_prefixes = vec![String::from("refs/symphony/claims/")];
+    if let Some(remote) = remote_filter.filter(|r| !r.is_empty()) {
+        owned_prefixes.push(format!("refs/symphony/remote/{remote}/claims/"));
+    }
+    let prefix_refs: Vec<&str> = owned_prefixes.iter().map(String::as_str).collect();
+    let entries = git.list_ref_json_entries(&prefix_refs)?;
+
+    let mut deduped: BTreeMap<String, ClaimPayload> = BTreeMap::new();
+    for entry in entries {
+        let Ok(mut claim) = ClaimPayload::from_json_str(&entry.payload_json) else {
+            continue;
+        };
+        claim.claim_ref = Some(entry.reference);
+        let key = claim.dedup_key();
+        deduped.entry(key).or_insert(claim);
+    }
+    Ok(deduped.into_values().collect())
+}
+
+fn list_other_concerts_merged(
+    git: &GitAdapter,
+    self_concert: &ConcertId,
+) -> Result<Vec<String>, CmdError> {
+    let self_state_ref = self_concert.state_ref();
+    let entries = git.list_ref_json_entries(&["refs/symphony/concerts/"])?;
+    let mut merged_set = std::collections::BTreeSet::new();
+    for entry in entries {
+        if entry.reference == self_state_ref || !entry.reference.ends_with("/state") {
+            continue;
+        }
+        let Ok(val) = parse_json(&entry.payload_json) else {
+            continue;
+        };
+        if let Some(arr) = val.get("merged_tasks").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str() {
+                    merged_set.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    Ok(merged_set.into_iter().collect())
+}
+
+fn with_locked<T>(
+    locks: &LockAdapter,
+    note: String,
+    keys: Vec<String>,
+    action: impl FnOnce() -> Result<T, CmdError>,
+) -> Result<T, CmdError> {
+    let req = LockRequest { note, keys };
+    locks.with_lock(&req, |_guard| action())?
+}
+
+// ---------------------------------------------------------------------------
+// flip-train
+// ---------------------------------------------------------------------------
+
+struct FlipTrainArgs {
+    concert_id: ConcertId,
+    next_slug: Option<TrainSlug>,
+    json_out: bool,
+}
+
+fn parse_flip_train_args(args: &[String]) -> Result<Option<FlipTrainArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut next_raw: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--next" => next_raw = Some(next_opt_value(args, &mut idx, "--next")?),
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "flip-train: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("flip-train: --concert is required"));
+    };
+    let concert_id = ConcertId::parse(cid_str)?;
+    let next_slug = match next_raw.filter(|s| !s.is_empty()) {
+        Some(raw) => Some(TrainSlug::parse(raw)?),
+        None => None,
+    };
+    Ok(Some(FlipTrainArgs {
+        concert_id,
+        next_slug,
+        json_out,
+    }))
+}
+
+fn run_flip_train(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_flip_train_args(args)? else {
+        return write_out(stdout, USAGE_FLIP_TRAIN);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+
+    let transition = with_locked(
+        &rt.locks,
+        format!("flip-train concert {cid}"),
+        vec![
+            String::from(".git/"),
+            format!("symphony/concerts/{cid}/state"),
+        ],
+        || execute_flip_train(&rt, &parsed),
+    )?;
+
+    if parsed.json_out {
+        let mut in_flight = JsonObject::new();
+        in_flight.insert(
+            String::from("slug"),
+            JsonValue::from(transition.previous_train.slug.as_str()),
+        );
+        in_flight.insert(
+            String::from("branch"),
+            JsonValue::from(transition.previous_train.branch.as_str()),
+        );
+
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("flip-train"));
+        obj.insert(String::from("concert_id"), JsonValue::from(cid.as_str()));
+        obj.insert(
+            String::from("epoch"),
+            JsonValue::from(transition.state.epoch),
+        );
+        obj.insert(String::from("in_flight"), JsonValue::Object(in_flight));
+        obj.insert(
+            String::from("active_train"),
+            transition.new_active_train.to_json(),
+        );
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        let msg = format!(
+            "Flipped concert {cid} train: {} -> {} (epoch {})\n  in_flight:    {}\n  active_train: {} ({})\n",
+            transition.previous_train.branch,
+            transition.new_active_train.branch,
+            transition.state.epoch,
+            transition.previous_train.branch,
+            transition.new_active_train.branch,
+            transition.new_active_train.worktree,
+        );
+        write_out(stdout, &msg)
+    }
+}
+
+fn execute_flip_train(
+    rt: &RuntimeEnv,
+    parsed: &FlipTrainArgs,
+) -> Result<symphony_core::state::FlipTrainTransition, CmdError> {
+    let cid = &parsed.concert_id;
+    let state_ref = cid.state_ref();
+    let (state_oid, state_json) =
+        read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+    let state = ConcertState::from_json_str(&state_json)?;
+
+    let transition = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: parsed.next_slug.clone(),
+            now: rt.clock.now_iso(),
+        },
+    )?;
+
+    let next_branch = &transition.new_active_train.branch;
+    if rt.git.branch_exists(next_branch)? {
+        return Err(CmdError::domain(format!(
+            "flip-train: branch already exists: {next_branch}"
+        )));
+    }
+
+    let next_wt = Path::new(&transition.new_active_train.worktree);
+    if let Some(parent) = next_wt.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            CmdError::domain(format!(
+                "flip-train: failed to create worktree directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    rt.git.worktree_add(
+        next_wt,
+        &WorktreeAddSpec::NewBranch {
+            branch: next_branch.clone(),
+            start_point: transition.previous_train.branch.clone(),
+        },
+    )?;
+
+    let commit_msg = format!(
+        "symphony({cid}): flip train {} -> {} epoch={}",
+        transition.previous_train.slug, transition.new_active_train.slug, transition.state.epoch
+    );
+    if let Err(err) = rt.git.ref_write_json_cas(
+        &state_ref,
+        &transition.state.to_json_pretty(),
+        state_oid.as_deref(),
+        &commit_msg,
+    ) {
+        let _ = rt.git.worktree_remove(next_wt, WorktreeRemoveMode::Force);
+        let _ = rt.git.worktree_prune();
+        let _ = rt.git.delete_branch_force(next_branch);
+        return Err(err.into());
+    }
+
+    Ok(transition)
+}
+
+// ---------------------------------------------------------------------------
+// mark-landed
+// ---------------------------------------------------------------------------
+
+struct MarkLandedArgs {
+    concert_id: ConcertId,
+    train_slug: TrainSlug,
+    json_out: bool,
+}
+
+fn parse_mark_landed_args(args: &[String]) -> Result<Option<MarkLandedArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut train_raw: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--train" => train_raw = Some(next_opt_value(args, &mut idx, "--train")?),
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "mark-landed: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("mark-landed: --concert is required"));
+    };
+    let Some(train_str) = train_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("mark-landed: --train is required"));
+    };
+    let concert_id = ConcertId::parse(cid_str)?;
+    let train_slug = TrainSlug::normalize(&concert_id, train_str)?;
+    Ok(Some(MarkLandedArgs {
+        concert_id,
+        train_slug,
+        json_out,
+    }))
+}
+
+fn run_mark_landed(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_mark_landed_args(args)? else {
+        return write_out(stdout, USAGE_MARK_LANDED);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+
+    let (now, new_epoch) = with_locked(
+        &rt.locks,
+        format!("mark-landed {cid}/{slug}"),
+        vec![format!("symphony/concerts/{cid}/state")],
+        || {
+            let state_ref = cid.state_ref();
+            let (state_oid, state_json) =
+                read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+            let state = ConcertState::from_json_str(&state_json)?;
+            let now = rt.clock.now_iso();
+            let transition = apply_mark_landed(
+                &state,
+                &MarkLandedInput {
+                    train_slug: slug.clone(),
+                    now: now.clone(),
+                },
+            )
+            .map_err(|err| match err {
+                DomainError::TrainNotFound { concert_id, slug } => CmdError::domain(format!(
+                    "mark-landed: train '{slug}' not found in concert '{concert_id}'"
+                )),
+                other => CmdError::from(other),
+            })?;
+            let commit_msg = format!(
+                "symphony({cid}): mark-landed train {slug} epoch={}",
+                transition.state.epoch
+            );
+            rt.git.ref_write_json_cas(
+                &state_ref,
+                &transition.state.to_json_pretty(),
+                state_oid.as_deref(),
+                &commit_msg,
+            )?;
+            Ok((now, transition.state.epoch))
+        },
+    )?;
+
+    if parsed.json_out {
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("mark-landed"));
+        obj.insert(String::from("concert_id"), JsonValue::from(cid.as_str()));
+        obj.insert(String::from("train"), JsonValue::from(slug.as_str()));
+        obj.insert(String::from("landed_at"), JsonValue::from(now));
+        obj.insert(String::from("epoch"), JsonValue::from(new_epoch));
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        write_out(
+            stdout,
+            &format!("Marked train {slug} landed in concert {cid} (epoch {new_epoch})\n"),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eject
+// ---------------------------------------------------------------------------
+
+struct EjectArgs {
+    concert_id: ConcertId,
+    train_slug: TrainSlug,
+    issue_raw: String,
+    issue_selector: IssueSelector,
+    merge_sha: String,
+    reason: String,
+    json_out: bool,
+}
+
+fn parse_eject_args(args: &[String]) -> Result<Option<EjectArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut train_raw: Option<&str> = None;
+    let mut issue_raw: Option<&str> = None;
+    let mut merge_sha: Option<&str> = None;
+    let mut reason: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--train" => train_raw = Some(next_opt_value(args, &mut idx, "--train")?),
+            "--issue" => issue_raw = Some(next_opt_value(args, &mut idx, "--issue")?),
+            "--merge-sha" => merge_sha = Some(next_opt_value(args, &mut idx, "--merge-sha")?),
+            "--reason" => reason = Some(next_opt_value(args, &mut idx, "--reason")?),
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => return Err(CmdError::usage(format!("eject: unknown option: {other}"))),
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("eject: --concert is required"));
+    };
+    let Some(train_str) = train_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("eject: --train is required"));
+    };
+    let Some(issue_str) = issue_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("eject: --issue is required"));
+    };
+    let Some(merge_str) = merge_sha.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("eject: --merge-sha is required"));
+    };
+    let Some(reason_str) = reason.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("eject: --reason is required"));
+    };
+
+    let concert_id = ConcertId::parse(cid_str)?;
+    let issue_selector = IssueSelector::parse(issue_str)?;
+    let train_slug = TrainSlug::normalize(&concert_id, train_str)?;
+    Ok(Some(EjectArgs {
+        concert_id,
+        train_slug,
+        issue_raw: issue_str.to_owned(),
+        issue_selector,
+        merge_sha: merge_str.to_owned(),
+        reason: reason_str.to_owned(),
+        json_out,
+    }))
+}
+
+struct EjectOutcome {
+    canonical_issue: IssueId,
+    merge_sha: Oid,
+    revert_sha: Oid,
+    transition: symphony_core::state::EjectTransition,
+}
+
+fn run_eject(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_eject_args(args)? else {
+        return write_out(stdout, USAGE_EJECT);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+
+    let outcome = with_locked(
+        &rt.locks,
+        format!("eject {cid} {} from {slug}", parsed.issue_raw),
+        vec![
+            String::from(".git/"),
+            String::from("symphony/claims/"),
+            format!("symphony/concerts/{cid}/state"),
+            format!("symphony/concerts/{cid}/discoveries"),
+        ],
+        || execute_eject(&rt, &parsed),
+    )?;
+
+    format_eject_output(stdout, &parsed, &outcome)
+}
+
+fn execute_eject(rt: &RuntimeEnv, parsed: &EjectArgs) -> Result<EjectOutcome, CmdError> {
+    let cid = &parsed.concert_id;
+    let slug = &parsed.train_slug;
+    let state_ref = cid.state_ref();
+    let dag_ref = cid.dag_ref();
+    let disc_ref = cid.discoveries_ref();
+
+    let (state_oid, state_json) =
+        read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+    let (_, dag_json) = read_required_ref(
+        &rt.git,
+        &dag_ref,
+        format!("dag ref missing for concert '{cid}'"),
+    )?;
+    let (disc_oid, disc_json) = read_required_ref(
+        &rt.git,
+        &disc_ref,
+        format!("discoveries ref missing for concert '{cid}'"),
+    )?;
+
+    let state = ConcertState::from_json_str(&state_json)?;
+    let dag_container = DagContainer::from_json_str(&dag_json)?;
+    let disc = DiscoveriesContainer::from_json_str(&disc_json)?;
+    let all_claims = list_all_claims(&rt.git, state.remote.as_deref())?;
+
+    let canonical_issue = resolve_issue_selector(
+        &dag_container,
+        Some(&state),
+        &all_claims,
+        &parsed.issue_selector,
+    )?;
+
+    let train_info = find_active_or_inflight_train(&state, slug).ok_or_else(|| {
+        CmdError::domain(format!(
+            "eject: worktree for train '{slug}' not found (run resume first)"
+        ))
+    })?;
+    let train_wt = Path::new(&train_info.worktree);
+    if train_info.worktree.is_empty() || !train_wt.is_dir() {
+        return Err(CmdError::domain(format!(
+            "eject: worktree for train '{slug}' not found (run resume first)"
+        )));
+    }
+    if !rt.git.is_worktree_clean(train_wt)? {
+        return Err(CmdError::domain(format!(
+            "eject: train worktree {} is not clean",
+            train_info.worktree
+        )));
+    }
+
+    let full_merge_oid =
+        verify_merge_commit_on_train(&rt.git, train_wt, &train_info.branch, &parsed.merge_sha)?;
+
+    let validation_state =
+        resolve_boarding_shas_for_eject(&rt.git, train_wt, &state, slug, &canonical_issue)?;
+    validate_eject_boarding(&validation_state, slug, &canonical_issue, &full_merge_oid)?;
+
+    let revert_sha_str = rt
+        .git
+        .revert_merge_commit(train_wt, full_merge_oid.as_str())
+        .map_err(|err| match err {
+            GitError::RevertConflict { .. } => CmdError::domain(format!(
+                "eject: revert of {} conflicted on {}; aborted cleanly",
+                parsed.merge_sha, train_info.branch
+            )),
+            other => CmdError::from(other),
+        })?;
+    let revert_oid = Oid::parse(&revert_sha_str)?;
+
+    let mut apply_state = state;
+    normalize_target_boarding_sha(&mut apply_state, slug, &canonical_issue, &full_merge_oid);
+
+    let transition = apply_eject(
+        &dag_container,
+        &apply_state,
+        &disc,
+        &all_claims,
+        &EjectInput {
+            train_slug: slug.clone(),
+            issue: canonical_issue.clone(),
+            merge_sha: full_merge_oid.clone(),
+            revert_sha: revert_oid.clone(),
+            reason: parsed.reason.clone(),
+            now: rt.clock.now_iso(),
+        },
+    )?;
+
+    rt.git.ref_write_json_cas(
+        &disc_ref,
+        &transition.discoveries.to_json().to_pretty_string(),
+        disc_oid.as_deref(),
+        &format!(
+            "symphony({cid}): eject discovery {} for {canonical_issue}",
+            transition.ticket.id
+        ),
+    )?;
+    rt.git.ref_write_json_cas(
+        &state_ref,
+        &transition.state.to_json_pretty(),
+        state_oid.as_deref(),
+        &format!(
+            "symphony({cid}): eject {canonical_issue} from {slug} epoch={}",
+            transition.state.epoch
+        ),
+    )?;
+
+    Ok(EjectOutcome {
+        canonical_issue,
+        merge_sha: full_merge_oid,
+        revert_sha: revert_oid,
+        transition,
+    })
+}
+
+fn find_active_or_inflight_train<'a>(
+    state: &'a ConcertState,
+    slug: &TrainSlug,
+) -> Option<&'a TrainInfo> {
+    if state.active_train.slug == *slug {
+        return Some(&state.active_train);
+    }
+    state.in_flight_trains.iter().find(|t| t.slug == *slug)
+}
+
+fn verify_merge_commit_on_train(
+    git: &GitAdapter,
+    train_wt: &Path,
+    train_branch: &str,
+    raw_merge_sha: &str,
+) -> Result<Oid, CmdError> {
+    let Ok(full_sha) = git.resolve_commit(raw_merge_sha, Some(train_wt)) else {
+        return Err(CmdError::domain(format!(
+            "eject: invalid merge commit: {raw_merge_sha}"
+        )));
+    };
+    let parents = git.commit_parents(&full_sha, Some(train_wt))?;
+    if parents.len() < 2 {
+        return Err(CmdError::domain(format!(
+            "eject: {raw_merge_sha} is not a merge commit (missing second parent for -m 1)"
+        )));
+    }
+    if !git.is_ancestor(&full_sha, "HEAD", Some(train_wt))? {
+        return Err(CmdError::domain(format!(
+            "eject: {raw_merge_sha} is not an ancestor of train {train_branch}"
+        )));
+    }
+    Ok(Oid::parse(&full_sha)?)
+}
+
+fn resolve_boarding_shas_for_eject(
+    git: &GitAdapter,
+    train_wt: &Path,
+    state: &ConcertState,
+    train_slug: &TrainSlug,
+    canonical_issue: &IssueId,
+) -> Result<ConcertState, CmdError> {
+    let mut cloned = state.clone();
+    let norm = canonical_issue.normalized();
+    if let Some(entries) = cloned.train_issues.get_mut(train_slug.as_str()) {
+        for entry in entries.iter_mut() {
+            let Some(raw_sha) = entry.merge_sha.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match git.resolve_commit(raw_sha, Some(train_wt)) {
+                Ok(full) => entry.merge_sha = Some(full),
+                Err(_) if normalize_issue_key(&entry.issue) == norm => {
+                    return Err(CmdError::domain(format!(
+                        "eject: recorded merge_sha '{raw_sha}' for '{canonical_issue}' on train '{train_slug}' cannot be resolved to a commit"
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(cloned)
+}
+
+fn normalize_target_boarding_sha(
+    state: &mut ConcertState,
+    train_slug: &TrainSlug,
+    canonical_issue: &IssueId,
+    full_merge_oid: &Oid,
+) {
+    let norm = canonical_issue.normalized();
+    if let Some(entries) = state.train_issues.get_mut(train_slug.as_str()) {
+        for entry in entries.iter_mut() {
+            if normalize_issue_key(&entry.issue) == norm {
+                entry.merge_sha = Some(full_merge_oid.as_str().to_owned());
+            }
+        }
+    }
+}
+
+fn format_eject_output(
+    stdout: &mut dyn Write,
+    parsed: &EjectArgs,
+    outcome: &EjectOutcome,
+) -> Result<(), CmdError> {
+    let tr = &outcome.transition;
+    if parsed.json_out {
+        let holds_obj: JsonObject = tr
+            .state
+            .ejection_holds
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_json()))
+            .collect();
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("eject"));
+        obj.insert(
+            String::from("concert_id"),
+            JsonValue::from(parsed.concert_id.as_str()),
+        );
+        obj.insert(
+            String::from("train"),
+            JsonValue::from(parsed.train_slug.as_str()),
+        );
+        obj.insert(
+            String::from("train_branch"),
+            JsonValue::from(tr.train_branch.as_str()),
+        );
+        obj.insert(
+            String::from("issue"),
+            JsonValue::from(outcome.canonical_issue.as_str()),
+        );
+        obj.insert(
+            String::from("merge_sha"),
+            JsonValue::from(outcome.merge_sha.as_str()),
+        );
+        obj.insert(
+            String::from("revert_sha"),
+            JsonValue::from(outcome.revert_sha.as_str()),
+        );
+        obj.insert(
+            String::from("ticket_id"),
+            JsonValue::from(tr.ticket.id.as_str()),
+        );
+        obj.insert(String::from("epoch"), JsonValue::from(tr.state.epoch));
+        obj.insert(
+            String::from("impacted_downstream"),
+            json_str_array(&tr.impacted_downstream),
+        );
+        obj.insert(
+            String::from("impacted_merged"),
+            json_str_array(&tr.impacted_merged),
+        );
+        obj.insert(
+            String::from("impacted_claimed"),
+            json_str_array(&tr.impacted_claimed),
+        );
+        obj.insert(
+            String::from("impacted_foreign_claimed"),
+            json_str_array(&tr.impacted_foreign_claimed),
+        );
+        obj.insert(String::from("ejection_holds"), JsonValue::Object(holds_obj));
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        let merged_str = join_or_none(&tr.impacted_merged);
+        let claimed_str = join_or_none(&tr.impacted_claimed);
+        let hold_keys: Vec<String> = tr.state.ejection_holds.keys().cloned().collect();
+        let holds_str = join_or_none(&hold_keys);
+        let text = format!(
+            "Ejected {} from {} (revert {}, ticket {}, epoch {})\n  impacted_merged:  {merged_str}\n  impacted_claimed: {claimed_str}\n  ejection_holds:   {holds_str}\n",
+            outcome.canonical_issue,
+            tr.train_branch,
+            outcome.revert_sha.short(),
+            tr.ticket.id,
+            tr.state.epoch
+        );
+        write_out(stdout, &text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reconcile
+// ---------------------------------------------------------------------------
+
+struct ReconcileArgs {
+    concert_id: ConcertId,
+    issue_raw: String,
+    issue_selector: IssueSelector,
+    reason: Option<String>,
+    json_out: bool,
+}
+
+fn parse_reconcile_args(args: &[String]) -> Result<Option<ReconcileArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut issue_raw: Option<&str> = None;
+    let mut reason: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--issue" => issue_raw = Some(next_opt_value(args, &mut idx, "--issue")?),
+            "--reason" => reason = Some(next_opt_value(args, &mut idx, "--reason")?),
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "reconcile: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("reconcile: --concert is required"));
+    };
+    let Some(issue_str) = issue_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("reconcile: --issue is required"));
+    };
+
+    let concert_id = ConcertId::parse(cid_str)?;
+    let issue_selector = IssueSelector::parse(issue_str)?;
+    Ok(Some(ReconcileArgs {
+        concert_id,
+        issue_raw: issue_str.to_owned(),
+        issue_selector,
+        reason: reason.filter(|s| !s.is_empty()).map(str::to_owned),
+        json_out,
+    }))
+}
+
+fn run_reconcile(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_reconcile_args(args)? else {
+        return write_out(stdout, USAGE_RECONCILE);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+
+    let (canonical_issue, transition) = with_locked(
+        &rt.locks,
+        format!("reconcile {cid} {}", parsed.issue_raw),
+        vec![format!("symphony/concerts/{cid}/state")],
+        || execute_reconcile(&rt, &parsed),
+    )?;
+
+    format_reconcile_output(stdout, &parsed, &canonical_issue, &transition)
+}
+
+fn execute_reconcile(
+    rt: &RuntimeEnv,
+    parsed: &ReconcileArgs,
+) -> Result<(IssueId, symphony_core::state::ReconcileTransition), CmdError> {
+    let cid = &parsed.concert_id;
+    let state_ref = cid.state_ref();
+    let dag_ref = cid.dag_ref();
+    let (state_oid, state_json) =
+        read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+    let (_, dag_json) = read_required_ref(
+        &rt.git,
+        &dag_ref,
+        format!("dag ref missing for concert '{cid}'"),
+    )?;
+    let state = ConcertState::from_json_str(&state_json)?;
+    let dag_container = DagContainer::from_json_str(&dag_json)?;
+    let all_claims = list_all_claims(&rt.git, state.remote.as_deref())?;
+    let other_merged = list_other_concerts_merged(&rt.git, cid)?;
+    let canonical = resolve_issue_selector(
+        &dag_container,
+        Some(&state),
+        &all_claims,
+        &parsed.issue_selector,
+    )?;
+
+    let tr = apply_reconcile(
+        &dag_container,
+        &state,
+        &all_claims,
+        &other_merged,
+        &ReconcileInput {
+            issue: canonical.clone(),
+            reason: parsed.reason.clone(),
+            now: rt.clock.now_iso(),
+        },
+    )
+    .map_err(|err| match err {
+        DomainError::PrerequisitesUnsatisfied { issue, unsatisfied } => CmdError::domain(format!(
+            "reconcile refused for '{issue}': prerequisite(s) still unsatisfied or held: {}",
+            unsatisfied.join(", ")
+        )),
+        other => CmdError::from(other),
+    })?;
+
+    rt.git.ref_write_json_cas(
+        &state_ref,
+        &tr.state.to_json_pretty(),
+        state_oid.as_deref(),
+        &format!(
+            "symphony({cid}): reconcile {canonical} epoch={}",
+            tr.state.epoch
+        ),
+    )?;
+    Ok((canonical, tr))
+}
+
+fn format_reconcile_output(
+    stdout: &mut dyn Write,
+    parsed: &ReconcileArgs,
+    canonical_issue: &IssueId,
+    transition: &symphony_core::state::ReconcileTransition,
+) -> Result<(), CmdError> {
+    let cid = &parsed.concert_id;
+    if parsed.json_out {
+        let unlocked_json: Vec<JsonValue> = transition
+            .newly_unlocked
+            .iter()
+            .map(symphony_core::graph::FrontierEntry::to_json)
+            .collect();
+        let remaining_u64 = u64::try_from(transition.frontier_remaining).unwrap_or(u64::MAX);
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("reconcile"));
+        obj.insert(String::from("concert_id"), JsonValue::from(cid.as_str()));
+        obj.insert(
+            String::from("issue"),
+            JsonValue::from(canonical_issue.as_str()),
+        );
+        obj.insert(
+            String::from("reason"),
+            JsonValue::from(parsed.reason.as_deref()),
+        );
+        obj.insert(
+            String::from("epoch"),
+            JsonValue::from(transition.state.epoch),
+        );
+        obj.insert(
+            String::from("newly_unlocked"),
+            JsonValue::Array(unlocked_json),
+        );
+        obj.insert(
+            String::from("frontier_remaining"),
+            JsonValue::from(remaining_u64),
+        );
+        obj.insert(
+            String::from("remaining_ejection_holds"),
+            json_str_array(&transition.remaining_ejection_holds),
+        );
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        let unlocked_ids: Vec<String> = transition
+            .newly_unlocked
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        let text = format!(
+            "Reconciled {canonical_issue} in concert {cid} (epoch {})\n  newly_unlocked:           {}\n  remaining_ejection_holds: {}\n",
+            transition.state.epoch,
+            join_or_none(&unlocked_ids),
+            join_or_none(&transition.remaining_ejection_holds)
+        );
+        write_out(stdout, &text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// discoveries
+// ---------------------------------------------------------------------------
+
+struct DiscoveriesArgs {
+    concert_id: ConcertId,
+    status_filter: DiscoveryFilter,
+    status_label: &'static str,
+    json_out: bool,
+}
+
+fn parse_discoveries_args(args: &[String]) -> Result<Option<DiscoveriesArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut status_raw: &str = "all";
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--status" => status_raw = next_opt_value(args, &mut idx, "--status")?,
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "discoveries: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("discoveries: --concert is required"));
+    };
+    let concert_id = ConcertId::parse(cid_str)?;
+    let (status_filter, status_label) = match status_raw {
+        "all" => (DiscoveryFilter::All, "all"),
+        "open" => (DiscoveryFilter::Open, "open"),
+        "resolved" => (DiscoveryFilter::Resolved, "resolved"),
+        other => {
+            return Err(CmdError::usage(format!(
+                "discoveries: invalid --status: {other}"
+            )));
+        }
+    };
+
+    Ok(Some(DiscoveriesArgs {
+        concert_id,
+        status_filter,
+        status_label,
+        json_out,
+    }))
+}
+
+fn run_discoveries(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_discoveries_args(args)? else {
+        return write_out(stdout, USAGE_DISCOVERIES);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    rt.locks.check_available()?;
+
+    let cid = &parsed.concert_id;
+    let (_, disc_json) = read_required_ref(
+        &rt.git,
+        &cid.discoveries_ref(),
+        format!("concert '{cid}' not found"),
+    )?;
+    let disc = DiscoveriesContainer::from_json_str(&disc_json)?;
+    let filtered = filter_discoveries(&disc, parsed.status_filter);
+
+    if parsed.json_out {
+        let arr: Vec<JsonValue> = filtered.iter().map(|t| t.to_json()).collect();
+        write_json_line(stdout, &JsonValue::Array(arr))
+    } else if filtered.is_empty() {
+        write_out(
+            stdout,
+            &format!(
+                "No discoveries ({}) for concert {cid}\n",
+                parsed.status_label
+            ),
+        )
+    } else {
+        let mut out = String::new();
+        for t in filtered {
+            let issue_disp = t.issue.as_deref().unwrap_or("-");
+            let _ = writeln!(
+                out,
+                "{} [{}] ({}) {issue_disp}: {}",
+                t.id, t.status, t.kind, t.reason
+            );
+        }
+        write_out(stdout, &out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// discovery-add
+// ---------------------------------------------------------------------------
+
+struct DiscoveryAddArgs {
+    concert_id: ConcertId,
+    issue_selector: Option<IssueSelector>,
+    kind: DiscoveryKind,
+    reason: String,
+    evidence_file: Option<String>,
+    json_out: bool,
+}
+
+fn parse_discovery_add_args(args: &[String]) -> Result<Option<DiscoveryAddArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut issue_raw: Option<&str> = None;
+    let mut kind_raw: Option<&str> = None;
+    let mut reason_raw: Option<&str> = None;
+    let mut evidence_raw: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--issue" => issue_raw = Some(next_opt_value(args, &mut idx, "--issue")?),
+            "--kind" => kind_raw = Some(next_opt_value(args, &mut idx, "--kind")?),
+            "--reason" => reason_raw = Some(next_opt_value(args, &mut idx, "--reason")?),
+            "--evidence" => evidence_raw = Some(next_opt_value(args, &mut idx, "--evidence")?),
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "discovery-add: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("discovery-add: --concert is required"));
+    };
+    let Some(kind_str) = kind_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("discovery-add: --kind is required"));
+    };
+    let Some(reason_str) = reason_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("discovery-add: --reason is required"));
+    };
+
+    let concert_id = ConcertId::parse(cid_str)?;
+    let kind = DiscoveryKind::parse(kind_str)?;
+    let issue_selector = match issue_raw.filter(|s| !s.is_empty()) {
+        Some(raw) => Some(IssueSelector::parse(raw)?),
+        None => None,
+    };
+    let evidence_file = evidence_raw.filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(path) = &evidence_file {
+        verify_readable_file(path)?;
+    }
+
+    Ok(Some(DiscoveryAddArgs {
+        concert_id,
+        issue_selector,
+        kind,
+        reason: reason_str.to_owned(),
+        evidence_file,
+        json_out,
+    }))
+}
+
+fn verify_readable_file(path: &str) -> Result<(), CmdError> {
+    let file = File::open(path).map_err(|_| {
+        CmdError::usage(format!("discovery-add: evidence file not readable: {path}"))
+    })?;
+    let meta = file.metadata().map_err(|_| {
+        CmdError::usage(format!("discovery-add: evidence file not readable: {path}"))
+    })?;
+    if meta.is_dir() {
+        return Err(CmdError::usage(format!(
+            "discovery-add: evidence file not readable: {path}"
+        )));
+    }
+    Ok(())
+}
+
+fn read_evidence_capped(path: &str) -> Result<Option<String>, CmdError> {
+    let file = File::open(path).map_err(|_| {
+        CmdError::usage(format!("discovery-add: evidence file not readable: {path}"))
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_EVIDENCE_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|_| {
+            CmdError::usage(format!("discovery-add: evidence file not readable: {path}"))
+        })?;
+    if buf.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+}
+
+fn run_discovery_add(args: &[String], cwd: &Path, stdout: &mut dyn Write) -> Result<(), CmdError> {
+    let Some(parsed) = parse_discovery_add_args(args)? else {
+        return write_out(stdout, USAGE_DISCOVERY_ADD);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+
+    let transition = with_locked(
+        &rt.locks,
+        format!("discovery-add concert {cid}"),
+        vec![
+            format!("symphony/concerts/{cid}/discoveries"),
+            format!("symphony/concerts/{cid}/state"),
+        ],
+        || {
+            let state_ref = cid.state_ref();
+            let dag_ref = cid.dag_ref();
+            let disc_ref = cid.discoveries_ref();
+            let (state_oid, state_json) =
+                read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+            let (_, dag_json) = read_required_ref(
+                &rt.git,
+                &dag_ref,
+                format!("dag ref missing for concert '{cid}'"),
+            )?;
+            let (disc_oid, disc_json) = read_required_ref(
+                &rt.git,
+                &disc_ref,
+                format!("discoveries ref missing for concert '{cid}'"),
+            )?;
+
+            let state = ConcertState::from_json_str(&state_json)?;
+            let dag_container = DagContainer::from_json_str(&dag_json)?;
+            let disc = DiscoveriesContainer::from_json_str(&disc_json)?;
+
+            let canonical_issue = match &parsed.issue_selector {
+                Some(sel) => {
+                    let local_claims = list_all_claims(&rt.git, None)?;
+                    Some(resolve_issue_selector(
+                        &dag_container,
+                        Some(&state),
+                        &local_claims,
+                        sel,
+                    )?)
+                }
+                None => None,
+            };
+
+            let evidence = match &parsed.evidence_file {
+                Some(path) => read_evidence_capped(path)?,
+                None => None,
+            };
+
+            let tr = apply_discovery_add(
+                &state,
+                &disc,
+                &DiscoveryAddInput {
+                    issue: canonical_issue,
+                    kind: parsed.kind,
+                    reason: parsed.reason.clone(),
+                    evidence,
+                    now: rt.clock.now_iso(),
+                },
+            );
+
+            rt.git.ref_write_json_cas(
+                &disc_ref,
+                &tr.discoveries.to_json().to_pretty_string(),
+                disc_oid.as_deref(),
+                &format!("symphony({cid}): discovery {}", tr.ticket.id),
+            )?;
+            rt.git.ref_write_json_cas(
+                &state_ref,
+                &tr.state.to_json_pretty(),
+                state_oid.as_deref(),
+                &format!(
+                    "symphony({cid}): discovery {} epoch={}",
+                    tr.ticket.id, tr.state.epoch
+                ),
+            )?;
+            Ok(tr)
+        },
+    )?;
+
+    if parsed.json_out {
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("discovery-add"));
+        obj.insert(String::from("concert_id"), JsonValue::from(cid.as_str()));
+        obj.insert(
+            String::from("epoch"),
+            JsonValue::from(transition.state.epoch),
+        );
+        obj.insert(String::from("ticket"), transition.ticket.to_json());
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        write_out(
+            stdout,
+            &format!(
+                "Added discovery {} ({}) to concert {cid} (epoch {})\n",
+                transition.ticket.id, parsed.kind, transition.state.epoch
+            ),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// discovery-resolve (alias: discovery-ack)
+// ---------------------------------------------------------------------------
+
+struct DiscoveryResolveArgs {
+    concert_id: ConcertId,
+    ticket_id: String,
+    resolution: String,
+    json_out: bool,
+}
+
+fn parse_discovery_resolve_args(args: &[String]) -> Result<Option<DiscoveryResolveArgs>, CmdError> {
+    let mut concert_raw: Option<&str> = None;
+    let mut ticket_raw: Option<&str> = None;
+    let mut resolution_raw: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--concert" => concert_raw = Some(next_opt_value(args, &mut idx, "--concert")?),
+            "--id" => ticket_raw = Some(next_opt_value(args, &mut idx, "--id")?),
+            "--resolution" => {
+                resolution_raw = Some(next_opt_value(args, &mut idx, "--resolution")?);
+            }
+            "--json" => {
+                json_out = true;
+                idx = idx.saturating_add(1);
+            }
+            "--help" | "-h" => return Ok(None),
+            other => {
+                return Err(CmdError::usage(format!(
+                    "discovery-resolve: unknown option: {other}"
+                )));
+            }
+        }
+    }
+
+    let Some(cid_str) = concert_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("discovery-resolve: --concert is required"));
+    };
+    let Some(ticket_str) = ticket_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage("discovery-resolve: --id is required"));
+    };
+    let Some(res_str) = resolution_raw.filter(|s| !s.is_empty()) else {
+        return Err(CmdError::usage(
+            "discovery-resolve: --resolution is required",
+        ));
+    };
+
+    let concert_id = ConcertId::parse(cid_str)?;
+    Ok(Some(DiscoveryResolveArgs {
+        concert_id,
+        ticket_id: ticket_str.to_owned(),
+        resolution: res_str.to_owned(),
+        json_out,
+    }))
+}
+
+fn run_discovery_resolve(
+    args: &[String],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+) -> Result<(), CmdError> {
+    let Some(parsed) = parse_discovery_resolve_args(args)? else {
+        return write_out(stdout, USAGE_DISCOVERY_RESOLVE);
+    };
+    let rt = RuntimeEnv::discover(cwd)?;
+    let cid = &parsed.concert_id;
+    let tid = &parsed.ticket_id;
+
+    let transition = with_locked(
+        &rt.locks,
+        format!("discovery-resolve {cid}/{tid}"),
+        vec![
+            format!("symphony/concerts/{cid}/discoveries"),
+            format!("symphony/concerts/{cid}/state"),
+        ],
+        || {
+            let state_ref = cid.state_ref();
+            let disc_ref = cid.discoveries_ref();
+            let (state_oid, state_json) =
+                read_required_ref(&rt.git, &state_ref, format!("concert '{cid}' not found"))?;
+            let (disc_oid, disc_json) = read_required_ref(
+                &rt.git,
+                &disc_ref,
+                format!("discoveries ref missing for concert '{cid}'"),
+            )?;
+
+            let state = ConcertState::from_json_str(&state_json)?;
+            let disc = DiscoveriesContainer::from_json_str(&disc_json)?;
+            let tr = apply_discovery_resolve(
+                &state,
+                &disc,
+                &DiscoveryResolveInput {
+                    ticket_id: tid.clone(),
+                    resolution: parsed.resolution.clone(),
+                    now: rt.clock.now_iso(),
+                },
+            )?;
+
+            rt.git.ref_write_json_cas(
+                &disc_ref,
+                &tr.discoveries.to_json().to_pretty_string(),
+                disc_oid.as_deref(),
+                &format!("symphony({cid}): resolve discovery {tid}"),
+            )?;
+            rt.git.ref_write_json_cas(
+                &state_ref,
+                &tr.state.to_json_pretty(),
+                state_oid.as_deref(),
+                &format!(
+                    "symphony({cid}): resolve discovery {tid} epoch={}",
+                    tr.state.epoch
+                ),
+            )?;
+            Ok(tr)
+        },
+    )?;
+
+    if parsed.json_out {
+        let mut obj = JsonObject::new();
+        obj.insert(String::from("event"), JsonValue::from("discovery-resolve"));
+        obj.insert(String::from("concert_id"), JsonValue::from(cid.as_str()));
+        obj.insert(
+            String::from("epoch"),
+            JsonValue::from(transition.state.epoch),
+        );
+        obj.insert(String::from("ticket"), transition.ticket.to_json());
+        write_json_line(stdout, &JsonValue::Object(obj))
+    } else {
+        write_out(
+            stdout,
+            &format!(
+                "Resolved discovery {tid} in concert {cid} (epoch {})\n",
+                transition.state.epoch
+            ),
+        )
+    }
+}
+
+fn json_str_array(items: &[String]) -> JsonValue {
+    JsonValue::Array(items.iter().map(|s| JsonValue::from(s.as_str())).collect())
+}
+
+fn join_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        String::from("none")
+    } else {
+        items.join(", ")
+    }
+}

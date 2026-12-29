@@ -1,0 +1,23 @@
+//! Domain value types, validated identifiers, and wire-compatible JSON codecs.
+
+pub mod claim;
+pub mod dag;
+pub mod discovery;
+pub mod identifiers;
+pub mod state;
+
+pub use claim::{
+    AdmissionLedger, ClaimPayload, MeterRequest, PendingMergeIntent, normalize_meters,
+};
+pub use dag::{
+    AdmissionNode, DagAdmission, DagContainer, DagEdge, DagEdges, DagNode, DagSource, TaskaliskDag,
+};
+pub use discovery::{DiscoveriesContainer, DiscoveryTicket};
+pub use identifiers::{
+    ConcertId, DiscoveryKind, DiscoveryStatus, IssueId, IssueSelector, ObjectFormat, Oid, RefSlug,
+    RepoSlug, TrainSlug, normalize_issue_key, parse_semaphore_capacity,
+};
+pub use state::{
+    ConcertState, EjectedTaskRecord, EjectionHold, EjectionHoldStatus, ParkedTask,
+    ReconciledTaskRecord, TrainInfo, TrainIssueRecord,
+};

@@ -20,19 +20,17 @@ Install the tools in Table 1 before running `git-symphony` on a repository. Miss
 
 | Tool | Requirement | Notes |
 | --- | --- | --- |
-| Bash | `>= 5.2` | On macOS, install Homebrew Bash and put `/opt/homebrew/bin` ahead of `/bin` on `PATH`; macOS `/bin/bash` 3.2 is unsupported. |
 | Git | `>= 2.31` | Used for worktree management and atomic `git update-ref` compare-and-swap (CAS) mutations. |
-| `jq` | Required on `PATH` | Parses and updates commit-backed JSON payloads. |
 | [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` | Serializes mutating operations via `GIT_LOCKS_STORE=self`; `git-symphony` fails closed with exit `2` if absent. |
 | `taskalisk` | Required for `--roadmap` | Compiles live GitHub issues into `dag.json`; optional when passing `--dag-file`. |
 
 _Table 1. Runtime prerequisites for `git-symphony`. Every dependency is checked up front so missing tools fail closed before mutating refs or worktrees._
 
-Once these tools are on `PATH`, you can install the CLI locally with `make install`.
+Once these tools are on `PATH`, you can build and install the Rust CLI locally with `make install` (requires a Rust toolchain pinned by `rust-toolchain.toml`).
 
 ## Install
 
-Install `bin/git-symphony`, `bin/symphony`, and `lib/symphony` into `~/.local` with the runnable commands in Listing 1. Pass `PREFIX=/your/prefix` to target a different directory.
+Build and install the compiled `git-symphony` binary (and `symphony` symlink) into `~/.local/bin` with the runnable commands in Listing 1. Pass `PREFIX=/your/prefix` to target a different directory.
 
 ```bash
 make install
@@ -220,7 +218,7 @@ After cleanup finishes, `git worktree list` and `git for-each-ref "refs/symphony
 | --- | --- | --- |
 | `0` | Success | Command completed and updated refs cleanly. |
 | `1` | Domain refusal | Empty or resource-withheld frontier, missing admission evidence, ejection hold blocking `merge-to-train` or `reconcile`, merge conflict aborted cleanly, active claims blocking `cleanup`, CAS rejection, or missing concert. |
-| `2` | Usage or environment error | Invalid flags, ambiguous numeric `--issue` selector, ambiguous multi-repo execution scope, missing dependency (`git`, `jq`, `git-locks`, `taskalisk`), or unsupported Bash version. |
+| `2` | Usage or environment error | Invalid flags, ambiguous numeric `--issue` selector, ambiguous multi-repo execution scope, or missing dependency (`git`, `git-locks`, `taskalisk`). |
 
 _Table 5. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups or ambiguous selectors (`2`)._
 
@@ -236,7 +234,7 @@ make test
 make test-repeat
 ```
 
-_Listing 8. Runnable Docker-guarded verification targets. `make lint` runs `bash -n` and `shellcheck --severity=style --check-sourced`; `make test` runs boundary, core, and multi-concert CAS suites; `make test-repeat` executes three consecutive determinism passes._
+_Listing 8. Runnable Docker-guarded verification targets. `make lint` runs `bash -n`, `shellcheck --severity=style --check-sourced`, `cargo fmt --check`, and `cargo clippy`; `make test` runs boundary, Rust workspace, and black-box CLI suites; `make test-repeat` executes three consecutive determinism passes._
 
 Running `make test-container` directly on the host fails closed with `HOST EXECUTION PROHIBITED` (exit `2`), confirming the container guard stays active.
 

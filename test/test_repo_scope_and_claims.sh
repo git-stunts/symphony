@@ -12,18 +12,11 @@ TEST_SCRIPT_PATH="${TEST_DIR}/${TEST_BASE}"
 export TEST_SCRIPT_PATH
 # shellcheck source=lib/harness.sh
 source "${TEST_DIR}/lib/harness.sh"
-# shellcheck source=../lib/symphony/graph.sh
-source "${SYMPHONY_REPO_ROOT}/lib/symphony/graph.sh"
 
 test_issue2_unscoped_graph_probe_and_init_scope_enforcement() {
-  # Direct graph probe from Issue #2: qualified claim on x/one#42 must NOT hide x/two#42.
+  # CLI init MUST fail closed on an ambiguous multi-repo DAG without source.repository or --repo,
+  # and a qualified claim on x/one#42 must NOT hide x/two#42.
   local raw='{"nodes":[{"id":"x/one#42"},{"id":"x/two#42"}],"edges":{"declared":[]}}'
-  validate_dag_json "$raw"
-  local probe_out
-  probe_out=$(compute_frontier_json "{\"dag\":${raw}}" '{}' '[{"issue":"x/one#42","issue_num":42}]' '[]' | jq -c 'map(.id)')
-  assert_eq '["x/two#42"]' "$probe_out" "claim on x/one#42 must not hide x/two#42"
-
-  # CLI init MUST fail closed on an ambiguous multi-repo DAG without source.repository or --repo.
   local tmp repo wt dag
   tmp=$(make_temp_dir)
   repo="${tmp}/repo"
@@ -44,6 +37,18 @@ test_issue2_unscoped_graph_probe_and_init_scope_enforcement() {
     local err_txt
     err_txt=$(cat -- "$err_file")
     assert_contains "$err_txt" "ambiguous execution scope" "clear execution scope error"
+
+    "$SYMPHONY_BIN" init --concert probe2 --dag-file "$dag" --repo "x/two" --allow-unadmitted-dag --worktrees "$wt" >/dev/null
+    local blob tree commit
+    blob=$(printf '{"issue":"x/one#42","issue_num":42,"concert_id":"other"}\n' | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    commit=$(git commit-tree "$tree" -m "qualified claim x/one#42")
+    git update-ref "refs/symphony/claims/q/x/one/42" "$commit"
+
+    local f_json probe_out
+    f_json=$("$SYMPHONY_BIN" frontier --concert probe2 --json)
+    probe_out=$(jq -c 'map(.id)' <<<"$f_json")
+    assert_eq '["x/two#42"]' "$probe_out" "claim on x/one#42 must not hide x/two#42"
   )
 }
 
