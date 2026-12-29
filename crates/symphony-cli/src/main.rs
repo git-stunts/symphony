@@ -18,7 +18,7 @@ Usage:
   git symphony <command> [options]
 
 Concert commands:
-  init               Initialize a concert (or adopt an existing train via --adopt-train --boarded)
+  init               Initialize a concert (--train-max-issues/files/lines, --adopt-train --boarded)
   status             Show concert state, claims, holds, parked tasks, discoveries, and frontier
   frontier           Compute the current admissible rolling frontier across active concerts
   resume             Reconcile train worktrees, audit orphaned/held claims, and show resume frontier
@@ -28,7 +28,7 @@ Concert commands:
 
 Worker commands:
   claim-next         Atomically claim highest-priority admissible frontier task under git-locks
-  merge-to-train     Atomically merge (--no-ff) task branch onto active train worktree
+  merge-to-train     Atomically merge (--no-ff) task branch onto active train, enforcing hard size caps
   park               Move task to parked, preserve branch, release claim/resources, file discovery
   unpark             Return a parked task to rolling frontier eligibility
   reclaim            Recover an orphaned claim while preserving its task branch (alias: unclaim)

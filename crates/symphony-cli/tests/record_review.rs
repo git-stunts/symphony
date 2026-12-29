@@ -504,7 +504,31 @@ fn record_review_supports_in_flight_trains_and_tracks_their_staleness_independen
     // Oracle: Issue #12 acceptance — record-review & status work on active AND in-flight trains.
     let tmp = TempDir::new("inflight");
     let (repo, _wt, train_a_wt) = init_concert_fixture(&tmp, "fl1", None);
-    let head_a = commit_file(&train_a_wt, "a.txt", "train a\n", "work on a");
+    let claim = parse_stdout_json(&run_cli(
+        &repo,
+        &["claim-next", "--concert", "fl1", "--holder", "w1", "--json"],
+    ));
+    let task_wt = PathBuf::from(claim.get("worktree").and_then(JsonValue::as_str).unwrap());
+    let task_br = claim
+        .get("branch")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    commit_file(&task_wt, "a.txt", "train a\n", "work on a");
+    let _ = parse_stdout_json(&run_cli(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "fl1",
+            "--issue",
+            "1",
+            "--branch",
+            &task_br,
+            "--json",
+        ],
+    ));
+    let head_a = git_ok(&train_a_wt, &["rev-parse", "--verify", "HEAD"]);
 
     // Flip train a -> b so a becomes in-flight and b becomes active.
     let flip = run_cli(&repo, &["flip-train", "--concert", "fl1", "--json"]);
@@ -673,7 +697,43 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     );
 
     // 5. Missing train branch ref -> fail closed with exit 1!
-    // Flip a -> b so we can delete train/ref1/a's branch ref cleanly.
+    // Board an issue onto train a so flip-train passes #11 empty-train guard, then remove train/ref1/a.
+    let claim = parse_stdout_json(&run_cli(
+        &repo,
+        &[
+            "claim-next",
+            "--concert",
+            "ref1",
+            "--holder",
+            "w1",
+            "--json",
+        ],
+    ));
+    let task_wt = PathBuf::from(claim.get("worktree").and_then(JsonValue::as_str).unwrap());
+    let task_br = claim
+        .get("branch")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    commit_file(&task_wt, "task1.txt", "v1\n", "implement #1");
+    let merged = parse_stdout_json(&run_cli(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "ref1",
+            "--issue",
+            "1",
+            "--branch",
+            &task_br,
+            "--json",
+        ],
+    ));
+    let merge_sha = merged
+        .get("merge_sha")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
     assert_eq!(
         run_cli(&repo, &["flip-train", "--concert", "ref1"])
             .status
@@ -699,7 +759,7 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
             "--verdict",
             "READY",
             "--sha",
-            &train_head,
+            &merge_sha,
         ],
     );
     assert_eq!(missing_br.status.code(), Some(1));
@@ -709,7 +769,18 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
         state_before_missing
     );
 
-    // 6. Already-landed train -> exit 1!
+    // 6. Already-landed train -> exit 1! (Merge boarded commit into main so #13 ancestry check passes.)
+    git_ok(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            "land train a",
+            &merge_sha,
+        ],
+    );
     assert_eq!(
         run_cli(&repo, &["mark-landed", "--concert", "ref1", "--train", "a"])
             .status
