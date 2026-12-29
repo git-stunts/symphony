@@ -9,7 +9,9 @@ RUN apt-get update \
     && curl -fsSL "https://github.com/git-stunts/locks/releases/download/v${GIT_LOCKS_VERSION}/git-locks" -o /usr/local/bin/git-locks \
     && printf '%s  /usr/local/bin/git-locks\n' "${GIT_LOCKS_SHA256}" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/git-locks \
-    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/symphony-runtime \
+    && npm install --prefix /opt/symphony-runtime --no-save @git-stunts/docker-guard@0.1.0 \
+    && rm -rf /root/.npm /var/lib/apt/lists/* \
     && printf 'git-symphony isolated test runtime v1\n' > /opt/git-symphony-test-runtime
 
 USER node
