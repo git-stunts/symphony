@@ -422,6 +422,84 @@ impl ReconciledTaskRecord {
     }
 }
 
+/// Default maximum number of unlanded in-flight trains allowed before `flip-train` backpressure
+/// refuses departure.
+pub const DEFAULT_MAX_IN_FLIGHT_TRAINS: u64 = 1;
+
+/// Per-concert train limits persisted under `state.train_limits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainLimits {
+    /// Maximum number of unlanded trains allowed in `in_flight_trains` before `flip-train`
+    /// refuses departure (positive integer, default `1`).
+    pub max_in_flight_trains: u64,
+}
+
+impl Default for TrainLimits {
+    fn default() -> Self {
+        Self {
+            max_in_flight_trains: DEFAULT_MAX_IN_FLIGHT_TRAINS,
+        }
+    }
+}
+
+impl TrainLimits {
+    /// Constructs a validated [`TrainLimits`] with the given `max_in_flight_trains`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidMaxInFlightTrains`] if `max_in_flight_trains == 0`.
+    pub fn new(max_in_flight_trains: u64) -> Result<Self, UsageError> {
+        if max_in_flight_trains == 0 {
+            return Err(UsageError::InvalidMaxInFlightTrains {
+                value: "0".to_owned(),
+            });
+        }
+        Ok(Self {
+            max_in_flight_trains,
+        })
+    }
+
+    /// Decodes a [`TrainLimits`] from an optional JSON value, defaulting missing or null legacy
+    /// payloads to `max_in_flight_trains = 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UsageError::InvalidPayload`] if `train_limits` is not an object or
+    /// `max_in_flight_trains` is `0` or non-integer.
+    pub fn from_json(value: Option<&JsonValue>) -> Result<Self, UsageError> {
+        match value {
+            None | Some(JsonValue::Null) => Ok(Self::default()),
+            Some(JsonValue::Object(obj)) => {
+                let max_in_flight_trains =
+                    opt_u64(obj, "max_in_flight_trains")?.unwrap_or(DEFAULT_MAX_IN_FLIGHT_TRAINS);
+                if max_in_flight_trains == 0 {
+                    return Err(UsageError::InvalidPayload {
+                        detail:
+                            "train_limits.max_in_flight_trains must be a positive integer (>= 1)"
+                                .to_owned(),
+                    });
+                }
+                Ok(Self {
+                    max_in_flight_trains,
+                })
+            }
+            Some(_) => Err(UsageError::InvalidPayload {
+                detail: "expected JSON object for train_limits".to_owned(),
+            }),
+        }
+    }
+
+    /// Serializes this [`TrainLimits`] into wire-compatible JSON.
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = JsonObject::new();
+        map.insert(
+            "max_in_flight_trains".to_owned(),
+            JsonValue::from(self.max_in_flight_trains),
+        );
+        JsonValue::Object(map)
+    }
+}
+
 /// Authoritative `schema_version: 2` concert state persisted at
 /// `refs/symphony/concerts/<concert_id>/state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,6 +514,8 @@ pub struct ConcertState {
     pub execution_repo: Option<RepoSlug>,
     /// Operator-configured semaphore capacities (`--sem-capacity`).
     pub sem_capacities: BTreeMap<String, u64>,
+    /// Per-concert train backpressure and capacity limits (`train_limits`).
+    pub train_limits: TrainLimits,
     /// Base directory for managed worktrees.
     pub worktrees_dir: String,
     /// Optional Git remote name for cross-clone coordination.
@@ -507,6 +587,7 @@ impl ConcertState {
             roadmap: opt_non_empty_str(obj, "roadmap")?,
             execution_repo,
             sem_capacities: parse_u64_map(obj.get("sem_capacities"))?,
+            train_limits: TrainLimits::from_json(obj.get("train_limits"))?,
             worktrees_dir: opt_str(obj, "worktrees_dir")?.unwrap_or_default(),
             remote: opt_non_empty_str(obj, "remote")?,
             base_branch: opt_str(obj, "base_branch")?.unwrap_or_default(),
@@ -527,6 +608,12 @@ impl ConcertState {
             train_reviews: parse_train_reviews_map(obj.get("train_reviews"))?,
             ejected_tasks: parse_vec(obj.get("ejected_tasks"), EjectedTaskRecord::from_json)?,
         })
+    }
+
+    /// Returns the configured maximum number of unlanded in-flight trains before `flip-train`
+    /// backpressure refuses departure.
+    pub fn max_in_flight_trains(&self) -> usize {
+        usize::try_from(self.train_limits.max_in_flight_trains).unwrap_or(usize::MAX)
     }
 
     /// Serializes this [`ConcertState`] into a wire-compatible [`JsonValue`].
@@ -552,6 +639,7 @@ impl ConcertState {
             "sem_capacities".to_owned(),
             u64_map_to_json(&self.sem_capacities),
         );
+        map.insert("train_limits".to_owned(), self.train_limits.to_json());
         map.insert(
             "worktrees_dir".to_owned(),
             JsonValue::from(self.worktrees_dir.as_str()),

@@ -87,6 +87,7 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             roadmap: None,
             explicit_repo: None,
             sem_capacities: BTreeMap::new(),
+            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
@@ -458,6 +459,7 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
             roadmap: None,
             explicit_repo: None,
             sem_capacities: BTreeMap::new(),
+            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
@@ -704,6 +706,8 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     .expect("board #1 on train b");
     state = m1b.state;
 
+    // Train a is still in-flight (cap = 1) -> bumping cap to 2 lets us exercise duplicate-slug check.
+    state.train_limits.max_in_flight_trains = 2;
     let dup_flip = apply_flip_train(
         &state,
         &FlipTrainInput {
@@ -810,6 +814,7 @@ fn deep_120_node_dag_chain_traverses_iteratively_without_stack_overflow() {
             roadmap: None,
             explicit_repo: None,
             sem_capacities: BTreeMap::new(),
+            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),

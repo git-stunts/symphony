@@ -350,6 +350,7 @@ fn seed_concert(
             roadmap: None,
             explicit_repo: None,
             sem_capacities: sem_caps,
+            train_limits: symphony_core::model::TrainLimits::default(),
             worktrees_dir: wt_dir_str,
             remote: remote.map(str::to_owned),
             base_branch: String::from("main"),

@@ -16,10 +16,10 @@ pub use dag::{
 pub use discovery::{DiscoveriesContainer, DiscoveryTicket};
 pub use identifiers::{
     ConcertId, DiscoveryKind, DiscoveryStatus, IssueId, IssueSelector, ObjectFormat, Oid, RefSlug,
-    RepoSlug, TrainSlug, normalize_issue_key, parse_semaphore_capacity,
+    RepoSlug, TrainSlug, normalize_issue_key, parse_max_in_flight_trains, parse_semaphore_capacity,
 };
 pub use review::{ReviewVerdict, TrainReviewRecord, TrainReviewStatus};
 pub use state::{
-    ConcertState, EjectedTaskRecord, EjectionHold, EjectionHoldStatus, ParkedTask,
-    ReconciledTaskRecord, TrainInfo, TrainIssueRecord,
+    ConcertState, DEFAULT_MAX_IN_FLIGHT_TRAINS, EjectedTaskRecord, EjectionHold,
+    EjectionHoldStatus, ParkedTask, ReconciledTaskRecord, TrainInfo, TrainIssueRecord, TrainLimits,
 };

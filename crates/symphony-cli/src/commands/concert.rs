@@ -17,12 +17,14 @@ use symphony_core::graph::{
 };
 use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
-use symphony_core::model::identifiers::{normalize_issue_key, parse_semaphore_capacity};
+use symphony_core::model::identifiers::{
+    normalize_issue_key, parse_max_in_flight_trains, parse_semaphore_capacity,
+};
 use symphony_core::model::{
-    ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer, DiscoveriesContainer,
-    DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold, IssueSelector, Oid,
-    RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainReviewRecord, TrainReviewStatus,
-    TrainSlug,
+    ClaimPayload, ConcertId, ConcertState, DEFAULT_MAX_IN_FLIGHT_TRAINS, DagAdmission,
+    DagContainer, DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord,
+    EjectionHold, IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord,
+    TrainLimits, TrainReviewRecord, TrainReviewStatus, TrainSlug,
 };
 use symphony_core::state::compute_train_review_status;
 use symphony_core::state::concert::{
@@ -40,7 +42,8 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--remote <name>] [--json]
+                         [--max-in-flight-trains <n>] [--adopt-train <branch>] [--boarded <csv>]
+                         [--remote <name>] [--json]
 ";
 const STATUS_USAGE: &str = "usage: git symphony status --concert <id> [--json]\n";
 const FRONTIER_USAGE: &str = "usage: git symphony frontier --concert <id> [--json]\n";
@@ -496,6 +499,7 @@ struct InitArgs {
     worktrees_dir: Option<String>,
     base_branch: Option<String>,
     train_slug: Option<TrainSlug>,
+    max_in_flight_trains: Option<u64>,
     remote: Option<String>,
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
@@ -518,6 +522,7 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
     let mut worktrees_dir: Option<String> = None;
     let mut base_branch: Option<String> = None;
     let mut train_slug_raw: Option<String> = None;
+    let mut max_in_flight_trains: Option<u64> = None;
     let mut remote: Option<String> = None;
     let mut adopt_train: Option<String> = None;
     let mut boarded_csv: Option<String> = None;
@@ -543,6 +548,10 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
             "--worktrees" => worktrees_dir = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--base" => base_branch = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--train" => train_slug_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--max-in-flight-trains" => {
+                let raw = next_opt_value(arg, args, &mut idx)?;
+                max_in_flight_trains = Some(parse_max_in_flight_trains(raw)?);
+            }
             "--remote" => remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--adopt-train" => adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--boarded" => boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
@@ -582,6 +591,7 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         worktrees_dir,
         base_branch,
         train_slug,
+        max_in_flight_trains,
         remote,
         adopt_train,
         boarded_csv,
@@ -850,6 +860,10 @@ fn execute_locked_init<Out: Write>(
             roadmap: args.roadmap.clone(),
             explicit_repo: args.explicit_repo.clone(),
             sem_capacities: args.sem_capacities.clone(),
+            train_limits: TrainLimits::new(
+                args.max_in_flight_trains
+                    .unwrap_or(DEFAULT_MAX_IN_FLIGHT_TRAINS),
+            )?,
             worktrees_dir: worktrees_dir.to_owned(),
             remote: args.remote.clone(),
             base_branch: base_branch.to_owned(),
@@ -1000,6 +1014,10 @@ fn write_init_output<Out: Write>(
         out.insert(
             String::from("active_train"),
             transition.state.active_train.to_json(),
+        );
+        out.insert(
+            String::from("train_limits"),
+            transition.state.train_limits.to_json(),
         );
         out.insert(
             String::from("merged_tasks"),
@@ -1332,6 +1350,7 @@ fn build_status_state_fields(
         String::from("active_train"),
         train_info_with_review_json(&state.active_train, active_review),
     );
+    out.insert(String::from("train_limits"), state.train_limits.to_json());
     out.insert(
         String::from("in_flight_trains"),
         JsonValue::Array(

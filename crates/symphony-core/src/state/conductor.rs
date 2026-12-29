@@ -191,6 +191,8 @@ pub struct RecordReviewTransition {
 /// - Returns [`DomainError::TrainHasEjectionHolds`] if any issue boarded on the active train has
 ///   an active entry in `state.ejection_holds` (matched case-insensitively on normalized issue
 ///   keys).
+/// - Returns [`DomainError::MaxInFlightTrainsReached`] if `state.in_flight_trains.len() >=
+///   state.max_in_flight_trains()`.
 /// - Returns [`DomainError::TrainSlugAlreadyExists`] if the target slug is already used by
 ///   `active_train`, `in_flight_trains`, or `landed_trains`.
 pub fn apply_flip_train(
@@ -283,6 +285,19 @@ fn validate_flip_train_preconditions(state: &ConcertState) -> Result<(), DomainE
                 held_issues: held_by_norm.into_values().collect(),
             });
         }
+    }
+
+    if state.in_flight_trains.len() >= state.max_in_flight_trains() {
+        let in_flight_trains = state
+            .in_flight_trains
+            .iter()
+            .map(|t| t.slug.as_str().to_owned())
+            .collect();
+        return Err(DomainError::MaxInFlightTrainsReached {
+            concert_id: state.concert_id.as_str().to_owned(),
+            max_in_flight_trains: state.train_limits.max_in_flight_trains,
+            in_flight_trains,
+        });
     }
 
     Ok(())

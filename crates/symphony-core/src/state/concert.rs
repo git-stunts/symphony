@@ -11,7 +11,8 @@ use crate::metadata::SCHEMA_VERSION;
 use crate::model::identifiers::{issue_number_of, normalize_issue_key};
 use crate::model::{
     ClaimPayload, ConcertId, ConcertState, DagAdmission, DagContainer, DiscoveriesContainer,
-    IssueId, IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainSlug,
+    IssueId, IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainLimits,
+    TrainSlug,
 };
 
 /// A pre-boarded issue supplied via `init --boarded <issue>[=<merge_sha>]`.
@@ -34,6 +35,8 @@ pub struct InitInput {
     pub explicit_repo: Option<RepoSlug>,
     /// Operator `--sem-capacity` configuration.
     pub sem_capacities: BTreeMap<String, u64>,
+    /// Per-concert train backpressure and capacity limits (`train_limits`).
+    pub train_limits: TrainLimits,
     /// Managed worktrees base directory.
     pub worktrees_dir: String,
     /// Optional remote name for multi-clone coordination.
@@ -222,6 +225,8 @@ pub fn init_concert(
         input.admission,
     );
 
+    let train_limits = TrainLimits::new(input.train_limits.max_in_flight_trains)?;
+
     let mut seen_shas = BTreeSet::new();
     let mut merged_tasks = Vec::new();
     let mut train_list = Vec::new();
@@ -263,6 +268,7 @@ pub fn init_concert(
         roadmap: input.roadmap.filter(|s| !s.is_empty()),
         execution_repo: exec_repo,
         sem_capacities: input.sem_capacities,
+        train_limits,
         worktrees_dir: input.worktrees_dir,
         remote: input.remote.filter(|s| !s.is_empty()),
         base_branch: input.base_branch.clone(),
