@@ -1,6 +1,6 @@
 //! Pure conductor state transitions: `flip-train`, `mark-landed`, `eject`, and `reconcile`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{CoreError, DomainError, UsageError};
 use crate::graph::{
@@ -187,6 +187,10 @@ pub struct RecordReviewTransition {
 /// # Errors
 ///
 /// - Returns [`CoreError::Usage`] if deriving the next slug fails validation.
+/// - Returns [`DomainError::TrainEmpty`] if the active train has zero boarded issues.
+/// - Returns [`DomainError::TrainHasEjectionHolds`] if any issue boarded on the active train has
+///   an active entry in `state.ejection_holds` (matched case-insensitively on normalized issue
+///   keys).
 /// - Returns [`DomainError::TrainSlugAlreadyExists`] if the target slug is already used by
 ///   `active_train`, `in_flight_trains`, or `landed_trains`.
 pub fn apply_flip_train(
@@ -197,6 +201,8 @@ pub fn apply_flip_train(
         Some(slug) => slug.clone(),
         None => state.active_train.slug.next_slug()?,
     };
+
+    validate_flip_train_preconditions(state)?;
 
     let already_used = state.active_train.slug == next_slug
         || state.in_flight_trains.iter().any(|t| t.slug == next_slug)
@@ -237,6 +243,49 @@ pub fn apply_flip_train(
         new_active_train,
         state: next_state,
     })
+}
+
+fn validate_flip_train_preconditions(state: &ConcertState) -> Result<(), DomainError> {
+    let active_slug = state.active_train.slug.as_str();
+    let active_entries = state
+        .train_issues
+        .get(active_slug)
+        .map_or(&[][..], Vec::as_slice);
+    if active_entries.is_empty() {
+        return Err(DomainError::TrainEmpty {
+            concert_id: state.concert_id.as_str().to_owned(),
+            slug: active_slug.to_owned(),
+        });
+    }
+
+    let held_normalized: BTreeSet<String> = state
+        .ejection_holds
+        .iter()
+        .flat_map(|(key, hold)| [key.as_str(), hold.issue.as_str()])
+        .filter(|raw| !raw.is_empty())
+        .map(normalize_issue_key)
+        .collect();
+
+    if !held_normalized.is_empty() {
+        let mut held_by_norm = BTreeMap::new();
+        for entry in active_entries {
+            let norm = normalize_issue_key(&entry.issue);
+            if held_normalized.contains(&norm) {
+                held_by_norm
+                    .entry(norm)
+                    .or_insert_with(|| entry.issue.clone());
+            }
+        }
+        if !held_by_norm.is_empty() {
+            return Err(DomainError::TrainHasEjectionHolds {
+                concert_id: state.concert_id.as_str().to_owned(),
+                slug: active_slug.to_owned(),
+                held_issues: held_by_norm.into_values().collect(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// Plans the Git ancestry checks required before marking `train_slug` landed.

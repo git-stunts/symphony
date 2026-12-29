@@ -397,6 +397,18 @@ impl SeededConcert {
         merge_sha
     }
 
+    fn merge_into_main(&self, branch: &str) {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args(["merge", "--no-ff", "-m", &format!("land {branch}"), branch])
+                .status()
+                .expect("git merge into main")
+                .success()
+        );
+    }
+
     fn seed_claim(&self, concert_id: &str, issue: &str, issue_num: u64, holder: &str) {
         let parsed = symphony_core::model::IssueId::parse(issue).expect("qualified issue");
         let claim_ref = parsed.claim_ref();
@@ -457,7 +469,7 @@ fn flip_train_stacks_off_active_train_and_emits_expected_json() {
         &[],
         None,
     );
-    commit_file(&seeded.train_wt, "a.txt", "from train a\n", "work on a");
+    seeded.board_task("example/demo#1", 1, "a.txt", "from train a\n");
 
     let out_b = run_cli(
         &seeded.repo,
@@ -503,10 +515,15 @@ fn flip_train_supports_explicit_next_slug_and_z_to_t27_progression() {
         "flip2",
         "example/demo",
         "b",
-        &[("example/demo#1", "Task 1", 0)],
+        &[
+            ("example/demo#1", "Task 1", 0),
+            ("example/demo#2", "Task 2", 0),
+            ("example/demo#3", "Task 3", 0),
+        ],
         &[],
         None,
     );
+    seeded.board_task("example/demo#1", 1, "f1.txt", "task 1\n");
 
     let out_z = run_cli(
         &seeded.repo,
@@ -525,6 +542,7 @@ fn flip_train_supports_explicit_next_slug_and_z_to_t27_progression() {
     assert!(human_z.contains("in_flight:    train/flip2/b"));
     assert!(human_z.contains("active_train: train/flip2/z"));
 
+    seeded.board_task("example/demo#2", 2, "f2.txt", "task 2\n");
     let out_t27 = run_cli(
         &seeded.repo,
         &["flip-train", "--concert", "flip2", "--json"],
@@ -535,6 +553,7 @@ fn flip_train_supports_explicit_next_slug_and_z_to_t27_progression() {
         Some("t27")
     );
 
+    seeded.board_task("example/demo#3", 3, "f3.txt", "task 3\n");
     let out_t28 = run_cli(
         &seeded.repo,
         &["flip-train", "--concert", "flip2", "--json"],
@@ -559,6 +578,7 @@ fn flip_train_rejects_duplicate_slug_and_existing_branch() {
         &[],
         None,
     );
+    seeded.board_task("example/demo#1", 1, "a.txt", "task 1\n");
     let state_before = rev_parse(&seeded.repo, &seeded.concert_id.state_ref());
 
     // Duplicate active slug
@@ -605,12 +625,14 @@ fn mark_landed_supports_short_and_full_train_names_and_rejects_invalid_targets()
         &[],
         None,
     );
+    seeded.board_task("example/demo#1", 1, "a.txt", "task 1\n");
     assert_eq!(
         run_cli(&seeded.repo, &["flip-train", "--concert", "land1"])
             .status
             .code(),
         Some(0)
     );
+    seeded.merge_into_main("train/land1/a");
 
     // Land in-flight train 'a' using bare slug (JSON mode)
     let land_a = run_cli_with_env(

@@ -608,7 +608,52 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     state = parked.state;
     disc = parked.discoveries;
 
-    // Flip train a -> b, mark a landed, verify duplicate mark-landed & duplicate flip-train fail.
+    // Train a is now empty (only #1 had been boarded and was ejected) -> flip-train refuses.
+    let empty_flip = apply_flip_train(
+        &state,
+        &FlipTrainInput {
+            next_slug: None,
+            now: "2026-12-29T00:06:30Z".to_owned(),
+        },
+    )
+    .expect_err("cannot flip emptied train a");
+    assert!(matches!(
+        empty_flip,
+        CoreError::Domain(DomainError::TrainEmpty { .. })
+    ));
+
+    // Board independent task #5 onto train a, then flip train a -> b.
+    let c5 = plan_claim_next(
+        &ref_tr.dag_container,
+        &state,
+        &[],
+        &[],
+        &ClaimNextInput {
+            holder: "w5".to_owned(),
+            skip_normalized: BTreeSet::new(),
+            now: "2026-12-29T00:06:40Z".to_owned(),
+        },
+    )
+    .expect("claim #5");
+    assert_eq!(c5.selected.id, "EXAMPLE/JOIN#5");
+    let m5 = apply_merge_to_train(
+        &ref_tr.dag_container,
+        &c5.state,
+        std::slice::from_ref(&c5.claim),
+        &[],
+        &MergeToTrainInput {
+            issue: IssueId::parse("EXAMPLE/JOIN#5").expect("id"),
+            branch: c5.claim.branch.clone(),
+            merge_sha: sha1('5'),
+            claim: c5.claim.clone(),
+            train_max: 5,
+            now: "2026-12-29T00:06:50Z".to_owned(),
+        },
+    )
+    .expect("board #5");
+    state = m5.state;
+
+    // Flip train a -> b, board restored #1 on b, mark a landed, verify duplicate flip-train & mark-landed fail.
     let flipped = apply_flip_train(
         &state,
         &FlipTrainInput {
@@ -620,6 +665,44 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     assert_eq!(flipped.new_active_train.slug.as_str(), "b");
     assert_eq!(flipped.state.in_flight_trains.len(), 1);
     state = flipped.state;
+
+    let u1 = apply_unpark(
+        &state,
+        &UnparkInput {
+            issue: IssueId::parse("EXAMPLE/JOIN#1").expect("id"),
+            reason: None,
+            now: "2026-12-29T00:07:10Z".to_owned(),
+        },
+    )
+    .expect("unpark #1");
+    let c1b = plan_claim_next(
+        &ref_tr.dag_container,
+        &u1.state,
+        &[],
+        &[],
+        &ClaimNextInput {
+            holder: "w1".to_owned(),
+            skip_normalized: BTreeSet::new(),
+            now: "2026-12-29T00:07:20Z".to_owned(),
+        },
+    )
+    .expect("re-claim #1");
+    let m1b = apply_merge_to_train(
+        &ref_tr.dag_container,
+        &c1b.state,
+        std::slice::from_ref(&c1b.claim),
+        &[],
+        &MergeToTrainInput {
+            issue: IssueId::parse("EXAMPLE/JOIN#1").expect("id"),
+            branch: c1b.claim.branch.clone(),
+            merge_sha: sha1('b'),
+            claim: c1b.claim.clone(),
+            train_max: 5,
+            now: "2026-12-29T00:07:30Z".to_owned(),
+        },
+    )
+    .expect("board #1 on train b");
+    state = m1b.state;
 
     let dup_flip = apply_flip_train(
         &state,
