@@ -150,6 +150,8 @@ impl CliFixture {
                 self.plan.to_str().expect("utf8 plan"),
                 "--worktrees",
                 self.wt.to_str().expect("utf8 wt"),
+                "--max-in-flight-trains",
+                "2",
                 "--json",
             ],
         );

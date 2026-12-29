@@ -17,12 +17,14 @@ use symphony_core::graph::{
 };
 use symphony_core::json::{JsonObject, JsonValue, parse_json};
 use symphony_core::metadata::PROGRAM_NAME;
-use symphony_core::model::identifiers::{normalize_issue_key, parse_semaphore_capacity};
+use symphony_core::model::identifiers::{
+    normalize_issue_key, parse_max_in_flight_trains, parse_semaphore_capacity,
+};
 use symphony_core::model::{
-    ClaimPayload, ConcertId, ConcertState, DEFAULT_TRAIN_MAX_ISSUES, DagAdmission, DagContainer,
-    DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket, EjectedTaskRecord, EjectionHold,
-    IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo, TrainIssueRecord, TrainLimits,
-    TrainReviewRecord, TrainReviewStatus, TrainSlug,
+    ClaimPayload, ConcertId, ConcertState, DEFAULT_MAX_IN_FLIGHT_TRAINS, DEFAULT_TRAIN_MAX_ISSUES,
+    DagAdmission, DagContainer, DiscoveriesContainer, DiscoveryStatus, DiscoveryTicket,
+    EjectedTaskRecord, EjectionHold, IssueSelector, Oid, RepoSlug, TaskaliskDag, TrainInfo,
+    TrainIssueRecord, TrainLimits, TrainReviewRecord, TrainReviewStatus, TrainSlug,
 };
 use symphony_core::state::compute_train_review_status;
 use symphony_core::state::concert::{
@@ -41,7 +43,8 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--verify-cmd <cmd>] [--remote <name>]
+                         [--max-in-flight-trains <n>] [--adopt-train <branch>] [--boarded <csv>]
+                         [--verify-cmd <cmd>] [--remote <name>]
                          [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>] [--json]
 ";
 const STATUS_USAGE: &str = "usage: git symphony status --concert <id> [--json]\n";
@@ -526,6 +529,7 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
     let mut worktrees_dir: Option<String> = None;
     let mut base_branch: Option<String> = None;
     let mut train_slug_raw: Option<String> = None;
+    let mut max_in_flight_trains: Option<u64> = None;
     let mut remote: Option<String> = None;
     let mut adopt_train: Option<String> = None;
     let mut boarded_csv: Option<String> = None;
@@ -555,6 +559,10 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
             "--worktrees" => worktrees_dir = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--base" => base_branch = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--train" => train_slug_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--max-in-flight-trains" => {
+                let raw = next_opt_value(arg, args, &mut idx)?;
+                max_in_flight_trains = Some(parse_max_in_flight_trains(raw)?);
+            }
             "--remote" => remote = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--adopt-train" => adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
             "--boarded" => boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
@@ -605,6 +613,7 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
         train_max_issues_raw.as_deref(),
         train_max_files_raw.as_deref(),
         train_max_lines_raw.as_deref(),
+        max_in_flight_trains,
     )?;
 
     Ok(ParseOutcome::Args(InitArgs {
@@ -631,6 +640,7 @@ fn resolve_init_train_limits(
     max_issues_raw: Option<&str>,
     max_files_raw: Option<&str>,
     max_lines_raw: Option<&str>,
+    max_in_flight_trains: Option<u64>,
 ) -> Result<TrainLimits, CmdError> {
     let max_issues = match max_issues_raw {
         Some(raw) => parse_positive_train_limit("--train-max-issues", raw)?,
@@ -648,7 +658,9 @@ fn resolve_init_train_limits(
     let max_lines = max_lines_raw
         .map(|raw| parse_positive_train_limit("--train-max-lines", raw))
         .transpose()?;
-    Ok(TrainLimits::new(max_issues, max_files, max_lines)?)
+    let limits = TrainLimits::new(max_issues, max_files, max_lines)?;
+    Ok(limits
+        .with_max_in_flight_trains(max_in_flight_trains.unwrap_or(DEFAULT_MAX_IN_FLIGHT_TRAINS))?)
 }
 
 struct InitRollbackGuard<'a> {
@@ -1403,6 +1415,10 @@ fn build_status_state_fields(
     out.insert(
         String::from("active_train"),
         train_info_with_review_json(&state.active_train, active_review),
+    );
+    out.insert(
+        String::from("train_limits"),
+        state.effective_train_limits().to_json(),
     );
     out.insert(
         String::from("train_limits"),

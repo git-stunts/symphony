@@ -63,8 +63,8 @@ fn init_sample_state() -> ConcertState {
             train_worktree: "/tmp/wt/rev1/train-a".to_owned(),
             adopted_train: false,
             boarded: vec![BoardedIssueSpec {
-                selector: IssueSelector::parse("example/review#1").expect("sel"),
-                merge_sha: None,
+                selector: IssueSelector::parse("example/review#1").expect("selector"),
+                merge_sha: Some(sha1('0')),
             }],
             dag_source_kind: "dag-file".to_owned(),
             receipt: None,

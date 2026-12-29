@@ -69,7 +69,7 @@ test_wave_boundary_refuses_dependent_until_flip_and_allows_siblings() {
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert wb1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert wb1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --max-in-flight-trains 2 >/dev/null
 
     # Board U (#1) on train a.
     local cu wtu bru

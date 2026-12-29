@@ -235,6 +235,8 @@ fn wave_boundary_golden_refuses_child_preserves_claim_and_boards_after_flip_trai
             plan.to_str().unwrap(),
             "--worktrees",
             wt.to_str().unwrap(),
+            "--max-in-flight-trains",
+            "2",
             "--json",
         ],
     ));
@@ -377,6 +379,8 @@ fn wave_boundary_diamond_dag_and_adopted_transitive_prereq_enforce_clean_trains(
             plan.to_str().unwrap(),
             "--worktrees",
             wt.to_str().unwrap(),
+            "--max-in-flight-trains",
+            "2",
             "--json",
         ],
     ));

@@ -100,7 +100,9 @@ fn ejection_holds_block_join_until_prereq_restored_and_descendants_reconciled_in
             receipt: None,
             dag,
             admission,
-            train_limits: TrainLimits::default(),
+            train_limits: TrainLimits::default()
+                .with_max_in_flight_trains(2)
+                .expect("valid max_in_flight_trains"),
             now: "2026-12-29T00:00:00Z".to_owned(),
         },
         &[],
@@ -730,6 +732,13 @@ fn case_changed_refresh_keeps_claimed_hold_and_lifecycle_transitions_work() {
     .expect("board #1 on train b");
     state = m1b.state;
 
+    // Train a is still in-flight (cap = 1) -> bumping cap to 2 lets us exercise duplicate-slug check.
+    state.train_limits = Some(
+        state
+            .effective_train_limits()
+            .with_max_in_flight_trains(2)
+            .expect("cap 2"),
+    );
     let dup_flip = apply_flip_train(
         &state,
         &FlipTrainInput {

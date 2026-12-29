@@ -306,7 +306,7 @@ test_issue1_longer_chain_and_join_restore_reconcile_without_duplicate_claims() {
 
   (
     cd -- "$repo"
-    "$SYMPHONY_BIN" init --concert ejl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" >/dev/null
+    "$SYMPHONY_BIN" init --concert ejl1 --dag-file "$dag" --plan-file "$plan" --worktrees "$wt" --max-in-flight-trains 2 >/dev/null
 
     # Board A (#1), hold X (#5) aside temporarily so we can board B (#2) and C (#3).
     local ca wta bra ma shaa
@@ -624,7 +624,7 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
   # 1. Held boarded task refuses flip-train (even across DAG case change); reconcile unblocks flip-train.
   (
     cd -- "$repo1"
-    "$SYMPHONY_BIN" init --concert fgheld --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" >/dev/null
+    "$SYMPHONY_BIN" init --concert fgheld --dag-file "$dag" --plan-file "$plan" --worktrees "$wt1" --max-in-flight-trains 2 >/dev/null
     local ca wta bra ma shaa cu wtu bru cb wtb brb
     ca=$("$SYMPHONY_BIN" claim-next --concert fgheld --holder w1 --json)
     wta=$(jq -r '.worktree' <<<"$ca")
@@ -703,7 +703,7 @@ test_issue11_flip_train_refuses_held_boarded_tasks_and_unlocks_on_reconcile_or_e
   # 2. Ejecting held descendant on a non-empty train allows flip-train.
   (
     cd -- "$repo2"
-    "$SYMPHONY_BIN" init --concert fgejdesc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" >/dev/null
+    "$SYMPHONY_BIN" init --concert fgejdesc --dag-file "$dag" --plan-file "$plan" --worktrees "$wt2" --max-in-flight-trains 2 >/dev/null
     local ca wta bra ma shaa cu wtu bru cb wtb brb mb shab
     ca=$("$SYMPHONY_BIN" claim-next --concert fgejdesc --holder w1 --json)
     wta=$(jq -r '.worktree' <<<"$ca")

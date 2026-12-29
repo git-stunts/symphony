@@ -525,6 +525,15 @@ fn flip_train_supports_explicit_next_slug_and_z_to_t27_progression() {
         &[],
         None,
     );
+    // Allow 3 unlanded trains so this test exercises b -> z -> t27 -> t28 slug progression.
+    let mut st_prog = seeded.read_state();
+    st_prog.train_limits = Some(
+        st_prog
+            .effective_train_limits()
+            .with_max_in_flight_trains(3)
+            .expect("cap 3"),
+    );
+    seeded.write_state(&st_prog);
     seeded.board_task("example/demo#1", 1, "f1.txt", "task 1\n");
 
     let out_z = run_cli(

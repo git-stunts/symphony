@@ -86,7 +86,9 @@ fn init_from_dag(
             receipt: None,
             dag,
             admission: adm,
-            train_limits: TrainLimits::default(),
+            train_limits: TrainLimits::default()
+                .with_max_in_flight_trains(2)
+                .expect("valid max_in_flight_trains"),
             now: "2026-12-29T18:00:00Z".to_owned(),
         },
         &[],

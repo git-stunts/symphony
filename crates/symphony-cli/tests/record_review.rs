@@ -200,6 +200,68 @@ fn init_concert_fixture(
     (repo, wt, train_wt)
 }
 
+fn board_task_on_active_train(repo: &Path, cid: &str, file: &str, content: &str) -> String {
+    let claim = run_cli(
+        repo,
+        &[
+            "claim-next",
+            "--concert",
+            cid,
+            "--holder",
+            "rev-w1",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        claim.status.code(),
+        Some(0),
+        "claim-next failed: {}",
+        stderr_str(&claim)
+    );
+    let cjson = parse_stdout_json(&claim);
+    let issue = cjson
+        .get("issue")
+        .and_then(JsonValue::as_str)
+        .expect("issue")
+        .to_owned();
+    let wt = PathBuf::from(
+        cjson
+            .get("worktree")
+            .and_then(JsonValue::as_str)
+            .expect("worktree"),
+    );
+    let branch = cjson
+        .get("branch")
+        .and_then(JsonValue::as_str)
+        .expect("branch")
+        .to_owned();
+    commit_file(&wt, file, content, &format!("implement {issue}"));
+    let merge = run_cli(
+        repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            cid,
+            "--issue",
+            &issue,
+            "--branch",
+            &branch,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        merge.status.code(),
+        Some(0),
+        "merge-to-train failed: {}",
+        stderr_str(&merge)
+    );
+    parse_stdout_json(&merge)
+        .get("merge_sha")
+        .and_then(JsonValue::as_str)
+        .expect("merge_sha")
+        .to_owned()
+}
+
 fn write_json_ref(repo: &Path, reference: &str, payload: &str) {
     let mut hash = Command::new("git")
         .arg("-C")
@@ -626,7 +688,7 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     let tmp = TempDir::new("refusals");
     let (repo, _wt, train_wt) = init_concert_fixture(&tmp, "ref1", None);
     let main_head = git_ok(&repo, &["rev-parse", "--verify", "refs/heads/main"]);
-    let train_head = commit_file(&train_wt, "a.txt", "v1\n", "work on a");
+    let train_head = board_task_on_active_train(&repo, "ref1", "a.txt", "v1\n");
     let state_before = git_ok(&repo, &["rev-parse", "refs/symphony/concerts/ref1/state"]);
 
     // 1. Mismatched SHA (valid commit on main, not train HEAD) -> exit 1
@@ -721,11 +783,8 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     );
 
     // 5. Missing train branch ref -> fail closed with exit 1!
-    // Board one issue so train a is non-empty for flip-train (#11), flip a -> b,
-    // merge train/ref1/a to main so mark-landed (#13) can verify ancestry later,
+    // Flip a -> b, merge train/ref1/a to main so mark-landed (#13) can verify ancestry later,
     // then delete train/ref1/a's branch ref cleanly.
-    let _merge_sha = board_one_issue(&repo, "ref1", "w1", "boarded.txt");
-    let train_head = git_ok(&train_wt, &["rev-parse", "HEAD"]);
     assert_eq!(
         run_cli(&repo, &["flip-train", "--concert", "ref1"])
             .status
