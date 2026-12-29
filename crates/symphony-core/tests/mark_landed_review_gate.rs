@@ -42,6 +42,7 @@ fn make_state(policy: Option<ReviewPolicy>) -> ConcertState {
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: "train/rgc/a".to_owned(),
             train_worktree: "/tmp/wt/rgc/train-a".to_owned(),

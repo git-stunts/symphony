@@ -401,6 +401,16 @@ pub enum DomainError {
     /// Marking a train landed was refused because the train tip lacks a current `READY`
     /// review attestation for one or more required reviewers.
     ReviewGateFailed(Box<ReviewGateFailure>),
+    /// Task branch tip moved or verification context changed between pre-boarding
+    /// `verify_cmd` execution and the locked merge step.
+    VerifyTipMismatch {
+        /// Canonical issue identifier.
+        issue: String,
+        /// Worker branch name.
+        branch: String,
+        /// Actionable mismatch description including verified vs current tip SHAs.
+        detail: String,
+    },
 }
 
 impl fmt::Display for DomainError {
@@ -495,7 +505,8 @@ impl fmt::Display for DomainError {
             | Self::InvalidReviewVerdict { .. }
             | Self::ReviewShaMismatch { .. }
             | Self::TrainCommitsNotLanded { .. }
-            | Self::ReviewGateFailed(_) => self.fmt_train_and_review(f),
+            | Self::ReviewGateFailed(_)
+            | Self::VerifyTipMismatch { .. } => self.fmt_train_and_review(f),
         }
     }
 }
@@ -541,6 +552,14 @@ impl DomainError {
                 unreached.join("; ")
             ),
             Self::ReviewGateFailed(failure) => fmt_review_gate_failed(failure, f),
+            Self::VerifyTipMismatch {
+                issue,
+                branch,
+                detail,
+            } => write!(
+                f,
+                "merge-to-train: refusing to board {issue} ({branch}): {detail}"
+            ),
             _ => Ok(()),
         }
     }

@@ -283,6 +283,7 @@ impl SeededConcert {
             worktrees_dir: wt_root.to_string_lossy().into_owned(),
             remote: None,
             base_branch: String::from("main"),
+            verify_cmd: None,
             epoch: 1,
             created_at: FIXED_NOW.to_owned(),
             updated_at: FIXED_NOW.to_owned(),

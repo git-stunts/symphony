@@ -41,7 +41,7 @@ const INIT_USAGE: &str = "\
 usage: git symphony init --concert <id> [--roadmap <ref> | --dag-file <path> [--plan-file <path>]]
                          [--repo <owner/repo>] [--sem-capacity <name>=<n>]... [--allow-unadmitted-dag]
                          [--worktrees <dir>] [--base <branch>] [--train <slug>]
-                         [--adopt-train <branch>] [--boarded <csv>] [--remote <name>]
+                         [--adopt-train <branch>] [--boarded <csv>] [--verify-cmd <cmd>] [--remote <name>]
                          [--train-max-issues <n>] [--train-max-files <n>] [--train-max-lines <n>]
                          [--require-review <reviewer>]... [--no-review-gate] [--json]
 ";
@@ -502,6 +502,7 @@ struct InitArgs {
     remote: Option<String>,
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
+    verify_cmd: Option<String>,
     train_limits: TrainLimits,
     review_policy: ReviewPolicy,
     json_out: bool,
@@ -522,6 +523,7 @@ struct RawInitOpts {
     remote: Option<String>,
     adopt_train: Option<String>,
     boarded_csv: Option<String>,
+    verify_cmd_raw: Option<String>,
     train_max_issues_raw: Option<String>,
     train_max_files_raw: Option<String>,
     train_max_lines_raw: Option<String>,
@@ -565,6 +567,9 @@ fn parse_init_args(args: &[String]) -> Result<ParseOutcome<InitArgs>, CmdError> 
                 raw.adopt_train = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
             }
             "--boarded" => raw.boarded_csv = Some(next_opt_value(arg, args, &mut idx)?.to_owned()),
+            "--verify-cmd" => {
+                raw.verify_cmd_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
+            }
             "--train-max-issues" => {
                 raw.train_max_issues_raw = Some(next_opt_value(arg, args, &mut idx)?.to_owned());
             }
@@ -611,6 +616,13 @@ fn finalize_init_args(raw: RawInitOpts) -> Result<InitArgs, CmdError> {
         .map(RepoSlug::parse)
         .transpose()?;
     validate_dag_plan_file_args("init", raw.dag_file.as_deref(), raw.plan_file.as_deref())?;
+    let verify_cmd = match raw.verify_cmd_raw {
+        Some(cmd) if cmd.trim().is_empty() => {
+            return Err(CmdError::usage("init: --verify-cmd must not be empty"));
+        }
+        Some(cmd) => Some(cmd),
+        None => None,
+    };
     let train_limits = resolve_init_train_limits(
         raw.train_max_issues_raw.as_deref(),
         raw.train_max_files_raw.as_deref(),
@@ -632,6 +644,7 @@ fn finalize_init_args(raw: RawInitOpts) -> Result<InitArgs, CmdError> {
         remote: raw.remote,
         adopt_train: raw.adopt_train,
         boarded_csv: raw.boarded_csv,
+        verify_cmd,
         train_limits,
         review_policy,
         json_out: raw.json_out,
@@ -944,6 +957,7 @@ fn execute_locked_init<Out: Write>(
             worktrees_dir: worktrees_dir.to_owned(),
             remote: args.remote.clone(),
             base_branch: base_branch.to_owned(),
+            verify_cmd: args.verify_cmd.clone(),
             train_slug: train.slug.clone(),
             train_branch: train.branch.clone(),
             train_worktree: train.worktree.clone(),
@@ -1428,6 +1442,10 @@ fn build_status_state_fields(
     out.insert(
         String::from("remote"),
         JsonValue::from(state.remote.as_deref()),
+    );
+    out.insert(
+        String::from("verify_cmd"),
+        JsonValue::from(state.verify_cmd.as_deref()),
     );
     out.insert(
         String::from("active_train"),

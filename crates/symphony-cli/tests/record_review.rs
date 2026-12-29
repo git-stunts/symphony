@@ -510,27 +510,28 @@ fn record_review_resolves_short_and_full_sha_in_sha1_and_sha256_repos() {
     }
 }
 
-fn board_one_issue(repo: &Path, cid: &str, file: &str, contents: &str) -> String {
-    let cl = parse_stdout_json(&run_cli(
+fn board_one_issue(repo: &Path, cid: &str, holder: &str, file: &str) -> String {
+    let claim = parse_stdout_json(&run_cli(
         repo,
-        &["claim-next", "--concert", cid, "--holder", "w1", "--json"],
+        &["claim-next", "--concert", cid, "--holder", holder, "--json"],
     ));
-    let issue = cl
+    let issue = claim
         .get("issue")
         .and_then(JsonValue::as_str)
         .expect("issue")
         .to_owned();
-    let br = cl
+    let wt = PathBuf::from(
+        claim
+            .get("worktree")
+            .and_then(JsonValue::as_str)
+            .expect("worktree"),
+    );
+    let branch = claim
         .get("branch")
         .and_then(JsonValue::as_str)
         .expect("branch")
         .to_owned();
-    let wt = PathBuf::from(
-        cl.get("worktree")
-            .and_then(JsonValue::as_str)
-            .expect("worktree"),
-    );
-    let _ = commit_file(&wt, file, contents, &format!("implement {issue}"));
+    commit_file(&wt, file, "boarded work\n", &format!("implement {issue}"));
     let board = run_cli(
         repo,
         &[
@@ -540,32 +541,28 @@ fn board_one_issue(repo: &Path, cid: &str, file: &str, contents: &str) -> String
             "--issue",
             &issue,
             "--branch",
-            &br,
+            &branch,
             "--json",
         ],
     );
     assert_eq!(
         board.status.code(),
         Some(0),
-        "merge-to-train failed: {}",
+        "stderr: {}",
         stderr_str(&board)
     );
-    git_ok(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/train/{cid}/a"),
-        ],
-    )
+    parse_stdout_json(&board)
+        .get("merge_sha")
+        .and_then(JsonValue::as_str)
+        .expect("merge_sha")
+        .to_owned()
 }
-
 #[test]
 fn record_review_supports_in_flight_trains_and_tracks_their_staleness_independently() {
     // Oracle: Issue #12 acceptance — record-review & status work on active AND in-flight trains.
     let tmp = TempDir::new("inflight");
     let (repo, _wt, train_a_wt) = init_concert_fixture(&tmp, "fl1", None);
-    let head_a = board_one_issue(&repo, "fl1", "a.txt", "train a\n");
+    let head_a = board_one_issue(&repo, "fl1", "w1", "a.txt");
 
     // Flip train a -> b so a becomes in-flight and b becomes active.
     let flip = run_cli(&repo, &["flip-train", "--concert", "fl1", "--json"]);
@@ -640,7 +637,7 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     let (repo, _wt, train_wt) =
         init_concert_fixture_with_extra(&tmp, "ref1", None, &["--no-review-gate"]);
     let main_head = git_ok(&repo, &["rev-parse", "--verify", "refs/heads/main"]);
-    let train_head = board_one_issue(&repo, "ref1", "a.txt", "v1\n");
+    let train_head = board_one_issue(&repo, "ref1", "w1", "a.txt");
     let state_before = git_ok(&repo, &["rev-parse", "refs/symphony/concerts/ref1/state"]);
 
     // 1. Mismatched SHA (valid commit on main, not train HEAD) -> exit 1
@@ -735,7 +732,8 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     );
 
     // 5. Missing train branch ref -> fail closed with exit 1!
-    // Flip a -> b and land train/ref1/a onto main so we can delete its branch ref cleanly.
+    // Flip a -> b and merge train/ref1/a to main so mark-landed (#13) can verify ancestry later,
+    // then delete train/ref1/a's branch ref cleanly.
     assert_eq!(
         run_cli(&repo, &["flip-train", "--concert", "ref1"])
             .status
@@ -744,7 +742,7 @@ fn record_review_refuses_mismatched_sha_invalid_verdict_unknown_or_landed_train_
     );
     git_ok(
         &repo,
-        &["merge", "--no-ff", "-m", "land ref1 a", "train/ref1/a"],
+        &["merge", "--no-ff", "-m", "land train a", "train/ref1/a"],
     );
     git_ok(
         &repo,

@@ -353,6 +353,7 @@ fn seed_concert(
             worktrees_dir: wt_dir_str,
             remote: remote.map(str::to_owned),
             base_branch: String::from("main"),
+            verify_cmd: None,
             train_slug: slug,
             train_branch,
             train_worktree: train_wt,

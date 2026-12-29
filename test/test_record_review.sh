@@ -108,7 +108,7 @@ test_record_review_refusals_invalid_verdict_mismatched_sha_landed_and_missing_br
 
     # Flip train a -> b, merge train a into main, remove train a branch ref -> missing branch fails closed with exit 1.
     "$SYMPHONY_BIN" flip-train --concert rev2 >/dev/null
-    git merge --no-ff -m "land rev2 a" train/rev2/a >/dev/null
+    git merge --no-ff -m "land train a" train/rev2/a >/dev/null
     git worktree remove --force "$train_wt"
     git branch -D train/rev2/a >/dev/null
     if "$SYMPHONY_BIN" record-review --concert rev2 --train a --reviewer baker-street \

@@ -77,6 +77,7 @@ fn init_chain_concert(
             worktrees_dir: "/tmp/wt".to_owned(),
             remote: None,
             base_branch: "main".to_owned(),
+            verify_cmd: None,
             train_slug: TrainSlug::parse("a").expect("a"),
             train_branch: format!("train/{cid}/a"),
             train_worktree: format!("/tmp/wt/{cid}/train-a"),
