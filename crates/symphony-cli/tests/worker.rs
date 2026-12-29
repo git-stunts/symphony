@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1821,4 +1822,333 @@ fn worker_subcommand_help_and_usage_errors_return_exact_exit_codes() {
         .code(),
         Some(2)
     );
+}
+
+#[test]
+fn merge_park_and_reclaim_preserve_completed_result_when_remote_unavailable() {
+    // Oracle: PR #29 review (worker.rs:874) — remote cleanup failure after local completion must
+    // warn on stderr and preserve exit 0, JSON output, and task worktree tidying.
+    let tmp = TempDir::new("remote-down");
+    let (bare, clone_a, _clone_b) = setup_remote_pair(tmp.path());
+    seed_concert(
+        &clone_a,
+        &tmp.path().join("wt-a"),
+        "rdown",
+        STANDARD_DAG,
+        Some(STANDARD_PLAN),
+        BTreeMap::new(),
+        Some("origin"),
+    );
+    seed_concert(
+        &clone_a,
+        &tmp.path().join("wt-a2"),
+        "rdown2",
+        REPO_ONE_DAG,
+        Some(REPO_ONE_PLAN),
+        BTreeMap::new(),
+        Some("origin"),
+    );
+
+    // 1. Claim #1 (for merge-to-train), #3 (for park), and x/one#42 (for reclaim) while remote is reachable.
+    let claim1 = parse_stdout_json(&run_cli(
+        &clone_a,
+        &[
+            "claim-next",
+            "--concert",
+            "rdown",
+            "--holder",
+            "w1",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    ));
+    let wt1 = PathBuf::from(claim1.get("worktree").and_then(JsonValue::as_str).unwrap());
+    let br1 = claim1.get("branch").and_then(JsonValue::as_str).unwrap();
+    commit_file_in_wt(&wt1, "f1.txt", "done", "finish #1");
+
+    let _claim3 = parse_stdout_json(&run_cli(
+        &clone_a,
+        &[
+            "claim-next",
+            "--concert",
+            "rdown",
+            "--holder",
+            "w2",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    ));
+    let _claim_reclaim = parse_stdout_json(&run_cli(
+        &clone_a,
+        &[
+            "claim-next",
+            "--concert",
+            "rdown2",
+            "--holder",
+            "w3",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    ));
+
+    // Break the remote by removing the bare repository directory.
+    fs::remove_dir_all(&bare).expect("remove bare remote");
+
+    // 2. merge-to-train must succeed (exit 0), emit JSON, tidy task worktree, and warn on stderr.
+    let merge_out = run_cli(
+        &clone_a,
+        &[
+            "merge-to-train",
+            "--concert",
+            "rdown",
+            "--issue",
+            "example/demo#1",
+            "--branch",
+            br1,
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        merge_out.status.code(),
+        Some(0),
+        "merge-to-train must preserve exit 0 when remote cleanup fails; stderr={}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merge_json = parse_stdout_json(&merge_out);
+    assert_eq!(
+        merge_json.get("event").and_then(JsonValue::as_str),
+        Some("merge-to-train")
+    );
+    assert!(
+        String::from_utf8_lossy(&merge_out.stderr).contains("warning:"),
+        "expected remote cleanup warning on stderr"
+    );
+    assert!(!wt1.exists(), "clean task worktree must still be tidied");
+
+    // 3. park #3 while remote is broken must also preserve exit 0, JSON output, and warn on stderr.
+    let park_out = run_cli(
+        &clone_a,
+        &[
+            "park",
+            "--concert",
+            "rdown",
+            "--issue",
+            "example/demo#3",
+            "--kind",
+            "blocked",
+            "--reason",
+            "waiting on upstream",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        park_out.status.code(),
+        Some(0),
+        "park must preserve exit 0 when remote cleanup fails; stderr={}",
+        String::from_utf8_lossy(&park_out.stderr)
+    );
+    let park_json = parse_stdout_json(&park_out);
+    assert_eq!(
+        park_json.get("event").and_then(JsonValue::as_str),
+        Some("park")
+    );
+    assert!(
+        String::from_utf8_lossy(&park_out.stderr).contains("warning:"),
+        "expected remote cleanup warning on stderr for park"
+    );
+
+    // 4. reclaim x/one#42 while remote is broken must preserve exit 0, JSON output, and warn on stderr.
+    let reclaim_out = run_cli(
+        &clone_a,
+        &[
+            "reclaim",
+            "--concert",
+            "rdown2",
+            "--issue",
+            "x/one#42",
+            "--reason",
+            "worker died",
+            "--remote",
+            "origin",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        reclaim_out.status.code(),
+        Some(0),
+        "reclaim must preserve exit 0 when remote cleanup fails; stderr={}",
+        String::from_utf8_lossy(&reclaim_out.stderr)
+    );
+    let reclaim_json = parse_stdout_json(&reclaim_out);
+    assert_eq!(
+        reclaim_json.get("event").and_then(JsonValue::as_str),
+        Some("reclaim")
+    );
+    assert!(
+        String::from_utf8_lossy(&reclaim_out.stderr).contains("warning:"),
+        "expected remote cleanup warning on stderr for reclaim"
+    );
+}
+
+#[test]
+fn merge_to_train_preserves_pending_intent_on_post_merge_head_read_error_for_retry_recovery() {
+    // Oracle: PR #29 review (worker.rs:1663) — when git merge succeeds but post-merge rev-parse
+    // HEAD fails, pending-merge intent must remain so retry recovers the landed merge.
+    let tmp = TempDir::new("head-read-err");
+    let repo = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    setup_repo(&repo);
+    seed_concert(
+        &repo,
+        &wt_root,
+        "rec1",
+        STANDARD_DAG,
+        Some(STANDARD_PLAN),
+        BTreeMap::new(),
+        None,
+    );
+
+    let claim = parse_stdout_json(&run_cli(
+        &repo,
+        &[
+            "claim-next",
+            "--concert",
+            "rec1",
+            "--holder",
+            "w1",
+            "--json",
+        ],
+    ));
+    let task_wt = PathBuf::from(claim.get("worktree").and_then(JsonValue::as_str).unwrap());
+    let branch = claim.get("branch").and_then(JsonValue::as_str).unwrap();
+    commit_file_in_wt(&task_wt, "feat.txt", "work", "implement #1");
+
+    // Locate the real git binary and build a one-shot shim that fails the first
+    // `rev-parse --verify HEAD` right after `merge --no-ff`.
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("find git")
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    let shim_dir = tmp.path().join("shim-bin");
+    fs::create_dir_all(&shim_dir).expect("mkdir shim");
+    let merge_seen = tmp.path().join("merge-seen");
+    let fail_once = tmp.path().join("fail-once");
+    fs::write(&fail_once, "armed\n").expect("arm fault");
+
+    let shim_git = shim_dir.join("git");
+    let script = format!(
+        "#!/bin/sh\n\
+         real_git='{real_git}'\n\
+         merge_seen='{merge_seen}'\n\
+         fail_once='{fail_once}'\n\
+         case \" $* \" in\n\
+           *\" merge --no-ff \"*)\n\
+             \"$real_git\" \"$@\"\n\
+             rc=$?\n\
+             if [ \"$rc\" -eq 0 ]; then : > \"$merge_seen\"; fi\n\
+             exit \"$rc\"\n\
+             ;;\n\
+           *\" rev-parse --verify HEAD \"*)\n\
+             if [ -f \"$merge_seen\" ] && [ -f \"$fail_once\" ]; then\n\
+               rm -f \"$fail_once\"\n\
+               printf 'injected post-merge HEAD read failure\\n' >&2\n\
+               exit 1\n\
+             fi\n\
+             ;;\n\
+         esac\n\
+         exec \"$real_git\" \"$@\"\n",
+        real_git = real_git,
+        merge_seen = merge_seen.display(),
+        fail_once = fail_once.display(),
+    );
+    fs::write(&shim_git, script).expect("write shim git");
+    let mut perms = fs::metadata(&shim_git).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&shim_git, perms).expect("chmod +x shim");
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let shim_path = format!("{}:{base_path}", shim_dir.display());
+
+    // First attempt: git merge lands, then injected HEAD read fails -> non-zero exit.
+    let first = run_cli_with_env(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "rec1",
+            "--issue",
+            "example/demo#1",
+            "--branch",
+            branch,
+            "--json",
+        ],
+        &[("PATH", &shim_path)],
+    );
+    assert_ne!(
+        first.status.code(),
+        Some(0),
+        "first merge-to-train must fail due to injected HEAD read failure"
+    );
+
+    // Pending merge intent MUST still exist!
+    let git = GitAdapter::discover(&repo, fixed_clock()).unwrap();
+    let pending_refs = git
+        .list_refs(&["refs/symphony/concerts/rec1/pending-merges/"])
+        .unwrap();
+    assert_eq!(
+        pending_refs.len(),
+        1,
+        "pending merge intent must be preserved when merge completion is uncertain"
+    );
+
+    // Retry without fault: must recover the landed merge and complete boarding!
+    let retry = run_cli(
+        &repo,
+        &[
+            "merge-to-train",
+            "--concert",
+            "rec1",
+            "--issue",
+            "example/demo#1",
+            "--branch",
+            branch,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        retry.status.code(),
+        Some(0),
+        "retry merge-to-train must recover landed merge; stderr={}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let retry_json = parse_stdout_json(&retry);
+    assert_eq!(
+        retry_json.get("event").and_then(JsonValue::as_str),
+        Some("merge-to-train")
+    );
+    assert!(
+        git.list_refs(&["refs/symphony/concerts/rec1/pending-merges/"])
+            .unwrap()
+            .is_empty(),
+        "pending merge intent must be cleaned after recovery"
+    );
+    let state = ConcertState::from_json_str(
+        &git.ref_read_json("refs/symphony/concerts/rec1/state")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(state.merged_tasks.contains(&"example/demo#1".to_owned()));
 }

@@ -235,14 +235,6 @@ pub fn init_concert(
     let mut merged_tasks = Vec::new();
     let mut train_list = Vec::new();
     for spec in &input.boarded {
-        if let Some(sha) = &spec.merge_sha
-            && !seen_shas.insert(sha.as_str().to_owned())
-        {
-            return Err(DomainError::DuplicateBoardedMergeSha {
-                merge_sha: sha.as_str().to_owned(),
-            }
-            .into());
-        }
         let canonical = resolve_issue_selector(&dag_container, None, &[], &spec.selector)?;
         let id_str = canonical.as_str().to_owned();
         if !merged_tasks.contains(&id_str) {
@@ -252,6 +244,14 @@ pub fn init_concert(
             .iter()
             .any(|r: &TrainIssueRecord| r.issue == id_str)
         {
+            if let Some(sha) = &spec.merge_sha
+                && !seen_shas.insert(sha.as_str().to_owned())
+            {
+                return Err(DomainError::DuplicateBoardedMergeSha {
+                    merge_sha: sha.as_str().to_owned(),
+                }
+                .into());
+            }
             train_list.push(TrainIssueRecord {
                 issue: id_str,
                 issue_num: canonical.number(),

@@ -16,13 +16,14 @@ use symphony_core::error::{CoreError, DomainError, ExitCode, PortError, UsageErr
 use symphony_core::graph::{
     AdmissionPolicy, DagContainerSpec, build_admission_from_dag_only, build_dag_container,
 };
-use symphony_core::json::parse_json;
+use symphony_core::json::{JsonValue, parse_json};
 use symphony_core::model::{
     AdmissionLedger, ClaimPayload, ConcertId, ConcertState, DagContainer, DiscoveriesContainer,
     EjectionHoldStatus, IssueId, IssueSelector, MeterRequest, ObjectFormat, Oid,
     PendingMergeIntent, RefSlug, RepoSlug, TaskaliskDag, TrainSlug, normalize_issue_key,
     normalize_meters, parse_semaphore_capacity,
 };
+use symphony_core::sha256::sha256_text_line;
 
 #[test]
 fn golden_bash_concert_state_round_trips_with_exact_wire_schema() {
@@ -453,4 +454,113 @@ fn dag_container_sha256_matches_canonical_sorted_json_line() {
     let round_trip = DagContainer::from_json(&container.to_json()).expect("round trip dag");
     assert_eq!(round_trip.dag_sha256, container.dag_sha256);
     assert!(round_trip.is_admission_complete());
+}
+
+#[test]
+fn json_accepts_integral_floats_and_exponents_and_rejects_fractional_or_overflow() {
+    // Oracle: PR #29 review — RFC 8259 integral JSON numbers (1.0, 1e0) work where integers are expected.
+    for raw in ["1", "1.0", "1.00", "1e0", "1e+0", "1E-0"] {
+        let val = parse_json(raw).expect("valid json number");
+        assert_eq!(val.as_i64(), Some(1), "as_i64 failed for {raw}");
+        assert_eq!(val.as_u64(), Some(1), "as_u64 failed for {raw}");
+    }
+    assert_eq!(parse_json("2e3").expect("2e3").as_u64(), Some(2000));
+    assert_eq!(parse_json("-5.0").expect("-5.0").as_i64(), Some(-5));
+    assert_eq!(parse_json("-5.0").expect("-5.0").as_u64(), None);
+    assert_eq!(parse_json("-0.0").expect("-0.0").as_i64(), Some(0));
+    assert_eq!(parse_json("-0.0").expect("-0.0").as_u64(), Some(0));
+    assert_eq!(JsonValue::Float(1.0).as_i64(), Some(1));
+    assert_eq!(JsonValue::Float(1.0).as_u64(), Some(1));
+    assert_eq!(JsonValue::Float(1.5).as_i64(), None);
+
+    // Non-integral and out-of-range values must remain rejected.
+    for raw in ["1.5", "0.0000001", "1e20", "-1e20"] {
+        let val = parse_json(raw).expect("valid json number");
+        assert_eq!(val.as_i64(), None, "as_i64 must reject {raw}");
+        assert_eq!(val.as_u64(), None, "as_u64 must reject {raw}");
+    }
+
+    // End-to-end DAG wave and meter slots accept integral floats like 1.0 and 1e0.
+    let dag_raw = r#"{
+      "edges": { "declared": [] },
+      "nodes": [{ "id": "x/y#1", "title": "A", "state": "open", "status": "open", "wave": 1.0, "rank": 1e0 }]
+    }"#;
+    let dag = TaskaliskDag::from_json_str(dag_raw).expect("DAG with integral float wave/rank");
+    assert_eq!(dag.nodes[0].wave, 1);
+    assert_eq!(dag.nodes[0].rank, Some(1));
+
+    let meters = normalize_meters(Some(
+        &parse_json(r#"[{"name":"gpu","slots":1.0}]"#).expect("json"),
+    ))
+    .expect("meter slots 1.0 must be accepted");
+    assert_eq!(
+        meters,
+        vec![MeterRequest {
+            name: "gpu".to_owned(),
+            slots: 1,
+        }]
+    );
+
+    let frac_meter = normalize_meters(Some(
+        &parse_json(r#"[{"name":"gpu","slots":1.5}]"#).expect("json"),
+    ));
+    assert!(frac_meter.is_err(), "fractional meter slots must fail");
+}
+
+#[test]
+fn json_compact_serialization_matches_jq_number_canonicalization_and_dag_digest() {
+    // Oracle: jq 1.8 `jq -cS` decNumberToString canonicalization for DAG SHA-256 parity.
+    let cases = [
+        ("0", "0"),
+        ("-0", "-0"),
+        ("0.0", "0.0"),
+        ("-0.0", "-0.0"),
+        ("1", "1"),
+        ("1.0", "1.0"),
+        ("1e0", "1"),
+        ("1e1", "1E+1"),
+        ("1e20", "1E+20"),
+        ("0.000001", "0.000001"),
+        ("0.0000001", "1E-7"),
+        ("-0.0000001", "-1E-7"),
+        ("0.000000123", "1.23E-7"),
+        ("0.00000123", "0.00000123"),
+        ("1.23e-7", "1.23E-7"),
+        ("1.23e-6", "0.00000123"),
+        ("1.23e+2", "123"),
+        ("1.23e+5", "1.23E+5"),
+    ];
+    for (input, expected) in cases {
+        let parsed = parse_json(input).expect("valid number");
+        assert_eq!(
+            parsed.to_compact_string(),
+            expected,
+            "jq -cS parity mismatch for input {input}"
+        );
+    }
+
+    // Programmatic JsonValue::Float also canonicalizes small exponents compatibly with jq.
+    assert_eq!(JsonValue::Float(0.000_000_1).to_compact_string(), "1E-7");
+
+    // DAG digest matches `printf '%s\n' '{"edges":{"declared":[]},"nodes":[],"score":1E-7}' | sha256sum`.
+    let raw_dag = r#"{"nodes":[],"edges":{"declared":[]},"score":0.0000001}"#;
+    let dag = TaskaliskDag::from_json_str(raw_dag).expect("valid dag");
+    let adm =
+        build_admission_from_dag_only(&dag, &BTreeMap::new(), AdmissionPolicy::AllowUnadmitted);
+    let cid = ConcertId::parse("jq1").expect("cid");
+    let container = build_dag_container(
+        &DagContainerSpec {
+            concert_id: &cid,
+            roadmap: None,
+            source_kind: "dag-file",
+            receipt: None,
+            execution_repo: None,
+            captured_at: "2026-12-29T00:00:00Z",
+        },
+        dag,
+        adm,
+    );
+    let expected_compact = r#"{"edges":{"declared":[]},"nodes":[],"score":1E-7}"#;
+    assert_eq!(container.dag.raw_json.to_compact_string(), expected_compact);
+    assert_eq!(container.dag_sha256, sha256_text_line(expected_compact));
 }

@@ -498,3 +498,69 @@ fn multi_repo_scope_enforcement_and_ambiguous_numeric_selector_rejection() {
         CoreError::Domain(DomainError::ExecutionRepoChanged { .. })
     ));
 }
+
+#[test]
+fn extract_plan_admission_rejects_malformed_holds_field() {
+    // Oracle: PR #29 review — malformed plan `holds` (non-array or non-string element) must fail closed.
+    let dag_json = r#"{
+      "artifact_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "source": { "repository": "example/demo" },
+      "nodes": [
+        { "id": "example/demo#1", "title": "GPU task", "state": "open", "status": "open", "wave": 0, "rank": 1 }
+      ],
+      "edges": { "declared": [] }
+    }"#;
+    let dag = TaskaliskDag::from_json_str(dag_json).expect("valid dag");
+    let repo = RepoSlug::parse("example/demo").expect("repo");
+
+    let string_holds_plan = concat!(
+        r#"{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"ok":true,"artifact_hash":"1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        "\n",
+        r#"{"_schema":{"id":"taskalisk.node","version":"1.1.0"},"id":"example/demo#1","status":"open","holds":"host/gpu","meters":[]}"#,
+        "\n"
+    );
+    let err = extract_plan_admission(string_holds_plan, &dag, &BTreeMap::new(), Some(&repo))
+        .expect_err("non-array holds must fail closed");
+    assert!(
+        matches!(err, CoreError::Usage(UsageError::InvalidPayload { .. })),
+        "expected UsageError::InvalidPayload, got {err:?}"
+    );
+
+    let non_string_elem_plan = concat!(
+        r#"{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"ok":true,"artifact_hash":"1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        "\n",
+        r#"{"_schema":{"id":"taskalisk.frontier_node","version":"1.1.0"},"id":"example/demo#1","status":"open","holds":["host/gpu",123],"meters":[]}"#,
+        "\n"
+    );
+    let err_elem =
+        extract_plan_admission(non_string_elem_plan, &dag, &BTreeMap::new(), Some(&repo))
+            .expect_err("non-string holds element must fail closed");
+    assert!(
+        matches!(
+            err_elem,
+            CoreError::Usage(UsageError::InvalidPayload { .. })
+        ),
+        "expected UsageError::InvalidPayload, got {err_elem:?}"
+    );
+
+    // Absent and null holds continue to parse as empty holds.
+    let null_holds_plan = concat!(
+        r#"{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"ok":true,"artifact_hash":"1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        "\n",
+        r#"{"_schema":{"id":"taskalisk.node","version":"1.1.0"},"id":"example/demo#1","status":"open","holds":null,"meters":[]}"#,
+        "\n"
+    );
+    let ok_null = extract_plan_admission(null_holds_plan, &dag, &BTreeMap::new(), Some(&repo))
+        .expect("null holds must be accepted");
+    assert!(ok_null.nodes["example/demo#1"].holds.is_empty());
+
+    let absent_holds_plan = concat!(
+        r#"{"_schema":{"id":"taskalisk.plan","version":"1.5.0"},"ok":true,"artifact_hash":"1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        "\n",
+        r#"{"_schema":{"id":"taskalisk.node","version":"1.1.0"},"id":"example/demo#1","status":"open","meters":[]}"#,
+        "\n"
+    );
+    let ok_absent = extract_plan_admission(absent_holds_plan, &dag, &BTreeMap::new(), Some(&repo))
+        .expect("absent holds must be accepted");
+    assert!(ok_absent.nodes["example/demo#1"].holds.is_empty());
+}

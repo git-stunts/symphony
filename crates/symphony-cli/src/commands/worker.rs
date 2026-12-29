@@ -867,31 +867,62 @@ fn remote_release_claim_and_admission(
     claim_oid: &str,
     canonical_issue: &str,
     stderr: &mut dyn Write,
-) -> Result<(), CmdError> {
-    let deleted = git.remote_try_delete_claim_cas(remote, claim_ref, claim_oid)?;
-    if !deleted {
-        let _ = writeln!(
-            stderr,
-            "{PROGRAM_NAME}: warning: could not delete remote claim {claim_ref} on {remote}"
-        );
+) {
+    match git.remote_try_delete_claim_cas(remote, claim_ref, claim_oid) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = writeln!(
+                stderr,
+                "{PROGRAM_NAME}: warning: could not delete remote claim {claim_ref} on {remote}"
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "{PROGRAM_NAME}: warning: could not delete remote claim {claim_ref} on {remote}: {err}"
+            );
+            if let Some(rel) = claim_ref.strip_prefix("refs/symphony/claims/") {
+                let mirror = format!("refs/symphony/remote/{remote}/claims/{rel}");
+                if let Ok(Some(oid)) = git.ref_oid(&mirror) {
+                    let _ = git.ref_delete_cas(&mirror, &oid);
+                }
+            }
+        }
     }
 
     let mirror = remote_admission_mirror_ref(remote);
     for _ in 0..REMOTE_ADMISSION_RELEASE_ATTEMPTS {
-        let Some(rem_adm_oid) = git.remote_fetch_admission(remote)? else {
-            break;
+        let rem_adm_oid = match git.remote_fetch_admission(remote) {
+            Ok(Some(oid)) => oid,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "{PROGRAM_NAME}: warning: could not release remote admission for {canonical_issue} on {remote}: {err}"
+                );
+                break;
+            }
         };
         let ledger = read_admission_ledger(git, remote, Some(&rem_adm_oid));
         let Some(next_ledger) = ledger.without_claim(canonical_issue) else {
             break;
         };
         let msg = format!("symphony: release remote admission {canonical_issue}");
-        let new_adm_oid = git.ref_write_json_cas(
+        let new_adm_oid = match git.ref_write_json_cas(
             &mirror,
             &next_ledger.to_json().to_pretty_string(),
             Some(&rem_adm_oid),
             &msg,
-        )?;
+        ) {
+            Ok(oid) => oid,
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "{PROGRAM_NAME}: warning: could not update remote admission mirror for {canonical_issue} on {remote}: {err}"
+                );
+                break;
+            }
+        };
         let update = RemoteCasUpdate {
             source: Some(new_adm_oid),
             remote_ref: String::from(ADMISSION_REF),
@@ -900,10 +931,15 @@ fn remote_release_claim_and_admission(
         match git.remote_push_atomic_cas(remote, &[update]) {
             Ok(()) => break,
             Err(GitError::RemoteCasConflict { .. }) => {}
-            Err(other) => return Err(other.into()),
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "{PROGRAM_NAME}: warning: could not release remote admission for {canonical_issue} on {remote}: {err}"
+                );
+                break;
+            }
         }
     }
-    Ok(())
 }
 
 fn is_inside_managed_root(target: &Path, managed_root: &Path) -> bool {
@@ -1712,7 +1748,7 @@ fn persist_merge_and_release_claim(
             &active_claim.oid,
             canonical.as_str(),
             stderr,
-        )?;
+        );
     }
 
     tidy_clean_task_worktree(git, &loaded.state, task_wt)
@@ -2012,7 +2048,6 @@ fn execute_or_recover_merge(
             )));
         }
         Err(other) => {
-            let _ = rt.git.ref_delete_cas(pending_ref, &new_pending_oid);
             return Err(other.into());
         }
     };
@@ -2351,7 +2386,7 @@ fn locked_park(
                 &claim.oid,
                 canonical.as_str(),
                 stderr,
-            )?;
+            );
         }
     }
 
@@ -2540,7 +2575,7 @@ fn locked_reclaim(
             &active_claim.oid,
             &issue_id,
             stderr,
-        )?;
+        );
     }
 
     let branch_preserved = !branch.is_empty() && rt.git.branch_exists(&branch)?;
