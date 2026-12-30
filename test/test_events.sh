@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Event delivery through real concert refs with deterministic GitHub boundaries.
+set -euo pipefail
+shopt -s inherit_errexit
+TEST_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+TEST_SCRIPT_PATH="${TEST_DIR}/test_events.sh"
+export TEST_SCRIPT_PATH
+# shellcheck source=lib/harness.sh
+source "${TEST_DIR}/lib/harness.sh"
+
+setup_concert() {
+  root=$(make_temp_dir)
+  setup_repo "$root/repo"
+  write_dag_fixture "$root/dag"
+  write_plan_fixture "$root/plan"
+  cd -- "$root/repo"
+  export SYMPHONY_NOW=1700000000
+  "$SYMPHONY_BIN" init --concert c1 --dag-file "$root/dag" --plan-file "$root/plan" --worktrees "$root/wt" --json >/dev/null
+}
+
+feed() {
+  "$SYMPHONY_BIN" events --concert c1 --consumer east --json "$@"
+}
+
+ack() {
+  local token
+  token=$(jq -er .receipt <<<"$1")
+  feed --ack "$token" >/dev/null
+}
+
+test_shallow() {
+  setup_concert
+  local state origin first root_oid
+  state=refs/symphony/concerts/c1/state
+  origin="file://$root/repo"
+  root_oid=$(git rev-parse "$state")
+  "$SYMPHONY_BIN" claim-next --concert c1 --holder w1 --json >/dev/null
+  setup_repo "$root/shallow"
+  cd -- "$root/shallow"
+  git fetch --depth=1 "$origin" "$state:$state"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
+  grep -F 'shallow' "$root/error"
+  if git show-ref --verify --quiet refs/symphony-events/v1/c1/east; then return 1; fi
+  git fetch --unshallow "$origin" "$state:$state"
+  first=$(feed)
+  jq -e --arg root "$root_oid" '.coverage.state == "contiguous" and .sequence == 1 and .events[0].source == $root and (.events|length) >= 2' <<<"$first"
+}
+
+test_local() {
+  setup_concert
+  local first claim batch replay previous worktree branch
+  first=$(feed)
+  jq -e '.version == 1 and .consumer == "east" and .concert == "c1" and .repository == "example/demo" and .last_processed == null' <<<"$first"
+  claim=$("$SYMPHONY_BIN" claim-next --concert c1 --holder w1 --json)
+  worktree=$(jq -r .worktree <<<"$claim")
+  branch=$(jq -r .branch <<<"$claim")
+  commit_file_in_wt "$worktree" a "new" "worker"
+  "$SYMPHONY_BIN" merge-to-train --concert c1 --issue 1 --branch "$branch" --json >/dev/null
+  replay=$(feed)
+  [[ $replay == "$first" ]]
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --ack bad; then return 1; fi
+  ack "$first"
+  batch=$(feed)
+  if [[ ${SYMPHONY_EXPORT_FIXTURE:-} == 1 ]]; then
+    printf '%s\n' "$first" "$batch" >/evidence/artifacts/receipts.jsonl
+  fi
+  previous=$(jq -r .receipt <<<"$first")
+  jq -e --arg previous "$previous" '
+    .last_processed == $previous and .coverage.state == "contiguous" and .coverage.github == "not_requested" and
+    ([.events[].kind] | contains(["worker_completed","capacity_released","train_changed"])) and
+    (.events | all(.id | length > 0))' <<<"$batch"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --ack "$previous"; then return 1; fi
+  replay=$(feed)
+  [[ $replay == "$batch" ]]
+  ack "$batch"
+  feed | jq -e '.events == []'
+  # The receiver log remains addressable even after source ref cleanup.
+  git update-ref -d refs/symphony/concerts/c1/state
+  local retained
+  retained=$(git show "$previous:payload.json")
+  jq -e --argjson original "$first" '. == ($original | del(.receipt))' <<<"$retained"
+}
+
+remote() {
+  feed --pr 7 --head "$HEAD_SHA" --timeout 3 "$@"
+}
+
+setup_remote() {
+  setup_concert
+  export HEAD_SHA=1111111111111111111111111111111111111111
+  export ACTUAL_SHA=$HEAD_SHA
+  export OUTCOME=passed STATE=OPEN
+  cat >"$root/gh-wait" <<'WAIT'
+#!/bin/bash
+[[ $2 == https://github.com/example/demo/pull/7 && $3 == --head && $4 == "$HEAD_SHA" && $5 == --timeout && $6 == 3 ]] || exit 1
+if [[ $OUTCOME == reviewed ]]; then
+  [[ $# == 8 && $1 == review && $7 == --by && $8 == reviewer ]] || exit 1
+else
+  [[ $# == 6 && $1 == checks ]] || exit 1
+fi
+code=0
+case $OUTCOME in failed) code=1;; disconnected) code=9;; esac
+echo '{"event":"run","run":"one","seq":0}'
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"attach","run":"one","seq":2,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "waiting"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"event","run":"one","seq":3,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "waiting"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"stop","run":"one","seq":4,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "$OUTCOME"
+[[ ${FAULT:-} != truncated ]] || exit 0
+printf '{"event":"end","run":"%s","seq":5,"status":%s}\n' "${RUN_ID:-one}" "${END_CODE:-$code}"
+exit "${EXIT_CODE:-$code}"
+WAIT
+  cat >"$root/gh" <<'VIEW'
+#!/bin/bash
+[[ $1 == pr && $2 == view && $3 == https://github.com/example/demo/pull/7 ]] || exit 1
+printf '{"number":7,"headRefOid":"%s","state":"%s","reviewDecision":"APPROVED"}\n' "$ACTUAL_SHA" "$STATE"
+VIEW
+  chmod +x "$root/gh" "$root/gh-wait"
+  export PATH="$root:$PATH"
+  local received
+  received=$(feed)
+  ack "$received"
+}
+
+test_envelope() {
+  setup_remote
+  local batch fault
+  OUTCOME=failed
+  batch=$(remote)
+  jq -e '.health == "healthy" and .events[0].result == "failed"' <<<"$batch"
+  ack "$batch"
+  OUTCOME=passed
+  for fault in EXIT_CODE=130 FAULT=truncated RUN_ID=two END_CODE=130 WAKE_HEAD=2222222222222222222222222222222222222222; do
+    export "${fault?}"
+    batch=$(remote)
+    jq -e '.health == "gap" and (.events | all(.kind != "check_result"))' <<<"$batch"
+    ack "$batch"
+    unset "${fault%%=*}"
+  done
+}
+
+check_cursor() {
+  setup_concert
+  local state ref first tree later oid current blob
+  state=refs/symphony/concerts/c1/state
+  ref=refs/symphony-events/v1/c1/east
+  first=$(feed)
+  if [[ $1 == acknowledged ]]; then ack "$first"; fi
+  "$SYMPHONY_BIN" claim-next --concert c1 --holder w1 --json >/dev/null
+  later=$(git rev-parse "$state")
+  blob=$(git show "$ref:payload.json" | jq --arg later "$later" 'select(.cursor != $later) | .cursor=$later' -e | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  oid=$(git commit-tree "$tree" -m 'cursor moved to a later valid state')
+  git update-ref "$ref" "$oid"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json >/dev/null; then return 1; fi
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json --ack "$oid" >/dev/null; then return 1; fi
+  current=$(git rev-parse "$ref")
+  [[ $current == "$oid" ]]
+}
+
+test_pending_cursor() { check_cursor pending; }
+test_acknowledged_cursor() { check_cursor acknowledged; }
+
+test_corrupt() {
+  setup_concert
+  local ref blob tree oid original field current
+  ref=refs/symphony-events/v1/c1/east
+  original=$(feed)
+  for field in 'del(.version)' 'del(.sequence)' 'del(.events)' 'del(.events[0].id)' 'del(.cursor)' 'del(.coverage)' \
+      '.remote_id="bad"' '.merged_ids=[]' '.merged_ids={"bad":true}' '.merged_ids={("a"*64):false}'; do
+    blob=$(jq "del(.receipt) | $field" <<<"$original" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    oid=$(git commit-tree "$tree" -m 'malformed receipt')
+    git update-ref "$ref" "$oid"
+    if "$SYMPHONY_BIN" events --concert c1 --consumer east --json >/dev/null || "$SYMPHONY_BIN" events --concert c1 --consumer east --json --ack "$oid" >/dev/null; then return 1; fi
+    current=$(git rev-parse "$ref")
+    [[ $current == "$oid" ]]
+  done
+}
+
+test_identity() {
+  setup_remote
+  local ref tree oid
+  ref=refs/symphony/concerts/c1/state
+  local received
+  received=$(remote)
+  ack "$received"
+  tree=$(git rev-parse "$ref^{tree}")
+  oid=$(git commit-tree "$tree" -m 'recreated')
+  git update-ref "$ref" "$oid"
+  local fresh
+  fresh=$(remote)
+  jq -e '.duplicate == false and .coverage.state == "gap" and (.events|any(.kind == "check_result"))' <<<"$fresh"
+  ack "$fresh"
+}
+
+test_repository() {
+  setup_remote
+  local ref tree oid blob
+  ref=refs/symphony/concerts/c1/state
+  local received
+  received=$(remote)
+  ack "$received"
+  blob=$(git show "$ref:payload.json" | jq '.execution_repo = "example/other"' | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  oid=$(git commit-tree "$tree" -m 'replacement')
+  git update-ref "$ref" "$oid"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
+  grep -F 'repository changed' "$root/error"
+}
+
+test_merged() {
+  setup_remote
+  local batch
+  STATE=MERGED OUTCOME=reviewed
+  batch=$(remote --by reviewer)
+  jq -e '.events|any(.kind == "pr_merged" and .reviewer == null)' <<<"$batch"
+  ack "$batch"
+  OUTCOME=passed
+  remote | jq -e '[.events[].kind] == ["check_result"]'
+}
+
+test_gap_on_new_head() {
+  setup_remote
+  export ACTUAL_SHA=2222222222222222222222222222222222222222
+  local batch
+  export FAULT=truncated
+  batch=$(remote)
+  jq -e --arg head "$HEAD_SHA" --arg actual "$ACTUAL_SHA" '
+    .health == "gap" and .coverage.github == "gap" and
+    (.events|any(.kind == "superseded" and .head == $head and .actual == $actual)) and
+    (.events|any(.kind == "source_gap")) and (.events|all(.kind != "check_result"))' <<<"$batch"
+}
+
+test_remote() {
+  setup_remote
+  local batch replay
+  batch=$(remote)
+  jq -e '.events|any(.kind == "check_result" and .pr == 7 and .result == "passed")' <<<"$batch"
+  [[ $batch != *sentinel* ]]
+  ack "$batch"
+  export SYMPHONY_NOW=1700000060
+  batch=$(remote)
+  jq -e '.observed_at == "2023-11-14T22:14:20Z" and .duplicate == true and .events == []' <<<"$batch"
+  OUTCOME=reviewed
+  batch=$(remote --by reviewer)
+  jq -e '.events|any(.kind == "review_changed" and .result == "reviewed")' <<<"$batch"
+  ack "$batch"
+  OUTCOME=disconnected STATE=MERGED
+  batch=$(remote)
+  jq -e '.coverage.github == "gap" and .health == "gap" and (.events|any(.kind == "pr_merged"))' <<<"$batch"
+  replay=$(feed)
+  [[ $replay == "$batch" ]]
+  ack "$batch"
+  ACTUAL_SHA=2222222222222222222222222222222222222222
+  OUTCOME=passed STATE=OPEN
+  remote | jq -e --arg head "$HEAD_SHA" --arg actual "$ACTUAL_SHA" '
+    .health == "superseded" and (.events|any(.head == $head and .actual == $actual)) and
+    (.events|all(.kind != "check_result"))'
+}
+
+if [[ ${1:-} == --run ]]; then "$2"; exit; fi
+run_test test_shallow
+run_test test_local
+run_test test_gap_on_new_head
+run_test test_remote
+run_test test_pending_cursor
+run_test test_acknowledged_cursor
+run_test test_corrupt
+run_test test_envelope
+run_test test_identity
+run_test test_repository
+run_test test_merged
+finish_suite test_events.sh
