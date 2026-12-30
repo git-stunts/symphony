@@ -786,6 +786,23 @@ impl GitAdapter {
         Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
     }
 
+    /// Check the original commit headers, even when rev-list hides shallow parents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Git error if the commit cannot be read.
+    pub(crate) fn has_stored_parent(&self, commit: &str) -> Result<bool, GitError> {
+        let raw = self.run_checked(
+            &self.repo_dir,
+            &["--no-replace-objects", "cat-file", "commit", commit],
+        )?;
+        Ok(raw
+            .stdout
+            .split(|b| *b == b'\n')
+            .take_while(|line| !line.is_empty())
+            .any(|line| line.starts_with(b"parent ")))
+    }
+
     /// Returns the subject line (`%s`) of `commit`.
     ///
     /// # Errors
