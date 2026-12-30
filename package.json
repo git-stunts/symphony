@@ -1,5 +1,5 @@
 {
-  "name": "@git-stunts/symphony",
+  "name": "@taskalisk/symphony",
   "version": "1.0.0",
   "description": "--- title: git-symphony summary: Reference and quick-start guide for running git-locks-guarded rolling-frontier merge trains over Taskalisk issue-dag/2 DAGs. type: reference created: 2026-12-28T00:00:00-08:00 updated: 2026-12-28T07:40:00-08:00 visibility: public authors:   - James Ross   - Antigravity ---",
   "main": "index.js",
@@ -12,16 +12,16 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/git-stunts/symphony.git"
+    "url": "git+https://github.com/taskalisk/symphony.git"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "bugs": {
-    "url": "https://github.com/git-stunts/symphony/issues"
+    "url": "https://github.com/taskalisk/symphony/issues"
   },
-  "homepage": "https://github.com/git-stunts/symphony#readme",
+  "homepage": "https://github.com/taskalisk/symphony#readme",
   "private": "true",
   "devDependencies": {
     "@git-stunts/docker-guard": "^0.1.0"

@@ -10,7 +10,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
-repository = "https://github.com/git-stunts/symphony"
+repository = "https://github.com/taskalisk/symphony"
 publish = false
 
 [workspace.lints.rust]
