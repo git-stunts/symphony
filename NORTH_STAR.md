@@ -9,14 +9,20 @@ authors: [Codex]
 
 # Symphony’s north star
 
+> **People decide what should happen. Symphony determines what can safely happen next, makes it happen, and remembers enough to recover when it goes wrong.**
+
 Symphony aims to be a distributed operating system for software development.
-People choose the outcome, grant authority and set limits. Symphony coordinates
-autonomous workers until the changes land or a decision needs a person.
+Within the authority and limits people grant, it coordinates autonomous
+workers until the changes land or a decision needs a person.
 
 The test of that idea comes when something goes wrong. If one change fails
 review, the operator should be able to ask **what can still ship, what has to
 wait, and what will get it moving again?** Symphony should answer all three
 questions and carry out the authorized parts of the answer.
+
+**The delivery obligations survive.** A worker can disappear, a train can
+split and a planner can change. Symphony must still account for the work,
+its prerequisites, its acceptance criteria and the evidence needed to land it.
 
 ## Where planning ends and execution begins
 
@@ -68,19 +74,69 @@ share refs. Separate clones need explicit coordination through an agreed
 remote. Updating a Git ref cannot make an external action atomic, so recovery
 must also check what happened outside Git.
 
+### Can history outlive a concert?
 
-## Two graphs explain why work waits
+Consider a review that rejects a candidate before it lands. The rejection
+reaches the conductor after the merge. An audit needs four separate answers.
+
+| Question | Evidence to preserve |
+| --- | --- |
+| What had happened? | The reviewer's verdict and the candidate it addressed |
+| What had the conductor observed? | The versions it had received at decision time |
+| What did the conductor use? | The inputs recorded with the decision |
+| What was required? | The applicable policy, authority and evidence of satisfied gates |
+
+If policy required a fresh review check, a missing rejection in the local
+view cannot establish approval. Later evidence can change our understanding
+of the merge without changing what the conductor knew then.
+
+One design worth testing is a concert as a **causally bounded projection**
+of shared history. Its scope selects relevant tasks. Its causal frontier
+identifies the observations available for that decision, including their
+causal predecessors. Its policy determines which observations apply. Two
+concerts could share evidence and reach different decisions. Ending one
+concert would leave its history available to the next. A new concert could
+reuse an old test result if its inputs and policy still match. It would
+need its own authority to act.
+
+An operator looking at that history should be able to switch among four
+questions without confusing the answers.
+
+| View | Question |
+| --- | --- |
+| Live | What can we safely do now? |
+| Historical | What could we justify with the evidence we had then? |
+| Retrospective | What does later evidence tell us about that decision? |
+| Counterfactual | Given only what we knew then, what might a different policy have changed? |
+
+The [Git-WARP experiment](https://github.com/taskalisk/symphony/issues/75)
+should first mirror observations without changing execution. Disconnected
+workers could record discoveries, test local changes and continue work
+within existing grants. Two workers could also observe the same task as
+free. Combining their histories later cannot prevent a double claim.
+Exclusive work requires a current grant from the shared authority. Check
+its generation again before accepting a result. If authority cannot be
+confirmed, preserve the local work and defer publication.
+
+
+## Three graphs answer different questions
 
 A **concert** coordinates a selected part of the plan. Several concerts can
 share a repository. Each must still see prerequisites outside its own scope.
 
-The **dependency graph** records what a task needs. The **wait-for graph**
-records what is preventing progress right now. The arrows answer different
-questions in this illustrative example.
+| Graph | What does an edge mean? | What must Symphony check? |
+| --- | --- | --- |
+| Dependency | A prerequisite precedes its consumer. | Every required input is accounted for and the task plan is acyclic. |
+| Train | One atomic landing must precede another. | Grouping tasks preserves a feasible landing order. |
+| Wait-for | An action currently needs a resource, decision or observation. | The recorded conditions still explain the wait, including alternative ways to proceed. |
+
+In this illustrative example, A and B share one train. C and D share another.
 
 ```text
 Plan       A ──▶ B ──▶ C     B produces the schema that C consumes.
                  └───▶ D     D also needs that schema.
+
+Trains     [ A B ] ──▶ [ C D ]          One outstanding landing dependency.
 
 Runtime    C ──▶ database lock ──▶ X     X currently holds the lock.
 ```
@@ -98,6 +154,10 @@ must prove that its claim is still current before publishing a result.
 A cycle in the wait-for graph deserves investigation. If either of two workers
 can free the one slot a third worker needs, a cycle through just one holder
 does not prove deadlock. Show the alternatives before recommending intervention.
+Account for conditions that must all hold, any one of several compatible
+workers, a minimum number of slots, lease expiry, human decisions and evidence
+for a specific revision. A deadlock diagnosis must explain why no permitted
+sequence of transitions can restore progress under the stated assumptions.
 
 ## The DAG defines correctness. Train boundaries are an optimization.
 
@@ -114,6 +174,22 @@ One landing       [ A B C D ]
 Two landings      [ A B ] ──▶ [ C D ]
 Three landings    [ A ] ──▶ [ B ] ──▶ [ C D ]
 ```
+
+**Every proposed train partition must induce an acyclic graph of outstanding
+inter-train prerequisites.** Check this after boarding, splitting, consolidation,
+ejection, repair and reassignment, before publishing the new layout.
+
+To see why, put A and C on the first train and B and D on the second.
+Replace each task with its train and keep the dependencies that cross train
+boundaries. This graph contraction turns an acyclic task plan into a cycle.
+
+```text
+Train 1 [ A C ] ──▶ Train 2 [ B D ]     A must precede B.
+Train 2 [ B D ] ──▶ Train 1 [ A C ]     B must precede C.
+```
+
+Neither train can land first. Reject the layout and show both task edges.
+Moving C to the second train would restore a valid order.
 
 If B fails review, A can still land. Park B for repair and preserve C and D
 with their original changes, bases and reasons for waiting. When the repair
@@ -145,6 +221,33 @@ Keep these decisions in a deterministic core. Application code should request
 only the capabilities it needs. Adapters translate Git, planner, clock and
 review-provider observations into typed facts. Run the same workflows against
 controlled substitutes to reproduce failures and compare scheduling policies.
+
+## When the outcome is unknown
+
+Suppose GitHub accepts a merge, the connection drops and the conductor
+crashes. On restart, GitHub is unreachable. What can Symphony safely report?
+
+| Outcome | What the evidence establishes |
+| --- | --- |
+| Pending | The operation is queued or known to be in progress. |
+| Succeeded | The intended effect occurred. |
+| Failed | The attempt failed with a known result. |
+| Indeterminate | The effect may have occurred and the available evidence cannot settle it. |
+
+The merge is **indeterminate**. Preserve the request identity and candidate
+revision. Hold any retry that could duplicate the effect and any action that
+depends on its outcome. Continue independent work. Tell the operator what
+would resolve the uncertainty, such as a matching merge record and evidence
+that the target branch contains the delivered change.
+
+## When progress is guaranteed
+
+If the conductor keeps running and an authorized action stays eligible with
+its resources available, fair scheduling guarantees it eventually gets a
+turn. A stream of higher-priority arrivals must not starve it. This promises
+an attempt. Completion still depends on workers, reviewers
+and external services responding. A review that never arrives calls for a
+visible wait with an owner and a next step.
 
 ## What belongs in Symphony?
 
