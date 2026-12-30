@@ -1889,7 +1889,8 @@ fn locked_merge_to_train(
 
     let train_wt =
         verify_merge_branch_and_train(&rt.git, &loaded.state, &opts.concert_id, &branch)?;
-    let before_train_sha = rt.git.resolve_commit("HEAD", Some(&train_wt))?;
+    let train_ref = format!("refs/heads/{}", loaded.state.active_train.branch);
+    let before_train_sha = rt.git.resolve_commit(&train_ref, None)?;
     let task_tip_sha = rt
         .git
         .resolve_commit(&format!("refs/heads/{branch}"), None)?;
@@ -1916,6 +1917,8 @@ fn locked_merge_to_train(
         },
         verified,
     )?;
+    rt.git
+        .verify_checkout(&train_wt, &train_ref, &before_train_sha)?;
     let pending_ref = canonical.pending_merge_ref(&opts.concert_id);
     let merge_msg = format!(
         "symphony({}): board {canonical} ({branch})",
@@ -2339,6 +2342,12 @@ fn execute_or_recover_merge(
             task_tip_sha,
         )
     {
+        if intent.train_branch != state.active_train.branch {
+            return Err(CmdError::domain(format!(
+                "merge-to-train: pending merge targets {} instead of {}",
+                intent.train_branch, state.active_train.branch
+            )));
+        }
         if rt
             .git
             .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?

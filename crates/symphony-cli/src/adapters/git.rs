@@ -711,6 +711,46 @@ impl GitAdapter {
         self.run_stdout_trimmed(dir, &["rev-parse", "--verify", &spec])
     }
 
+    /// Checks the checkout targeted by a locked worktree operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] on Git failure, a foreign repository, a detached or
+    /// unexpected branch, or a tip change since the caller resolved the ref.
+    pub(crate) fn verify_checkout(
+        &self,
+        worktree: &Path,
+        reference: &str,
+        tip: &str,
+    ) -> Result<(), GitError> {
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        // A symbolic alias can resolve to the right tip while HEAD names a
+        // different branch. Check the direct target and final destination.
+        let direct = self.run_raw(
+            worktree,
+            &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+            None,
+            &[],
+        )?;
+        if !direct.status.success()
+            || direct.stdout.strip_suffix(b"\n") != Some(reference.as_bytes())
+            || self
+                .run_checked(worktree, &["symbolic-ref", "HEAD"])?
+                .stdout
+                != direct.stdout
+            || self.run_checked(worktree, &common)?.stdout
+                != self.run_checked(&self.repo_dir, &common)?.stdout
+            || self.resolve_commit("HEAD", Some(worktree))? != tip
+        {
+            return Err(GitError::UnexpectedCheckout {
+                worktree: worktree.to_owned(),
+                reference: reference.to_owned(),
+                tip: tip.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Returns the ordered parent commit OIDs of `commit`.
     ///
     /// # Errors
