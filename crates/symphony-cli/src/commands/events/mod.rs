@@ -54,7 +54,7 @@ fn deliver(opts: &Options) -> Result<Value> {
         ("last_processed".into(), Value::Null),
     ]);
     if let Some(oid) = &old {
-        let prior = parse_json(&git.payload_at(oid)?)?;
+        let prior = parse_json(&git.read_json_payload(oid)?)?;
         for key in ["version", "consumer", "concert"] {
             if prior.get(key) != record.get(key) {
                 return Err("incompatible event receipt".into());
@@ -117,7 +117,7 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
     let tip = git
         .ref_oid(&reference)?
         .ok_or("concert state unavailable")?;
-    let state = ConcertState::from_json_str(&git.payload_at(&tip)?)?;
+    let state = ConcertState::from_json_str(&git.read_json_payload(&tip)?)?;
     if state.concert_id != opts.concert {
         return Err("state identity mismatch".into());
     }

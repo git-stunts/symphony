@@ -1889,7 +1889,8 @@ fn locked_merge_to_train(
 
     let train_wt =
         verify_merge_branch_and_train(&rt.git, &loaded.state, &opts.concert_id, &branch)?;
-    let before_train_sha = rt.git.resolve_commit("HEAD", Some(&train_wt))?;
+    let train_ref = format!("refs/heads/{}", loaded.state.active_train.branch);
+    let before_train_sha = rt.git.resolve_commit(&train_ref, None)?;
     let task_tip_sha = rt
         .git
         .resolve_commit(&format!("refs/heads/{branch}"), None)?;
@@ -1916,6 +1917,8 @@ fn locked_merge_to_train(
         },
         verified,
     )?;
+    rt.git
+        .verify_checkout(&train_wt, &train_ref, &before_train_sha)?;
     let pending_ref = canonical.pending_merge_ref(&opts.concert_id);
     let merge_msg = format!(
         "symphony({}): board {canonical} ({branch})",
@@ -2309,6 +2312,23 @@ fn validate_merge_preconditions(
     }
 }
 
+fn read_pending_merge(
+    git: &GitAdapter,
+    reference: &str,
+) -> Result<Option<(String, PendingMergeIntent)>, CmdError> {
+    let Some(oid) = git.ref_oid(reference)? else {
+        return Ok(None);
+    };
+    // Inspect the same object used for CAS, even if the ref changes meanwhile.
+    let raw = git.read_json_payload(&oid)?;
+    let intent = PendingMergeIntent::from_json_str(&raw).map_err(|err| {
+        CmdError::domain(format!(
+            "merge-to-train: invalid pending intent at {oid}: {err}"
+        ))
+    })?;
+    Ok(Some((oid, intent)))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "write-ahead merge verification requires exact pre-merge snapshot tuple"
@@ -2325,12 +2345,11 @@ fn execute_or_recover_merge(
     pending_ref: &str,
     merge_msg: &str,
 ) -> Result<(String, Option<String>), CmdError> {
-    let mut pending_oid = rt.git.ref_oid(pending_ref)?;
+    let pending = read_pending_merge(&rt.git, pending_ref)?;
+    let mut pending_oid = pending.as_ref().map(|(oid, _)| oid.clone());
     let train_slug = state.active_train.slug.as_str();
 
-    if let Some(p_oid) = pending_oid.clone()
-        && let Some(raw) = rt.git.ref_read_json(pending_ref)?
-        && let Ok(intent) = PendingMergeIntent::from_json_str(&raw)
+    if let Some((p_oid, intent)) = pending
         && intent.matches_retry(
             state.concert_id.as_str(),
             train_slug,
@@ -2339,12 +2358,18 @@ fn execute_or_recover_merge(
             task_tip_sha,
         )
     {
+        if intent.train_branch != state.active_train.branch {
+            return Err(CmdError::domain(format!(
+                "merge-to-train: pending merge targets {} instead of {}",
+                intent.train_branch, state.active_train.branch
+            )));
+        }
         if rt
             .git
             .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?
         {
             if let Some(recovered) =
-                find_unique_recovered_merge(&rt.git, state, train_wt, &intent, task_tip_sha)
+                find_unique_recovered_merge(&rt.git, state, train_wt, &intent, task_tip_sha)?
             {
                 return Ok((recovered, Some(p_oid)));
             }
@@ -2427,21 +2452,15 @@ fn find_unique_recovered_merge(
     train_wt: &Path,
     intent: &PendingMergeIntent,
     task_tip_sha: &str,
-) -> Option<String> {
+) -> Result<Option<String>, GitError> {
     let range = format!("{}..HEAD", intent.before_train_sha);
-    let candidates = git
-        .rev_list_merges(&range, Some(train_wt))
-        .unwrap_or_default();
+    let candidates = git.rev_list_merges(&range, Some(train_wt))?;
     let train_slug = state.active_train.slug.as_str();
     let mut matches = Vec::new();
 
     for cand in candidates {
-        let parents = git
-            .commit_parents(&cand, Some(train_wt))
-            .unwrap_or_default();
-        let subject = git
-            .commit_subject(&cand, Some(train_wt))
-            .unwrap_or_default();
+        let parents = git.commit_parents(&cand, Some(train_wt))?;
+        let subject = git.commit_subject(&cand, Some(train_wt))?;
         let exact_parents = parents.len() == 2
             && parents.first().map(String::as_str) == Some(intent.before_train_sha.as_str())
             && parents.get(1).map(String::as_str) == Some(task_tip_sha);
@@ -2458,11 +2477,11 @@ fn find_unique_recovered_merge(
         }
     }
 
-    if matches.len() == 1 {
+    Ok(if matches.len() == 1 {
         matches.into_iter().next()
     } else {
         None
-    }
+    })
 }
 
 fn build_noop_merge_error(

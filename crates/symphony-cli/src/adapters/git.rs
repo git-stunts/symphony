@@ -499,10 +499,15 @@ impl GitAdapter {
         if !self.ref_exists(reference)? {
             return Ok(None);
         }
-        self.payload_at(reference).map(Some)
+        self.read_json_payload(reference).map(Some)
     }
 
-    pub(crate) fn payload_at(&self, reference: &str) -> Result<String, GitError> {
+    /// Read a required payload directly at the specified revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] for a missing or unreadable payload.
+    pub(crate) fn read_json_payload(&self, reference: &str) -> Result<String, GitError> {
         let spec = format!("{reference}:payload.json");
         let out = self.run_checked(&self.repo_dir, &["show", &spec])?;
         let text = String::from_utf8(out.stdout).map_err(|err| GitError::InvalidOutput {
@@ -713,6 +718,50 @@ impl GitAdapter {
         let dir = in_dir.unwrap_or(&self.repo_dir);
         let spec = format!("{rev}^{{commit}}");
         self.run_stdout_trimmed(dir, &["rev-parse", "--verify", &spec])
+    }
+
+    /// Checks the checkout targeted by a locked worktree operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] on Git failure, a foreign repository, a detached or
+    /// unexpected branch, or a tip change since the caller resolved the ref.
+    pub(crate) fn verify_checkout(
+        &self,
+        worktree: &Path,
+        reference: &str,
+        tip: &str,
+    ) -> Result<(), GitError> {
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        // A symbolic alias can resolve to the right tip while HEAD names a
+        // different branch. Check the direct target and final destination.
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"];
+        let direct = self.run_raw(worktree, &args, None, &[])?;
+        // Only status 1 means detached HEAD. Preserve fatal Git diagnostics.
+        if !direct.status.success() && direct.status.code() != Some(1) {
+            return Err(GitError::CommandFailed {
+                args: args.into_iter().map(String::from).collect(),
+                status: direct.status.code(),
+                stderr: String::from_utf8_lossy(&direct.stderr).into_owned(),
+            });
+        }
+        if !direct.status.success()
+            || direct.stdout.strip_suffix(b"\n") != Some(reference.as_bytes())
+            || self
+                .run_checked(worktree, &["symbolic-ref", "HEAD"])?
+                .stdout
+                != direct.stdout
+            || self.run_checked(worktree, &common)?.stdout
+                != self.run_checked(&self.repo_dir, &common)?.stdout
+            || self.resolve_commit("HEAD", Some(worktree))? != tip
+        {
+            return Err(GitError::UnexpectedCheckout {
+                worktree: worktree.to_owned(),
+                reference: reference.to_owned(),
+                tip: tip.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Returns the ordered parent commit OIDs of `commit`.

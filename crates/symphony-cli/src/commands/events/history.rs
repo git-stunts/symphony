@@ -41,7 +41,7 @@ pub(super) fn collect(
                 let issue = IssueId::parse(words.next().ok_or("missing task")?)?;
                 base.insert("issue".into(), issue.as_str().into());
                 if kind == "merged" {
-                    let snapshot = ConcertState::from_json_str(&git.payload_at(oid)?)?;
+                    let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
                     let head = snapshot
                         .train_issues
                         .values()
@@ -56,7 +56,7 @@ pub(super) fn collect(
                 emit(&mut batch, &base, "capacity_released");
             }
             Some("record-review") => {
-                let snapshot = ConcertState::from_json_str(&git.payload_at(oid)?)?;
+                let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
                 let review = words
                     .next()
                     .and_then(|slug| snapshot.train_reviews.get(slug))

@@ -660,6 +660,38 @@ test_issue4_noop_merge_strict_ancestor_cannot_inherit_other_task_sha() {
   )
 }
 
+assert_train_checkout_refused() {
+  local wt_path=$1 train=$2
+  shift 2
+  local tip checkout refs err rc actual_checkout actual_tip actual_refs
+  tip=$(git rev-parse "refs/heads/$train")
+  for checkout in HEAD refs/heads/scratch refs/heads/alias; do
+    if [[ $checkout == HEAD ]]; then
+      git -C "$wt_path" switch -q --detach "$tip"
+    elif [[ $checkout == refs/heads/alias ]]; then
+      git symbolic-ref "$checkout" "refs/heads/$train"
+      git -C "$wt_path" symbolic-ref HEAD "$checkout"
+    else
+      git -C "$wt_path" switch -q -c scratch "$tip"
+    fi
+    refs=$(git for-each-ref refs/heads refs/symphony)
+    rc=0
+    err=$("$SYMPHONY_BIN" "$@" 2>&1) || rc=$?
+    assert_eq 1 "$rc" "$1 rejects $checkout at the train tip"
+    assert_contains "$err" "refs/heads/$train" "diagnostic identifies expected train ref"
+    actual_checkout=$(git -C "$wt_path" symbolic-ref --quiet --no-recurse HEAD) || {
+      assert_eq 1 "$?" "detached symbolic ref status"
+      actual_checkout=HEAD
+    }
+    actual_tip=$(git -C "$wt_path" rev-parse HEAD)
+    actual_refs=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$checkout" "$actual_checkout" "checkout preserved"
+    assert_eq "$tip" "$actual_tip" "checkout tip preserved"
+    assert_eq "$refs" "$actual_refs" "branches, claims, pending merges, discoveries and state preserved"
+  done
+  git -C "$wt_path" symbolic-ref HEAD "refs/heads/$train"
+}
+
 test_issue4_genuine_merge_parents_and_retry_no_duplicate() {
   local tmp repo wt dag plan
   tmp=$(make_temp_dir)
@@ -687,8 +719,12 @@ test_issue4_genuine_merge_parents_and_retry_no_duplicate() {
     task_tip=$(git rev-parse "refs/heads/${br1}")
 
     local m1 sha1 p1 p2
+    assert_train_checkout_refused "$train_wt" train/noop3/a merge-to-train --concert noop3 --issue 1 --branch "$br1" --json
     m1=$("$SYMPHONY_BIN" merge-to-train --concert noop3 --issue 1 --branch "$br1" --json)
     sha1=$(jq -r '.merge_sha' <<<"$m1")
+    local boarded_tip
+    boarded_tip=$(git rev-parse refs/heads/train/noop3/a)
+    assert_eq "$sha1" "$boarded_tip" "recorded train received the merge"
     p1=$(git -C "$train_wt" rev-parse "${sha1}^1")
     p2=$(git -C "$train_wt" rev-parse "${sha1}^2")
     assert_eq "$before_train" "$p1" "merge first parent equals prior train tip"
@@ -975,8 +1011,12 @@ test_issue5_eject_valid_pair_and_duplicate_retry() {
 
     local train_wt="${wt}/ejok1/train-a"
     local ej_out rev_sha head_after_eject
+    assert_train_checkout_refused "$train_wt" train/ejok1/a eject --concert ejok1 --train a --issue 1 --merge-sha "$sha1" --reason "valid eject" --json
     ej_out=$("$SYMPHONY_BIN" eject --concert ejok1 --train a --issue 1 --merge-sha "${sha1:0:12}" --reason "valid eject" --json)
     rev_sha=$(jq -r '.revert_sha' <<<"$ej_out")
+    local reverted_tip
+    reverted_tip=$(git rev-parse refs/heads/train/ejok1/a)
+    assert_eq "$rev_sha" "$reverted_tip" "recorded train received the revert"
     head_after_eject=$(git -C "$train_wt" rev-parse HEAD)
     assert_jq_eq "$ej_out" '.merge_sha' "$sha1" "short merge SHA resolved to full commit ID"
     assert_eq "$rev_sha" "$head_after_eject" "train HEAD moved to revert commit"
@@ -1058,10 +1098,92 @@ test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
     blob=$(printf '%s\n' "$intent_json" | git hash-object -w --stdin)
     tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
     commit=$(git commit-tree "$tree" -m "pending merge intent")
-    git update-ref "refs/symphony/concerts/rec1/pending-merges/q/example/demo/1" "$commit"
+    local pending_ref=refs/symphony/concerts/rec1/pending-merges/q/example/demo/1
+    local stale refs_before refs_after rc=0 git_bin diagnostic
+    git_bin=$(command -v git)
+    git update-ref "$pending_ref" "$commit"
+
+    # Reject unreadable evidence before merging an otherwise eligible task.
+    mkdir "$tmp/payload-fault"
+    cat >"$tmp/payload-fault/git" <<'GIT'
+#!/usr/bin/env bash
+if [[ $* == "show $PINNED:payload.json" ]]; then
+  echo "injected pinned payload failure" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$tmp/payload-fault/git"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    diagnostic=$(PATH="$tmp/payload-fault:$PATH" REAL_GIT="$git_bin" PINNED="$commit" \
+      "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
+    assert_eq 1 "$rc" "refuse failed pinned payload read"
+    assert_contains "$diagnostic" "injected pinned payload failure" "preserve payload error"
+    refs_after=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$refs_before" "$refs_after" "failed read preserves all refs"
+
+    blob=$(printf '{' | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    stale=$(git commit-tree "$tree" -m "invalid intent")
+    git update-ref "$pending_ref" "$stale" "$commit"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    rc=0
+    "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "refuse invalid pending intent"
+    refs_after=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$refs_before" "$refs_after" "invalid intent preserves all refs"
+    git update-ref "$pending_ref" "$commit" "$stale"
 
     git -C "$train_wt" merge --no-ff --no-edit -m "$msg" "$b1" >/dev/null
     landed_sha=$(git -C "$train_wt" rev-parse HEAD)
+    rc=0
+    blob=$(jq '.train_branch="another-train"' <<<"$intent_json" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    stale=$(git commit-tree "$tree" -m "intent for another train branch")
+    git update-ref "$pending_ref" "$stale" "$commit"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "refuse recovery for a different train branch"
+    refs_after=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$refs_before" "$refs_after" "preserve mismatched intent and claims"
+    git update-ref "$pending_ref" "$commit" "$stale"
+    # Simulate a second candidate whose metadata Git cannot read. An unreadable
+    # candidate cannot establish that the landed merge is unique.
+    local fault alternate
+    alternate=$(git commit-tree "${landed_sha}^{tree}" -p "$before_sha" -p "$tip_sha" -m "$msg" -m "second candidate")
+    mkdir "$tmp/git-fault"
+    cat >"$tmp/git-fault/git" <<'GIT'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  "symbolic-ref --quiet --no-recurse HEAD") operation=head ;;
+  "rev-list --merges "*)
+    operation=list
+    if [[ $FAULT != list ]]; then
+      printf '%s\n' "$OTHER"
+    fi ;;
+  "rev-list --parents -n 1 $OTHER") operation=parents ;;
+  "show -s --format=%s $OTHER") operation=subject ;;
+  *) operation=pass ;;
+esac
+if [[ $operation == "$FAULT" ]]; then
+  echo "injected $FAULT failure" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$tmp/git-fault/git"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    for fault in parents subject head list; do
+      rc=0
+      diagnostic=$(PATH="$tmp/git-fault:$PATH" REAL_GIT="$git_bin" FAULT="$fault" OTHER="$alternate" \
+        "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
+      refs_after=$(git for-each-ref refs/heads refs/symphony)
+      assert_eq 1 "$rc" "fail closed on $fault read failure"
+      assert_contains "$diagnostic" "injected $fault failure" "preserve Git diagnostic"
+      assert_eq "$refs_before" "$refs_after" "preserve pending intent and claims on $fault failure"
+    done
+    assert_train_checkout_refused "$train_wt" train/rec1/a merge-to-train --concert rec1 --issue 1 --branch "$b1" --json
 
     # Retry merge-to-train recovers the exact verified merge commit without creating a second merge!
     local m_rec rec_sha head_after
