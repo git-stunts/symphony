@@ -4,7 +4,7 @@ TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
 ALL_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh test/test_claim_issue_selector.sh
 ENTRY_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh test/test_claim_issue_selector.sh
 
-.PHONY: lint lint-container rust-lint-container test test-container rust-test-container test-docker test-repeat install uninstall
+.PHONY: lint lint-container rust-lint-container test test-container rust-test-container test-docker test-repeat install install-bin install-skill uninstall
 
 lint:
 	python3 scripts/docker-run.py make lint-container
@@ -48,11 +48,22 @@ rust-test-container:
 test-repeat:
 	python3 scripts/docker-run.py bash -ec 'for i in 1 2 3; do printf "=== Repeat %d/3 ===\n" "$$i"; make test-container; done'
 
-install:
+install: install-bin
+	@if command -v sync-agents >/dev/null 2>&1; then \
+		$(MAKE) install-skill; \
+	else \
+		echo "warning: sync-agents not found on PATH; skipping skill install (copy skills/symphony to your agent skills directory manually)" >&2; \
+	fi
+
+install-bin:
 	cargo build --release --offline --locked --bin git-symphony
 	mkdir -p "$(PREFIX)/bin"
 	install -m 0755 "$(TARGET_DIR)/release/git-symphony" "$(PREFIX)/bin/git-symphony"
 	ln -sf git-symphony "$(PREFIX)/bin/symphony"
+
+install-skill:
+	command -v sync-agents >/dev/null 2>&1 || { echo "sync-agents not found on PATH; copy skills/symphony to your agent skills directory manually" >&2; exit 1; }
+	sync-agents --force-skill --skill "$(CURDIR)/skills/symphony"
 
 uninstall:
 	rm -f "$(PREFIX)/bin/git-symphony" "$(PREFIX)/bin/symphony"
