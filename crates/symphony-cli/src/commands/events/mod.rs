@@ -1,6 +1,7 @@
 //! Acknowledge one durable, consumer-specific batch at a time.
 mod history;
 mod options;
+mod receipt;
 mod remote;
 
 use std::error::Error;
@@ -60,6 +61,7 @@ fn deliver(opts: &Options) -> Result<Value> {
                 return Err("incompatible event receipt".into());
             }
         }
+        receipt::valid(&prior).ok_or("invalid receipt")?;
         record = prior.as_object().ok_or("invalid receipt")?.clone();
         let pending = record
             .get("pending")
@@ -90,6 +92,7 @@ fn deliver(opts: &Options) -> Result<Value> {
     }
 
     let events = observe(&git, opts, &mut record)?;
+    record.insert("observed_at".into(), clock.now_iso().into());
     let pending = !events.is_empty();
     record.insert("pending".into(), pending.into());
     record.insert("events".into(), Value::Array(events));
@@ -100,7 +103,6 @@ fn deliver(opts: &Options) -> Result<Value> {
             .and_then(|n| n.checked_add(1))
             .ok_or("invalid sequence")?;
         record.insert("sequence".into(), sequence.into());
-        record.insert("observed_at".into(), clock.now_iso().into());
         let receipt = git.ref_write_json_cas(
             &reference,
             &Value::Object(record.clone()).to_compact_string(),
@@ -125,6 +127,12 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
         .execution_repo
         .as_ref()
         .ok_or("concert has no execution repository")?;
+    if record
+        .get("repository")
+        .is_some_and(|r| r.as_str() != Some(repo.as_str()))
+    {
+        return Err("repository changed, select a new consumer".into());
+    }
     record.insert("repository".into(), repo.as_str().into());
     let previous = record
         .get("cursor")
@@ -132,6 +140,10 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
         .map(Oid::parse)
         .transpose()?;
     let mut batch = history::collect(git, &state, &tip, previous.as_ref())?;
+    if batch.health == "gap" {
+        record.remove("remote_id");
+        record.remove("merged_ids");
+    }
     let mut coverage = Object::from([
         (
             "state".into(),
@@ -160,20 +172,7 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
                 observed.health
             }),
         );
-        let fingerprint = sha256_hex(
-            Value::Array(observed.events.clone())
-                .to_compact_string()
-                .as_bytes(),
-        );
-        let duplicate = record.get("remote_id").and_then(Value::as_str) == Some(&fingerprint);
-        record.insert("duplicate".into(), duplicate.into());
-        record.insert("remote_id".into(), fingerprint.into());
-        if !duplicate || observed.health != "healthy" {
-            batch.events.extend(observed.events);
-        }
-        if batch.health == "healthy" {
-            batch.health = observed.health;
-        }
+        append_remote(&mut batch, observed, repo.as_str(), record)?;
     }
     record.insert("coverage".into(), Value::Object(coverage));
     record.insert("health".into(), batch.health.into());
@@ -181,7 +180,7 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
         if let Value::Object(fields) = e {
             fields.insert("repository".into(), repo.as_str().into());
             fields.insert("concert".into(), opts.concert.as_str().into());
-            let id = sha256_hex(Value::Object(fields.clone()).to_compact_string().as_bytes());
+            let id = receipt::digest(fields);
             fields.insert("id".into(), id.into());
         }
     }
@@ -191,4 +190,52 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
 struct Batch {
     health: &'static str,
     events: Vec<Value>,
+}
+
+fn append_remote(
+    batch: &mut Batch,
+    mut observed: Batch,
+    repo: &str,
+    record: &mut Object,
+) -> Result<()> {
+    for event in &mut observed.events {
+        if let Value::Object(o) = event {
+            o.insert("repository".into(), repo.into());
+        }
+    }
+    let fingerprint = sha256_hex(
+        Value::Array(observed.events.clone())
+            .to_compact_string()
+            .as_bytes(),
+    );
+    let duplicate = record.get("remote_id").and_then(Value::as_str) == Some(&fingerprint);
+    record.insert("duplicate".into(), duplicate.into());
+    record.insert("remote_id".into(), fingerprint.into());
+    if !duplicate || observed.health != "healthy" {
+        let mut merged = record
+            .get("merged_ids")
+            .map(|v| v.as_object().cloned().ok_or("invalid merged IDs"))
+            .transpose()?
+            .unwrap_or_default();
+        for event in observed.events {
+            if event.get("kind").and_then(Value::as_str) == Some("pr_merged")
+                && merged
+                    .insert(
+                        receipt::digest(event.as_object().ok_or("invalid merge")?),
+                        true.into(),
+                    )
+                    .is_some()
+            {
+                continue;
+            }
+            batch.events.push(event);
+        }
+        if !merged.is_empty() {
+            record.insert("merged_ids".into(), Value::Object(merged));
+        }
+    }
+    if batch.health == "healthy" {
+        batch.health = observed.health;
+    }
+    Ok(())
 }

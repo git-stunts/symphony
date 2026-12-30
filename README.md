@@ -234,7 +234,15 @@ Inspect the live claim before assuming a slot is free. Train and review
 observations include the relevant source commit. GitHub IDs identify a
 normalized result for one PR and head, not every underlying webhook.
 Consecutive identical successful observations set `duplicate` and produce
-no additional remote event. A review wake means a review was submitted.
+no additional remote event. The observation time still advances. A merge
+is reported once per PR and head across subscriptions. A gap in concert
+history resets duplicate detection. Choose a new consumer if the concert
+now targets a different repository. Damaged receipt fields or event IDs
+prevent replay and acknowledgement.
+
+The feed checks the gh-wait 1.1.0 snapshot stream, run identity, pinned
+revision, terminal record and process status. An interrupted or truncated
+stream reports a gap. A review wake means a review was submitted.
 It cannot establish approval.
 
 `health: gap` indicates interrupted or unavailable observation, an invalid

@@ -9,7 +9,7 @@ use symphony_core::model::{Oid, RepoSlug};
 
 const CAP: u64 = 1024 * 1024;
 
-fn invoke(command: &mut Command, budget: Duration) -> Option<(bool, String)> {
+fn invoke(command: &mut Command, budget: Duration) -> Option<(i32, String)> {
     let start = Instant::now();
     let mut child = command
         .env("GH_PROMPT_DISABLED", "1")
@@ -41,7 +41,7 @@ fn invoke(command: &mut Command, budget: Duration) -> Option<(bool, String)> {
         }
     };
     let (size, text) = result.ok()?;
-    (u64::try_from(size.ok()?).ok()? <= CAP).then_some((status.success(), text))
+    (u64::try_from(size.ok()?).ok()? <= CAP).then_some((status.code()?, text))
 }
 
 pub(super) fn wait(repo: &RepoSlug, request: &Subscription) -> Batch {
@@ -64,17 +64,12 @@ pub(super) fn wait(repo: &RepoSlug, request: &Subscription) -> Batch {
         cmd.args(["--by", by]);
     }
     let wait = invoke(&mut cmd, Duration::from_secs(request.timeout + 5));
-    let wake = wait.and_then(|(_, raw)| {
-        raw.lines()
-            .rev()
-            .filter_map(|l| parse_json(l).ok())
-            .find(|v| v.get("event").and_then(Value::as_str) == Some("result"))
-    });
+    let wake = wait.and_then(|(code, raw)| terminal(code, &raw, request, &url));
     let snapshot = invoke(
         Command::new("gh").args(["pr", "view", &url, "--json", "number,headRefOid,state"]),
         Duration::from_secs(15),
     )
-    .and_then(|(ok, s)| ok.then(|| parse_json(&s).ok()).flatten());
+    .and_then(|(ok, s)| (ok == 0).then(|| parse_json(&s).ok()).flatten());
     reconcile(request, &url, wake.as_ref(), snapshot.as_ref())
 }
 
@@ -135,6 +130,7 @@ fn reconcile(
         _ => batch("gap", fields.clone(), "source_gap", "unverified_wake"),
     };
     if state == Some("MERGED") {
+        fields.remove("reviewer");
         fields.insert("kind".into(), "pr_merged".into());
         batch.events.push(Value::Object(fields));
     }
@@ -148,4 +144,64 @@ fn batch(health: &'static str, mut fields: Object, kind: &str, result: &str) -> 
         health,
         events: vec![Value::Object(fields)],
     }
+}
+fn terminal(code: i32, raw: &str, request: &Subscription, url: &str) -> Option<Value> {
+    let rows = raw
+        .lines()
+        .map(parse_json)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    let [first, snapshots @ .., last] = rows.as_slice() else {
+        return None;
+    };
+    let run = first.get("run")?.as_str()?;
+    if run.is_empty()
+        || first.get("event")?.as_str()? != "run"
+        || first.get("seq")?.as_u64()? != 0
+        || last.get("event")?.as_str()? != "end"
+        || last.get("status")?.as_i64()? != i64::from(code)
+    {
+        return None;
+    }
+    for (seq, row) in (2..).zip(rows.iter().skip(1)) {
+        if row.get("run")?.as_str()? != run || row.get("seq")?.as_u64()? != seq {
+            return None;
+        }
+    }
+    let (stop, prior) = snapshots.split_last()?;
+    for row in snapshots {
+        let schema = row.get("_schema")?;
+        if row.get("event")?.as_str()? != "result"
+            || schema.get("id")?.as_str()? != "gh-wait.snapshot"
+            || schema.get("version")?.as_str()? != "1.1.0"
+            || row.get("pr")?.as_str()? != url
+            || row.get("head")?.as_str()? != request.head.as_str()
+        {
+            return None;
+        }
+    }
+    for row in prior {
+        if row.get("outcome")?.as_str()? != "waiting" || row.get("trigger")?.as_str()? == "stop" {
+            return None;
+        }
+    }
+    if stop.get("trigger")?.as_str()? != "stop" {
+        return None;
+    }
+    let outcome = stop.get("outcome")?.as_str()?;
+    let expected = match outcome {
+        "passed" | "reviewed" => 0,
+        "failed" | "no_success" => 1,
+        "unavailable" => 2,
+        "superseded" => 5,
+        "closed" => 6,
+        "timeout" => 8,
+        "disconnected" => 9,
+        "interrupted" => 130,
+        _ => return None,
+    };
+    if matches!(expected, 0 | 1 | 6) && stop.get("actual")?.as_str()? != request.head.as_str() {
+        return None;
+    }
+    (code == expected).then(|| stop.clone())
 }

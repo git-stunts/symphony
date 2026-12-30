@@ -67,16 +67,21 @@ remote() {
   feed --pr 7 --head "$HEAD_SHA" --timeout 3 "$@"
 }
 
-test_remote() {
+setup_remote() {
   setup_concert
-  local batch replay
   export HEAD_SHA=1111111111111111111111111111111111111111
   export ACTUAL_SHA=$HEAD_SHA
   export OUTCOME=passed STATE=OPEN
   cat >"$root/gh-wait" <<'WAIT'
 #!/bin/bash
 [[ $2 == https://github.com/example/demo/pull/7 && $3 == --head && $4 == "$HEAD_SHA" && $5 == --timeout && $6 == 3 ]] || exit 1
-printf '{"event":"result","pr":"%s","head":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "$OUTCOME"
+code=0
+case $OUTCOME in failed) code=1;; disconnected) code=9;; esac
+echo '{"event":"run","run":"one","seq":0}'
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"stop","run":"one","seq":2,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "$OUTCOME"
+[[ ${FAULT:-} != truncated ]] || exit 0
+printf '{"event":"end","run":"%s","seq":3,"status":%s}\n' "${RUN_ID:-one}" "${END_CODE:-$code}"
+exit "${EXIT_CODE:-$code}"
 WAIT
   cat >"$root/gh" <<'VIEW'
 #!/bin/bash
@@ -85,14 +90,96 @@ printf '{"number":7,"headRefOid":"%s","state":"%s","reviewDecision":"APPROVED"}\
 VIEW
   chmod +x "$root/gh" "$root/gh-wait"
   export PATH="$root:$PATH"
-  batch=$(feed)
+  local received
+  received=$(feed)
+  ack "$received"
+}
+
+test_envelope() {
+  setup_remote
+  local batch fault
+  OUTCOME=failed
+  batch=$(remote)
+  jq -e '.health == "healthy" and .events[0].result == "failed"' <<<"$batch"
   ack "$batch"
+  OUTCOME=passed
+  for fault in EXIT_CODE=130 FAULT=truncated RUN_ID=two END_CODE=130 WAKE_HEAD=2222222222222222222222222222222222222222; do
+    export "${fault?}"
+    batch=$(remote)
+    jq -e '.health == "gap" and (.events | all(.kind != "check_result"))' <<<"$batch"
+    ack "$batch"
+    unset "${fault%%=*}"
+  done
+}
+
+test_corrupt() {
+  setup_concert
+  local ref blob tree oid original field current
+  ref=refs/symphony-events/v1/c1/east
+  original=$(feed)
+  for field in version sequence events 'events[0].id' cursor coverage; do
+    blob=$(jq "del(.receipt, .$field)" <<<"$original" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    oid=$(git commit-tree "$tree" -m 'malformed receipt')
+    git update-ref "$ref" "$oid"
+    if "$SYMPHONY_BIN" events --concert c1 --consumer east --json >/dev/null || "$SYMPHONY_BIN" events --concert c1 --consumer east --json --ack "$oid" >/dev/null; then return 1; fi
+    current=$(git rev-parse "$ref")
+    [[ $current == "$oid" ]]
+  done
+}
+
+test_identity() {
+  setup_remote
+  local ref tree oid
+  ref=refs/symphony/concerts/c1/state
+  local received
+  received=$(remote)
+  ack "$received"
+  tree=$(git rev-parse "$ref^{tree}")
+  oid=$(git commit-tree "$tree" -m 'recreated')
+  git update-ref "$ref" "$oid"
+  local fresh
+  fresh=$(remote)
+  jq -e '.duplicate == false and .coverage.state == "gap" and (.events|any(.kind == "check_result"))' <<<"$fresh"
+  ack "$fresh"
+}
+
+test_repository() {
+  setup_remote
+  local ref tree oid blob
+  ref=refs/symphony/concerts/c1/state
+  local received
+  received=$(remote)
+  ack "$received"
+  blob=$(git show "$ref:payload.json" | jq '.execution_repo = "example/other"' | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  oid=$(git commit-tree "$tree" -m 'replacement')
+  git update-ref "$ref" "$oid"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
+  grep -F 'repository changed' "$root/error"
+}
+
+test_merged() {
+  setup_remote
+  local batch
+  STATE=MERGED OUTCOME=reviewed
+  batch=$(remote --by reviewer)
+  jq -e '.events|any(.kind == "pr_merged" and .reviewer == null)' <<<"$batch"
+  ack "$batch"
+  OUTCOME=passed
+  remote | jq -e '[.events[].kind] == ["check_result"]'
+}
+
+test_remote() {
+  setup_remote
+  local batch replay
   batch=$(remote)
   jq -e '.events|any(.kind == "check_result" and .pr == 7 and .result == "passed")' <<<"$batch"
   [[ $batch != *sentinel* ]]
   ack "$batch"
+  export SYMPHONY_NOW=1700000060
   batch=$(remote)
-  jq -e '.duplicate == true and .events == []' <<<"$batch"
+  jq -e '.observed_at == "2023-11-14T22:14:20Z" and .duplicate == true and .events == []' <<<"$batch"
   OUTCOME=reviewed
   batch=$(remote --by reviewer)
   jq -e '.events|any(.kind == "review_changed" and .result == "reviewed")' <<<"$batch"
@@ -113,4 +200,9 @@ VIEW
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_local
 run_test test_remote
+run_test test_corrupt
+run_test test_envelope
+run_test test_identity
+run_test test_repository
+run_test test_merged
 finish_suite test_events.sh
