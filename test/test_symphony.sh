@@ -1107,13 +1107,17 @@ test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
     mkdir "$tmp/payload-fault"
     cat >"$tmp/payload-fault/git" <<'GIT'
 #!/usr/bin/env bash
-if [[ $FAULT != payload && $* == "rev-parse --verify --quiet $PENDING" ]]; then
+if [[ $FAULT == replacement && $1 == update-ref && $2 == "$PENDING" ]]; then
+  echo "injected replacement failure" >&2
+  exit 128
+fi
+if [[ $FAULT != replacement && $FAULT != payload && $* == "rev-parse --verify --quiet $PENDING" ]]; then
   if [[ $FAULT == empty ]]; then exit 0; fi
   echo "injected $FAULT failure" >&2
   if [[ $FAULT == signal ]]; then kill -TERM "$$"; fi
   exit 128
 fi
-if [[ $* == "show $PINNED:payload.json" ]]; then
+if [[ $FAULT == payload && $* == "show $PINNED:payload.json" ]]; then
   echo "injected payload failure" >&2
   exit 128
 fi
@@ -1122,7 +1126,7 @@ GIT
     chmod +x "$tmp/payload-fault/git"
     refs_before=$(git for-each-ref refs/heads refs/symphony)
     local fault
-    for fault in lookup signal empty payload; do
+    for fault in lookup signal empty payload replacement; do
       rc=0
       diagnostic=$(PATH="$tmp/payload-fault:$PATH" REAL_GIT="$git_bin" PINNED="$commit" PENDING="$pending_ref" FAULT="$fault" \
         "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
@@ -1133,7 +1137,7 @@ GIT
         assert_contains "$diagnostic" "injected $fault failure" "preserve $fault error"
       fi
       refs_after=$(git for-each-ref refs/heads refs/symphony)
-      assert_eq "$refs_before" "$refs_after" "failed $fault read preserves all refs"
+      assert_eq "$refs_before" "$refs_after" "failed $fault preserves all refs"
     done
 
     blob=$(printf '{' | git hash-object -w --stdin)
@@ -1172,6 +1176,7 @@ set -eu
 case "$*" in
   "symbolic-ref --quiet --no-recurse HEAD") operation=head ;;
   "rev-list --merges "*)
+    if [[ $3 != "$RANGE" ]]; then echo "unexpected recovery range $3" >&2; exit 128; fi
     operation=list
     if [[ $FAULT != list ]]; then
       printf '%s\n' "$OTHER"
@@ -1190,7 +1195,7 @@ GIT
     refs_before=$(git for-each-ref refs/heads refs/symphony)
     for fault in parents subject head list; do
       rc=0
-      diagnostic=$(PATH="$tmp/git-fault:$PATH" REAL_GIT="$git_bin" FAULT="$fault" OTHER="$alternate" \
+      diagnostic=$(PATH="$tmp/git-fault:$PATH" REAL_GIT="$git_bin" FAULT="$fault" OTHER="$alternate" RANGE="$before_sha..$landed_sha" \
         "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
       refs_after=$(git for-each-ref refs/heads refs/symphony)
       assert_eq 1 "$rc" "fail closed on $fault read failure"
