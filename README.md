@@ -245,13 +245,18 @@ history resets duplicate detection. Choose a new consumer if the concert
 now targets a different repository. Damaged receipt fields or event IDs
 prevent replay and acknowledgement. Both pending and acknowledged records
 carry an integrity checksum over the entire compact JSON payload except the
-checksum itself. This detects accidental changes, including a misplaced
+checksum itself. To verify a pending CLI response, remove both `receipt`
+(the commit ID added after persistence) and `integrity`. Compute SHA-256
+over the remaining compact JSON in sorted key order without a trailing
+newline and compare the hex digest with `integrity`.
+This detects accidental changes, including a misplaced
 cursor. It assumes trusted local writers. Anyone who can rewrite the ref can
 recompute the checksum or restore an older record.
 
 The feed checks the gh-wait 1.1.0 snapshot stream, run identity, pinned
 revision, terminal record and process status. An interrupted or truncated
-stream reports a gap. A review wake means a review was submitted.
+stream reports a gap even when the PR snapshot also reports a new head.
+A review wake means a review was submitted.
 It cannot establish approval.
 
 `health: gap` indicates interrupted or unavailable observation, an invalid

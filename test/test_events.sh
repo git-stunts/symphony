@@ -101,9 +101,11 @@ fi
 code=0
 case $OUTCOME in failed) code=1;; disconnected) code=9;; esac
 echo '{"event":"run","run":"one","seq":0}'
-printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"stop","run":"one","seq":2,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "$OUTCOME"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"attach","run":"one","seq":2,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "waiting"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"event","run":"one","seq":3,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "waiting"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"stop","run":"one","seq":4,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "$OUTCOME"
 [[ ${FAULT:-} != truncated ]] || exit 0
-printf '{"event":"end","run":"%s","seq":3,"status":%s}\n' "${RUN_ID:-one}" "${END_CODE:-$code}"
+printf '{"event":"end","run":"%s","seq":5,"status":%s}\n' "${RUN_ID:-one}" "${END_CODE:-$code}"
 exit "${EXIT_CODE:-$code}"
 WAIT
   cat >"$root/gh" <<'VIEW'
@@ -216,6 +218,18 @@ test_merged() {
   remote | jq -e '[.events[].kind] == ["check_result"]'
 }
 
+test_gap_on_new_head() {
+  setup_remote
+  export ACTUAL_SHA=2222222222222222222222222222222222222222
+  local batch
+  export FAULT=truncated
+  batch=$(remote)
+  jq -e --arg head "$HEAD_SHA" --arg actual "$ACTUAL_SHA" '
+    .health == "gap" and .coverage.github == "gap" and
+    (.events|any(.kind == "superseded" and .head == $head and .actual == $actual)) and
+    (.events|any(.kind == "source_gap")) and (.events|all(.kind != "check_result"))' <<<"$batch"
+}
+
 test_remote() {
   setup_remote
   local batch replay
@@ -246,6 +260,7 @@ test_remote() {
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_shallow
 run_test test_local
+run_test test_gap_on_new_head
 run_test test_remote
 run_test test_pending_cursor
 run_test test_acknowledged_cursor

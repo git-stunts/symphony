@@ -108,15 +108,13 @@ fn reconcile(
     } else {
         return batch("gap", fields, "source_gap", "snapshot_unavailable");
     }
-    if let Some(actual) = actual {
+    let superseded = if let Some(actual) = actual {
         fields.insert("actual".into(), actual.as_str().into());
-        if actual != request.head || outcome == Some("superseded") {
-            return batch("superseded", fields, "superseded", "head_changed");
-        }
+        actual != request.head || outcome == Some("superseded")
     } else {
         return batch("gap", fields, "source_gap", "snapshot_unavailable");
-    }
-    let mut batch = match (outcome, request.reviewer.is_some()) {
+    };
+    let mut observed = match (outcome, request.reviewer.is_some()) {
         (Some(result @ ("passed" | "failed" | "no_success")), false) => {
             batch("healthy", fields.clone(), "check_result", result)
         }
@@ -129,12 +127,20 @@ fn reconcile(
         }
         _ => batch("gap", fields.clone(), "source_gap", "unverified_wake"),
     };
+    if superseded {
+        let mut changed = batch("superseded", fields, "superseded", "head_changed");
+        if observed.health == "gap" && outcome != Some("superseded") {
+            changed.health = "gap";
+            changed.events.extend(observed.events);
+        }
+        return changed;
+    }
     if state == Some("MERGED") {
         fields.remove("reviewer");
         fields.insert("kind".into(), "pr_merged".into());
-        batch.events.push(Value::Object(fields));
+        observed.events.push(Value::Object(fields));
     }
-    batch
+    observed
 }
 
 fn batch(health: &'static str, mut fields: Object, kind: &str, result: &str) -> Batch {
