@@ -14,17 +14,12 @@ fn local_head(git: &GitAdapter, head: &Oid) -> Result<Value> {
     Ok(head.as_str().into())
 }
 
-pub(super) fn collect(
+fn lineage(
     git: &GitAdapter,
-    state: &ConcertState,
     tip: &str,
     previous: Option<&Oid>,
-    initial_tip: &str,
-) -> Result<Batch> {
-    let mut batch = Batch {
-        health: "healthy",
-        events: Vec::new(),
-    };
+    batch: &mut Batch,
+) -> Result<Vec<String>> {
     let mut next = tip.to_owned();
     let mut chain = Vec::new();
     while previous.map(Oid::as_str) != Some(&next) {
@@ -49,6 +44,21 @@ pub(super) fn collect(
             }
         }
     }
+    Ok(chain)
+}
+
+pub(super) fn collect(
+    git: &GitAdapter,
+    state: &ConcertState,
+    tip: &str,
+    previous: Option<&Oid>,
+    initial_tip: &str,
+) -> Result<Batch> {
+    let mut batch = Batch {
+        health: "healthy",
+        events: Vec::new(),
+    };
+    let chain = lineage(git, tip, previous, &mut batch)?;
     let mut bound = previous.is_some() && batch.health == "healthy";
     if previous.map(Oid::as_str) != Some(initial_tip) && !chain.iter().any(|oid| oid == initial_tip)
     {
@@ -86,6 +96,14 @@ pub(super) fn collect(
                     emit(&mut batch, &base, "history_gap");
                     continue;
                 };
+                if let Some(repo) = &snapshot.execution_repo
+                    && !issue.repo().eq_ignore_case(repo)
+                {
+                    batch.health = "gap";
+                    base.insert("reason".into(), "foreign_issue".into());
+                    emit(&mut batch, &base, "history_gap");
+                    continue;
+                }
                 base.insert("issue".into(), issue.as_str().into());
                 if kind == "park" && !words.any(|word| word == "claimed=true") {
                     // Older subjects omit claim status. Wake the consumer

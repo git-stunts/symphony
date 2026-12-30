@@ -297,13 +297,24 @@ test_gap_on_new_head() {
     (.events|any(.kind == "source_gap")) and (.events|all(.kind != "check_result"))' <<<"$batch"
 }
 
-test_legacy_reclaim() {
+setup_numeric_claim() {
   setup_concert
   local blob tree claim
   blob=$(printf '%s\n' '{"concert_id":"c1","issue":"1","issue_num":1}' | git hash-object -w --stdin)
   tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
   claim=$(git commit-tree "$tree" -m "legacy claim")
   git update-ref refs/symphony/claims/1 "$claim"
+}
+
+test_foreign_reclaim() {
+  setup_numeric_claim
+  "$SYMPHONY_BIN" reclaim --concert c1 --issue other/repo#1 --reason interrupted --json >/dev/null
+  feed | jq -e '.coverage.state=="gap" and (.events|any(.kind=="history_gap")) and
+    (.events|all(.kind!="capacity_released"))'
+}
+
+test_legacy_reclaim() {
+  setup_numeric_claim
   "$SYMPHONY_BIN" reclaim --concert c1 --issue example/demo#1 --reason interrupted --json >/dev/null
   feed | jq -e '.events|any(.kind=="capacity_released" and .issue=="example/demo#1")'
   local ref=refs/symphony/concerts/c1/state old next selector
@@ -477,6 +488,7 @@ run_test test_replaced_commit
 run_test test_distinct_gaps
 run_test test_first_wait
 run_test test_legacy_reclaim
+run_test test_foreign_reclaim
 run_test test_duplicate_binding
 run_test test_zero_merge
 run_test test_superseded
