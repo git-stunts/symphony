@@ -9,7 +9,17 @@ fn fingerprint(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
 }
 
+pub(super) fn seal(record: &mut Object) {
+    record.remove("integrity");
+    record.insert("integrity".into(), digest(record).into());
+}
+
 pub(super) fn valid(prior: &Value) -> Option<()> {
+    let mut payload = prior.as_object()?.clone();
+    let integrity = payload.remove("integrity")?;
+    if integrity.as_str()? != digest(&payload) {
+        return None;
+    }
     let sequence = prior.get("sequence")?.as_u64()?;
     let pending = prior.get("pending")?.as_bool()?;
     let events = prior.get("events")?.as_array()?;

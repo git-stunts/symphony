@@ -74,6 +74,7 @@ fn deliver(opts: &Options) -> Result<Value> {
             record.insert("pending".into(), false.into());
             record.insert("last_processed".into(), oid.clone().into());
             record.insert("events".into(), Value::Array(Vec::new()));
+            receipt::seal(&mut record);
             let response = Value::Object(record);
             git.ref_write_json_cas(
                 &reference,
@@ -91,6 +92,7 @@ fn deliver(opts: &Options) -> Result<Value> {
         return Err("unknown receipt".into());
     }
 
+    record.remove("integrity");
     let events = observe(&git, opts, &mut record)?;
     record.insert("observed_at".into(), clock.now_iso().into());
     let pending = !events.is_empty();
@@ -103,6 +105,7 @@ fn deliver(opts: &Options) -> Result<Value> {
             .and_then(|n| n.checked_add(1))
             .ok_or("invalid sequence")?;
         record.insert("sequence".into(), sequence.into());
+        receipt::seal(&mut record);
         let receipt = git.ref_write_json_cas(
             &reference,
             &Value::Object(record.clone()).to_compact_string(),

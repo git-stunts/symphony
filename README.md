@@ -236,10 +236,15 @@ observations include the relevant source commit. GitHub IDs identify a
 normalized result for one PR and head, not every underlying webhook.
 Consecutive identical successful observations set `duplicate` and produce
 no additional remote event. The observation time still advances. A merge
-is reported once per PR and head across subscriptions. A gap in concert
+is reported once per PR and head across subscriptions for the same consumer.
+Independent consumers can deduplicate merges by stable event ID. A gap in concert
 history resets duplicate detection. Choose a new consumer if the concert
 now targets a different repository. Damaged receipt fields or event IDs
-prevent replay and acknowledgement.
+prevent replay and acknowledgement. Both pending and acknowledged records
+carry an integrity checksum over the entire compact JSON payload except the
+checksum itself. This detects accidental changes, including a misplaced
+cursor. It assumes trusted local writers. Anyone who can rewrite the ref can
+recompute the checksum or restore an older record.
 
 The feed checks the gh-wait 1.1.0 snapshot stream, run identity, pinned
 revision, terminal record and process status. An interrupted or truncated

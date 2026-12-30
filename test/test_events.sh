@@ -75,6 +75,11 @@ setup_remote() {
   cat >"$root/gh-wait" <<'WAIT'
 #!/bin/bash
 [[ $2 == https://github.com/example/demo/pull/7 && $3 == --head && $4 == "$HEAD_SHA" && $5 == --timeout && $6 == 3 ]] || exit 1
+if [[ $OUTCOME == reviewed ]]; then
+  [[ $# == 8 && $1 == review && $7 == --by && $8 == reviewer ]] || exit 1
+else
+  [[ $# == 6 && $1 == checks ]] || exit 1
+fi
 code=0
 case $OUTCOME in failed) code=1;; disconnected) code=9;; esac
 echo '{"event":"run","run":"one","seq":0}'
@@ -111,6 +116,28 @@ test_envelope() {
     unset "${fault%%=*}"
   done
 }
+
+check_cursor() {
+  setup_concert
+  local state ref first tree later oid current blob
+  state=refs/symphony/concerts/c1/state
+  ref=refs/symphony-events/v1/c1/east
+  first=$(feed)
+  if [[ $1 == acknowledged ]]; then ack "$first"; fi
+  "$SYMPHONY_BIN" claim-next --concert c1 --holder w1 --json >/dev/null
+  later=$(git rev-parse "$state")
+  blob=$(git show "$ref:payload.json" | jq --arg later "$later" 'select(.cursor != $later) | .cursor=$later' -e | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  oid=$(git commit-tree "$tree" -m 'cursor moved to a later valid state')
+  git update-ref "$ref" "$oid"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json >/dev/null; then return 1; fi
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json --ack "$oid" >/dev/null; then return 1; fi
+  current=$(git rev-parse "$ref")
+  [[ $current == "$oid" ]]
+}
+
+test_pending_cursor() { check_cursor pending; }
+test_acknowledged_cursor() { check_cursor acknowledged; }
 
 test_corrupt() {
   setup_concert
@@ -201,6 +228,8 @@ test_remote() {
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_local
 run_test test_remote
+run_test test_pending_cursor
+run_test test_acknowledged_cursor
 run_test test_corrupt
 run_test test_envelope
 run_test test_identity
