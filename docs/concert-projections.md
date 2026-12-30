@@ -549,3 +549,110 @@ console.log(
 assert.deepEqual(result, [...rows.slice(0, 3).map((x) => [x]), [null], [null]]);
 console.log('cut OK');
 ```
+
+## Early comparison with synthetic receipts
+
+Can the mirror receive a rejection before the decision and still reconstruct
+a view that excludes the rejection? Both the append-only Git journal and
+Git-WARP answered yes with the same receipt metadata. A deliberately
+incorrect reader that included every mirrored observation reported a
+rejection in a decision whose conductor had seen only an approval.
+
+Each store received seven synthetic decision records between the third and
+fourth facts, or at the end when the fourth was missing. The candidate (k)
+and approval (a) came first. The other facts were a rejection (r) and a
+fresh check (f). Each result pairs rejection visibility with fresh approval
+use. A missing input or incomplete coverage gives an indeterminate result.
+
+| Visibility V | Used U | Coverage | Both stores with r then f or f then r | Both stores with f missing |
+| --- | --- | --- | --- | --- |
+| ka | ka | Complete | No, no | No, no |
+| kaf | kaf | Complete | No, yes | Indeterminate |
+| kaf | ka | Complete | No, no | Indeterminate |
+| kafr | ka | Complete | Yes, no | Indeterminate |
+| kafr | kaf | Complete | Yes, yes | Indeterminate |
+| ka | kaf | Complete | Indeterminate | Indeterminate |
+| kaf | kaf | Incomplete | Indeterminate | Indeterminate |
+
+These are 42 checks against expected answers across two stores and three
+delivery schedules. Both stores use the same reducer, known IDs and trusted
+fixture contents. The reducer checks a whole visibility manifest, so a gap
+affects every decision citing that fact. There is no evidence here of a
+storage advantage for WARP. This narrower test skips the snapshot arm,
+real event feed, crash recovery, timing and size measurements. It leaves A
+and F open.
+
+Use the pilot's container setup and RFC variable. The following command
+combines its helper functions with the comparison below.
+
+```sh
+{
+  sed -n '/^```javascript$/,/^const rows =$/p' "$RFC" | sed '1d;$d'
+  sed -n '/^```js$/,/^```$/p' "$RFC" | sed '1d;$d'
+} | bash scripts/run-in-docker.sh node --input-type=module
+```
+
+```js
+// Reuse the pilot's isolated access, read and write functions.
+const { appendFileSync } = await import('node:fs');
+const candidate = 'K';
+const facts = {
+  k: ['candidate', candidate],
+  a: ['approval', candidate],
+  f: ['checked', candidate],
+  r: ['rejection', candidate],
+};
+const cases = [
+  // V, U, coverage, expected rejection visibility and freshness use.
+  ['ka', 'ka', true, [false, false]],
+  ['kaf', 'kaf', true, [false, true]],
+  ['kaf', 'ka', true, [false, false]],
+  ['kafr', 'ka', true, [true, false]],
+  ['kafr', 'kaf', true, [true, true]],
+  ['ka', 'kaf', true, null],
+  ['kaf', 'kaf', false, null],
+];
+function audit(events) {
+  const decisions = new Map();
+  const seen = new Map();
+  for (const [id, payload] of events) {
+    if (id.startsWith('d')) decisions.set(id, payload);
+    else seen.set(id, payload);
+  }
+  return cases.map((_, i) => {
+    const [visible, used, complete] = decisions.get('d' + i);
+    if (!complete || [...used].some(id => !visible.includes(id))) return null;
+    const values = [...visible].map(id => seen.get(id));
+    if (values.some(v => !v || v[1] !== candidate)) return null;
+    const rejected = values.some(([kind]) => kind === 'rejection');
+    return [rejected, used.includes('a') && used.includes('f')];
+  });
+}
+const expected = cases.map(row => row[3]);
+for (const [i, order] of ['karf', 'kafr', 'kar'].entries()) {
+  const dir = 'mirror' + i;
+  const journal = 'journal' + i;
+  for (const name of [dir, journal]) git('.', 'init', '-q', name);
+  const records = [...order].map(id => [id, facts[id]]);
+  records.splice(3, 0, ...cases.map((row, j) => ['d' + j, row.slice(0, 3)]));
+  const subjects = [];
+  for (const record of records) {
+    const line = JSON.stringify(record);
+    appendFileSync(join(root, journal, 'events'), line + '\n');
+    git(journal, 'add', 'events');
+    git(journal, 'commit', '-qm', record[0]);
+    subjects.push(await emit(dir, 'mirror', line));
+  }
+  const fromGit = git(journal, 'show', 'HEAD:events').split('\n').map(s => JSON.parse(s));
+  const fromWarp = (await read(dir, subjects)).map(v => {
+    assert.equal(v.length, 1);
+    return JSON.parse(v[0]);
+  });
+  for (const source of [fromGit, fromWarp]) {
+    assert.deepEqual(source, records);
+    const result = audit(source);
+    assert.deepEqual(result, order.includes('f') ? expected : [[false, false], null, null, null, null, null, null]);
+    console.log(order, source === fromGit ? 'journal' : 'warp', JSON.stringify(result));
+  }
+}
+```
