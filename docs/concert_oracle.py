@@ -1,5 +1,7 @@
 """Executable example for the concert RFC. All observations are synthetic."""
 
+from __future__ import annotations
+
 import unittest
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
