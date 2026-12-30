@@ -3,7 +3,7 @@ title: git-symphony
 summary: Reference and quick-start guide for running git-locks-guarded rolling-frontier merge trains over Taskalisk issue-dag/2 DAGs.
 type: reference
 created: 2026-12-28T00:00:00-08:00
-updated: 2026-12-29T11:35:00-08:00
+updated: 2026-12-29T23:10:00-08:00
 visibility: public
 authors:
   - James Ross
@@ -24,7 +24,8 @@ Install the tools in Table 1 before building or running `git-symphony` on a repo
 | [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` | Serializes mutating operations via `GIT_LOCKS_STORE=self`; `git-symphony` fails closed with exit `2` if absent. |
 | `taskalisk` | Required for `--roadmap` | Compiles live GitHub issues into `dag.json`; optional when passing `--dag-file` with `--plan-file`. |
 | `gh` (GitHub CLI) | Required for `check-gate --pr` | Queries live PR CI status, review threads, and review decisions via `gh api graphql`; optional when passing `--pr-gate-json <file>` or running local-only gates. |
-| Rust toolchain | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml) | Required at build time for `make install` (`cargo build --release --offline --locked --bin git-symphony`). |
+| Rust toolchain | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml) | Required at build time for `make install` and `make install-bin` (`cargo build --release --offline --locked --bin git-symphony`). |
+| `sync-agents` | Optional for `make install`; required for `make install-skill` | Copies [`skills/symphony/`](skills/symphony/) into your canonical agent hub without symlinking this checkout. When absent, `make install` warns and skips the skill step, while `make install-skill` fails closed. |
 
 _Table 1. Runtime and build prerequisites for `git-symphony`. Missing required tools fail closed with exit `2` before mutating refs or worktrees._
 
@@ -32,7 +33,7 @@ Once these tools are available on `PATH`, compile and install the Rust binary lo
 
 ## Install
 
-`git-symphony` ships as a compiled Rust binary built from this workspace. Run the runnable commands in Listing 1 from the repository root to build the release binary (`cargo build --release --offline --locked --bin git-symphony`), install `git-symphony` and its `symphony` symlink into `~/.local/bin`, and verify Git subcommand discovery. Pass `PREFIX=/your/prefix` to target a different install directory.
+`git-symphony` ships as a compiled Rust binary built from this workspace. Run the runnable commands in Listing 1 from the repository root to build the release binary (`cargo build --release --offline --locked --bin git-symphony`), copy `git-symphony` and create its relative `symphony` symlink inside `~/.local/bin`, install the companion agent skill when `sync-agents` is on `PATH`, and verify Git subcommand discovery. Pass `PREFIX=/your/prefix` to target a different install directory.
 
 ```bash
 make install
@@ -42,11 +43,21 @@ git symphony --version
 
 _Listing 1. Runnable local Rust binary installation and version check. Running `git symphony --version` confirms that Git discovers `git-symphony` on `PATH`._
 
-Verify that `git symphony --version` exits `0` before initializing a concert. Run `make uninstall` (with the matching `PREFIX` if customized) to remove the installed binary and symlink.
+Neither the installed binary nor the installed skill symlinks back to this repository checkout, so local edits and rebuilds do not change the installed version until you reinstall. Verify that `git symphony --version` exits `0` before initializing a concert, and run `make uninstall` (with the matching `PREFIX` if customized) to remove the installed binary and symlink.
 
-### Install the agent skill
+### Install targets and agent skill
 
-Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) so AI agents follow the separated Worker, Train Conductor, and DAG Dispatcher protocols, including mandatory Baker Street review attestation, release-gate verification, and anti-weakening rules. Copy or link the file into your agent skills directory (for example, `~/.agents/skills/symphony/SKILL.md`, then run `sync-agents` when managed through an agent hub).
+Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) so AI agents follow the separated Worker, Train Conductor, and DAG Dispatcher protocols, including mandatory Baker Street review attestation, release-gate verification, and anti-weakening rules. Choose the Make target in Table 2 based on whether you manage agent skills with `sync-agents`.
+
+| Target | Installs | Behaviour when `sync-agents` is missing |
+| --- | --- | --- |
+| `make install` | Release binary (`$(PREFIX)/bin/git-symphony`, relative symlink `symphony -> git-symphony`) and companion skill | Prints a warning to stderr, skips the skill step, and exits `0` after installing the binary. |
+| `make install-bin` | Release binary and relative `symphony -> git-symphony` symlink only | Does not require or check `sync-agents`. |
+| `make install-skill` | Copies `$(CURDIR)/skills/symphony` into the canonical agent hub via `sync-agents --force-skill --skill "$(CURDIR)/skills/symphony"` | Prints an error to stderr and exits nonzero (recipe exit `1`, `make` exit `2`). |
+
+_Table 2. Make install targets defined in [`Makefile`](Makefile). Both `install-bin` and `install-skill` copy artifacts out of the checkout so development and installed versions stay separate._
+
+If you do not use `sync-agents`, copy [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) into your agent skills directory manually rather than symlinking to this repository checkout.
 
 ## Architecture
 
@@ -63,7 +74,7 @@ flowchart LR
 
 _Figure 1. Plane separation and ref storage in `git-symphony`. All mutating subcommands serialize through `git-locks` and commit-backed CAS updates, while read-only gates such as `check-gate`, `status`, and `frontier` inspect the refs without taking write locks._
 
-Table 2 maps each storage layer to the concurrency and audit invariant it enforces.
+Table 3 maps each storage layer to the concurrency and audit invariant it enforces.
 
 | Layer | Ref or branch pattern | Invariant enforced |
 | --- | --- | --- |
@@ -72,7 +83,7 @@ Table 2 maps each storage layer to the concurrency and audit invariant it enforc
 | Concert branches and worktrees | `train/<concert_id>/<slug>`, `symphony/<concert_id>/<owner>/<repo>/issue-<num>`, `<wt>/<concert_id>/<owner>--<repo>--issue-<num>` | Keeps train and task branches and worktrees collision-free across concurrent concerts and multi-repository DAGs. |
 | Audit trail | Commit-backed `payload.json` blobs | Preserves `git log` history for every state transition and review attestation and transports cleanly with standard `git push` and `git fetch`. |
 
-_Table 2. Git ref and branch isolation guarantees. Qualified claim keys, execution scope enforcement, persisted train policies, and stored resource reservations keep concurrent workers isolated without external databases._
+_Table 3. Git ref and branch isolation guarantees. Qualified claim keys, execution scope enforcement, persisted train policies, and stored resource reservations keep concurrent workers isolated without external databases._
 
 Keeping all coordination state in Git refs avoids external databases and allows full recovery after restarts.
 
@@ -93,7 +104,7 @@ Ten admission, boarding, and release invariants govern every concert lifecycle t
 | Non-empty boarding verification | `merge-to-train` refuses no-op merges (equal tips or task branches that are already ancestors of the train tip) before invoking `git merge`, preserving the train, refs, claim, branch, and any uncommitted edits in the task worktree; after merging, it verifies the new commit has exact parents `(prior train HEAD, task branch tip)`. | Commit real changes on the claimed task branch before calling `merge-to-train`. |
 | Verified ejection identity | Under the concert lock and before running `git revert -m 1`, `eject` resolves `--merge-sha` to a full commit ID and verifies that `(concert, train, canonical issue, merge commit)` identify exactly one current boarding entry with a recorded `merge_sha` on that train, rejecting swapped task/SHA pairs, inherited merges from other trains, stale SHAs after reboarding, duplicate ejects, and adopted entries without a recorded `merge_sha`. | Supply the exact `--train` slug, `--issue`, and recorded `--merge-sha` from `train_issues[slug]`; when adopting a pre-boarded train that may need coordinated ejection, pass `--boarded "<issue>=<merge_sha>"`. |
 
-_Table 3. Admission, boarding, and release safety invariants enforced by `git-symphony`. Missing admission evidence, wave collisions, exceeded caps, failed verification, stale reviews, or ambiguous selectors fail closed before mutating branches or state._
+_Table 4. Admission, boarding, and release safety invariants enforced by `git-symphony`. Missing admission evidence, wave collisions, exceeded caps, failed verification, stale reviews, or ambiguous selectors fail closed before mutating branches or state._
 
 Pass `--plan-file` alongside `--dag-file` whenever initializing from saved Taskalisk artifacts because `taskalisk.dag` (`dag.json`) alone omits `.holds`, `.meters`, and `taskalisk.lifecycle_finding` dispatch holds.
 
@@ -183,7 +194,7 @@ Combining `resume` and `reclaim` restores a concert cleanly after context compac
 
 ## Commands
 
-Every `git symphony` subcommand maps to one role; mutating commands operate atomically under `git-locks`, as summarized in Table 4.
+Every `git symphony` subcommand maps to one role; mutating commands operate atomically under `git-locks`, as summarized in Table 5.
 
 | Command | Role | Purpose and flags |
 | --- | --- | --- |
@@ -206,7 +217,7 @@ Every `git symphony` subcommand maps to one role; mutating commands operate atom
 | `sync` | Multi-clone | Atomically pull and push `refs/symphony/*` (including qualified and legacy claim refs) with `--force-with-lease` CAS (`--concert`, `--remote`, `--direction`, `--json`). |
 | `cleanup` | Teardown | Remove managed worktrees, concert-owned branches, and concert refs (`--concert`, `--force`, `--json`). |
 
-_Table 4. Complete `git symphony` subcommand reference. Mutating subcommands serialize through `git-locks` and emit machine-readable JSON when passed `--json`._
+_Table 5. Complete `git symphony` subcommand reference. Mutating subcommands serialize through `git-locks` and emit machine-readable JSON when passed `--json`._
 
 Pass `--help` to `git symphony` or any subcommand (plus `version` / `--version`) to inspect its exact usage and defaults.
 
@@ -247,7 +258,7 @@ After cleanup finishes, `git worktree list` and `git for-each-ref "refs/symphony
 
 ### Exit codes
 
-`git symphony` distinguishes domain refusals from usage or environment failures using the three exit codes in Table 5.
+`git symphony` distinguishes domain refusals from usage or environment failures using the three exit codes in Table 6.
 
 | Exit code | Meaning | Typical causes |
 | --- | --- | --- |
@@ -255,7 +266,7 @@ After cleanup finishes, `git worktree list` and `git for-each-ref "refs/symphony
 | `1` | Domain refusal | Empty or resource-withheld frontier, missing admission evidence, anti-chain `wave_boundary` refusal, exceeded `train_limits`, failed `--verify-cmd` or TOCTOU tip mismatch, `flip-train` empty/ejection-held/backpressure refusal, `record-review` verdict or HEAD SHA mismatch, `check-gate` refusal, `mark-landed` ancestry or review-gate refusal, ejection hold blocking `merge-to-train` or `reconcile`, merge conflict aborted cleanly, active claims blocking `cleanup`, CAS rejection, or missing concert. |
 | `2` | Usage or environment error | Invalid flags, zero or malformed `--train-max-issues` / `--train-max-files` / `--train-max-lines` / `--train-max` / `--max-in-flight-trains` / `--base-ref` / review policy, mutually exclusive `--pr` and `--pr-gate-json`, ambiguous numeric `--issue` selector, ambiguous multi-repo execution scope, or missing dependency (`git`, `git-locks`, `taskalisk`, or `gh` when using `check-gate --pr`). |
 
-_Table 5. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups or invalid arguments (`2`)._
+_Table 6. Process exit codes for `git-symphony`. Callers can distinguish retryable domain refusals (`1`) from broken setups or invalid arguments (`2`)._
 
 Check exit status before parsing stdout in automated worker and conductor loops.
 
