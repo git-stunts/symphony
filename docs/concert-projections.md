@@ -29,7 +29,8 @@ a simpler journal.
 The first decision is whether to spend four hours on A once #36 and #93
 are complete. Production storage and experiments B through G remain separate
 decisions. The seven experiments total 35 hours before prerequisites and
-the separate replacement-conductor check.
+the separate replacement-conductor check. The issue estimates for A through G
+are 4, 5, 4, 5, 6, 6 and 5 hours respectively.
 
 ## What the pilot established
 
@@ -266,8 +267,12 @@ resources. No such guarantee can force a provider response.
 
 ### Audit one decision four ways
 
-For the opening example, suppose the policy requires a confirmed review for
-the exact candidate and the provider was unreachable at landing time.
+Suppose policy requires a successful fresh provider check of the exact
+candidate at landing. Earlier approvals expire for this purpose. The
+complete record shows the sole check failed because the provider was
+unreachable, yet the conductor landed the candidate. With incomplete
+coverage the audit would be indeterminate. Under a policy allowing cached
+approvals, an outage alone would leave an earlier approval potentially valid.
 
 | View | Question | Answer under those assumptions |
 | --- | --- | --- |
@@ -520,7 +525,9 @@ function copy(dst, src, w, rev = ref(w)) {
 for (const row of rows.slice(0, 3)) ids.push(await emit('a', 'conductor', row));
 const pinned = git('a', 'rev-parse', ref('conductor'));
 copy('b', 'a', 'conductor');
-const reject = 'reject:' + JSON.parse(rows[2]).oid;
+const [boarded] = await read('b', [ids[2]]);
+assert.deepEqual(boarded, [rows[2]]);
+const reject = 'reject:' + JSON.parse(boarded[0]).oid;
 const rid = await emit('b', 'reviewer', reject);
 const absent = await read('a', [rid]);
 console.log('before', absent);

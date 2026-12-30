@@ -1,7 +1,7 @@
 """Executable example for the concert RFC. All observations are synthetic."""
 
 import unittest
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from itertools import permutations
@@ -44,6 +44,7 @@ def audit(
     inputs: frozenset[str],
     *,
     complete: bool = True,
+    expected: Mapping[str, Event] = EVENTS,
 ) -> Findings | None:
     """Return None for indeterminate evidence. Ignore mirror extras outside V."""
     if not complete or not inputs <= cut or not {"K", "p"} <= cut:
@@ -62,7 +63,7 @@ def audit(
         TopologicalSorter({k: v.parents for k, v in records.items()}).prepare()
     except CycleError:
         return None
-    if any(EVENTS.get(k) != v for k, v in records.items()):
+    if any(expected.get(k) != v for k, v in records.items()):
         return None
     return Findings("r" in cut, USED | FRESH <= inputs)
 
@@ -112,7 +113,7 @@ class Replay(unittest.TestCase):
 
     def test_cycle(self) -> None:
         altered = dict(EVENTS, K=Event(("a",), "candidate"))
-        self.assertIsNone(audit(altered.items(), VISIBLE, USED))
+        self.assertIsNone(audit(altered.items(), VISIBLE, USED, expected=altered))
 
 
 if __name__ == "__main__":
