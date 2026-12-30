@@ -44,6 +44,8 @@ authority to execute commands or merge changes.
 ## What ships today
 
 The [current command reference](README.md#commands) describes the supported CLI.
+Existing consumers can keep their scripts and saved concerts. This guide
+changes no commands, output formats or runtime behavior.
 Live roadmap planning invokes Taskalisk. Saved DAG and plan files let an
 operator work without running Taskalisk, but still use its formats.
 `merge-to-train` checks the dependency boundary when boarding a task.
@@ -51,8 +53,7 @@ operator work without running Taskalisk, but still use its formats.
 checking dependencies between those members. Inspect that layout before
 adoption. A new concert starts with one active train and none in flight.
 The default limit is one train in flight. Ejection records downstream holds.
-Clearing a hold alone
-does not replay the affected changes.
+Clearing a hold alone does not replay the affected changes.
 
 The rest of this document describes the intended design. Consult the
 [current admission and release rules](README.md#admission-and-safety-invariants)
