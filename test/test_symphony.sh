@@ -1098,12 +1098,45 @@ test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
     blob=$(printf '%s\n' "$intent_json" | git hash-object -w --stdin)
     tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
     commit=$(git commit-tree "$tree" -m "pending merge intent")
-    git update-ref "refs/symphony/concerts/rec1/pending-merges/q/example/demo/1" "$commit"
+    local pending_ref=refs/symphony/concerts/rec1/pending-merges/q/example/demo/1
+    local stale refs_before refs_after rc=0 git_bin diagnostic
+    git_bin=$(command -v git)
+    git update-ref "$pending_ref" "$commit"
+
+    # Reject unreadable evidence before merging an otherwise eligible task.
+    mkdir "$tmp/payload-fault"
+    cat >"$tmp/payload-fault/git" <<'GIT'
+#!/usr/bin/env bash
+if [[ $* == "show $PINNED:payload.json" ]]; then
+  echo "injected pinned payload failure" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$tmp/payload-fault/git"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    diagnostic=$(PATH="$tmp/payload-fault:$PATH" REAL_GIT="$git_bin" PINNED="$commit" \
+      "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
+    assert_eq 1 "$rc" "refuse failed pinned payload read"
+    assert_contains "$diagnostic" "injected pinned payload failure" "preserve payload error"
+    refs_after=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$refs_before" "$refs_after" "failed read preserves all refs"
+
+    blob=$(printf '{' | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+    stale=$(git commit-tree "$tree" -m "invalid intent")
+    git update-ref "$pending_ref" "$stale" "$commit"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    rc=0
+    "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "refuse invalid pending intent"
+    refs_after=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$refs_before" "$refs_after" "invalid intent preserves all refs"
+    git update-ref "$pending_ref" "$commit" "$stale"
 
     git -C "$train_wt" merge --no-ff --no-edit -m "$msg" "$b1" >/dev/null
     landed_sha=$(git -C "$train_wt" rev-parse HEAD)
-    local pending_ref=refs/symphony/concerts/rec1/pending-merges/q/example/demo/1
-    local stale refs_before rc=0
+    rc=0
     blob=$(jq '.train_branch="another-train"' <<<"$intent_json" | git hash-object -w --stdin)
     tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
     stale=$(git commit-tree "$tree" -m "intent for another train branch")
@@ -1111,14 +1144,12 @@ test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
     refs_before=$(git for-each-ref refs/heads refs/symphony)
     "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json >/dev/null 2>&1 || rc=$?
     assert_eq 1 "$rc" "refuse recovery for a different train branch"
-    local refs_after
     refs_after=$(git for-each-ref refs/heads refs/symphony)
     assert_eq "$refs_before" "$refs_after" "preserve mismatched intent and claims"
     git update-ref "$pending_ref" "$commit" "$stale"
     # Simulate a second candidate whose metadata Git cannot read. An unreadable
     # candidate cannot establish that the landed merge is unique.
-    local git_bin fault diagnostic alternate
-    git_bin=$(command -v git)
+    local fault alternate
     alternate=$(git commit-tree "${landed_sha}^{tree}" -p "$before_sha" -p "$tip_sha" -m "$msg" -m "second candidate")
     mkdir "$tmp/git-fault"
     cat >"$tmp/git-fault/git" <<'GIT'

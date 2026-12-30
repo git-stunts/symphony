@@ -2312,6 +2312,23 @@ fn validate_merge_preconditions(
     }
 }
 
+fn read_pending_merge(
+    git: &GitAdapter,
+    reference: &str,
+) -> Result<Option<(String, PendingMergeIntent)>, CmdError> {
+    let Some(oid) = git.ref_oid(reference)? else {
+        return Ok(None);
+    };
+    // Inspect the same object used for CAS, even if the ref changes meanwhile.
+    let raw = git.read_json_payload(&oid)?;
+    let intent = PendingMergeIntent::from_json_str(&raw).map_err(|err| {
+        CmdError::domain(format!(
+            "merge-to-train: invalid pending intent at {oid}: {err}"
+        ))
+    })?;
+    Ok(Some((oid, intent)))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "write-ahead merge verification requires exact pre-merge snapshot tuple"
@@ -2328,12 +2345,11 @@ fn execute_or_recover_merge(
     pending_ref: &str,
     merge_msg: &str,
 ) -> Result<(String, Option<String>), CmdError> {
-    let mut pending_oid = rt.git.ref_oid(pending_ref)?;
+    let pending = read_pending_merge(&rt.git, pending_ref)?;
+    let mut pending_oid = pending.as_ref().map(|(oid, _)| oid.clone());
     let train_slug = state.active_train.slug.as_str();
 
-    if let Some(p_oid) = pending_oid.clone()
-        && let Some(raw) = rt.git.ref_read_json(pending_ref)?
-        && let Ok(intent) = PendingMergeIntent::from_json_str(&raw)
+    if let Some((p_oid, intent)) = pending
         && intent.matches_retry(
             state.concert_id.as_str(),
             train_slug,
