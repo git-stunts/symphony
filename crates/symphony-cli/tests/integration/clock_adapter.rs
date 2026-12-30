@@ -102,3 +102,19 @@ fn iso_override_accepts_fractional_seconds_verbatim_and_rejects_malformed_fracti
         assert_eq!(err.exit_code(), EXIT_USAGE_OR_ENV);
     }
 }
+
+#[test]
+fn port_and_adapter_preserve_fractional_and_offset_dates() {
+    use symphony_core::ports::ClockPort;
+    for raw in [
+        "2026-12-30T01:02:03.456-08:00",
+        "2026-12-30T01:02:03.001Z",
+        "2026-12-30 01:02:03 +0530",
+    ] {
+        let clock = ClockAdapter::from_override(raw).expect("legacy date");
+        assert_eq!(clock.now_iso(), raw);
+        assert_eq!(clock.commit_date(), raw);
+        assert_eq!(ClockPort::now_iso_utc(&clock), raw);
+        assert_eq!(ClockPort::commit_date(&clock), raw);
+    }
+}

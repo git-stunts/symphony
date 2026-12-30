@@ -289,71 +289,79 @@ impl LockAdapter {
     ///
     /// Returns [`LockError::Refused`] on contention timeout or [`LockError::UsageOrEnv`] on missing binary/invalid input.
     pub fn acquire(&self, request: &LockRequest) -> Result<LockGuard, LockError> {
+        self.acquire_with(request, &mut SystemWait(Instant::now()))
+    }
+
+    /// Acquires locks using the supplied monotonic scheduler.
+    ///
+    /// # Errors
+    ///
+    /// As in [`Self::acquire`]. An interrupted wait returns [`LockError::Io`].
+    pub fn acquire_with(
+        &self,
+        request: &LockRequest,
+        scheduler: &mut impl LockWait,
+    ) -> Result<LockGuard, LockError> {
         validate_lock_keys(&request.keys)?;
-        let deadline = Instant::now() + Duration::from_secs(self.config.wait_seconds);
-        let ttl_str = self.config.ttl_seconds.to_string();
+        let ttl = self.config.ttl_seconds.to_string();
+        retry_claim(
+            scheduler,
+            Duration::from_secs(self.config.wait_seconds),
+            || self.claim_once(request, &ttl),
+        )
+    }
 
-        loop {
-            let job_id = next_job_id();
-            let mut args = vec![
-                String::from("claim"),
-                String::from("--job"),
-                job_id.clone(),
-                String::from("--holder"),
-                self.config.holder.clone(),
-                String::from("--ttl"),
-                ttl_str.clone(),
-                String::from("--note"),
-                request.note.clone(),
-            ];
-            args.extend(request.keys.iter().cloned());
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    fn claim_once(&self, request: &LockRequest, ttl_str: &str) -> Result<LockGuard, LockError> {
+        let job_id = next_job_id();
+        let mut args = vec![
+            String::from("claim"),
+            String::from("--job"),
+            job_id.clone(),
+            String::from("--holder"),
+            self.config.holder.clone(),
+            String::from("--ttl"),
+            ttl_str.to_owned(),
+            String::from("--note"),
+            request.note.clone(),
+        ];
+        args.extend(request.keys.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-            let out = run_locks_cmd(
-                &self.locks_bin,
-                self.path_env.as_deref(),
-                &self.git_env,
-                &self.repo_dir,
-                &arg_refs,
-            )?;
+        let out = run_locks_cmd(
+            &self.locks_bin,
+            self.path_env.as_deref(),
+            &self.git_env,
+            &self.repo_dir,
+            &arg_refs,
+        )?;
 
-            match out.status.code() {
-                Some(0) => {
-                    let (acquisition_id, record_oid) = parse_claim_receipt(&out.stdout)?;
-                    return Ok(LockGuard {
-                        repo_dir: self.repo_dir.clone(),
-                        locks_bin: self.locks_bin.clone(),
-                        path_env: self.path_env.clone(),
-                        git_env: self.git_env.clone(),
-                        job_id,
-                        acquisition_id,
-                        record_oid,
-                        released: false,
-                    });
-                }
-                Some(1) => {
-                    if Instant::now() >= deadline {
-                        return Err(LockError::Refused {
-                            keys: request.keys.clone(),
-                            status: Some(1),
-                            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                        });
-                    }
-                    thread::sleep(Duration::from_millis(RETRY_SLEEP_MS));
-                }
-                Some(2) => {
-                    return Err(LockError::UsageOrEnv(UsageOrEnvError::StoreError {
-                        program: String::from("git-locks"),
-                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                    }));
-                }
-                status => {
-                    return Err(LockError::CommandFailed {
-                        status,
-                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                    });
-                }
+        match out.status.code() {
+            Some(0) => {
+                let (acquisition_id, record_oid) = parse_claim_receipt(&out.stdout)?;
+                Ok(LockGuard {
+                    repo_dir: self.repo_dir.clone(),
+                    locks_bin: self.locks_bin.clone(),
+                    path_env: self.path_env.clone(),
+                    git_env: self.git_env.clone(),
+                    job_id,
+                    acquisition_id,
+                    record_oid,
+                    released: false,
+                })
             }
+            Some(1) => Err(LockError::Refused {
+                keys: request.keys.clone(),
+                status: Some(1),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
+            Some(2) => Err(LockError::UsageOrEnv(UsageOrEnvError::StoreError {
+                program: String::from("git-locks"),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })),
+            status => Err(LockError::CommandFailed {
+                status,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
         }
     }
 
@@ -521,3 +529,62 @@ fn parse_claim_receipt(stdout: &[u8]) -> Result<(Option<String>, Option<String>)
     }
     Ok((acquisition, record))
 }
+
+/// Monotonic time and interruptible wakeups for lock acquisition.
+pub trait LockWait {
+    /// Elapsed time from a fixed origin, independent of wall-clock changes.
+    fn now(&self) -> Duration;
+
+    /// Wait up to the requested interval, allowing early wakeups.
+    /// Repeated waits must eventually advance monotonic time or return an
+    /// error. An individual wake may occur in the same clock tick.
+    ///
+    /// # Errors
+    ///
+    /// Return [`io::ErrorKind::Interrupted`] to cancel before the next attempt.
+    fn wait(&mut self, duration: Duration) -> io::Result<()>;
+}
+
+struct SystemWait(Instant);
+
+impl LockWait for SystemWait {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn wait(&mut self, duration: Duration) -> io::Result<()> {
+        thread::sleep(duration);
+        Ok(())
+    }
+}
+
+fn retry_claim<T>(
+    scheduler: &mut impl LockWait,
+    timeout: Duration,
+    mut claim: impl FnMut() -> Result<T, LockError>,
+) -> Result<T, LockError> {
+    let start = scheduler.now();
+    loop {
+        let refusal = match claim() {
+            Err(err @ LockError::Refused { .. }) => err,
+            result => return result,
+        };
+        let remaining = timeout.saturating_sub(scheduler.now().saturating_sub(start));
+        if remaining.is_zero() {
+            return Err(refusal);
+        }
+        scheduler
+            .wait(remaining.min(Duration::from_millis(RETRY_SLEEP_MS)))
+            .map_err(|source| LockError::Io {
+                context: String::from("waiting to retry git-locks claim"),
+                source,
+            })?;
+        // A wake may arrive late. Never start a retry at or beyond the deadline.
+        if scheduler.now().saturating_sub(start) >= timeout {
+            return Err(refusal);
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests;

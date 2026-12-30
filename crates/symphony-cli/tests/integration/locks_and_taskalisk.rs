@@ -203,7 +203,9 @@ fn lock_adapter_with_lock_releases_on_closure_error_and_waits_for_contention() {
     }
 
     guard.release().expect("release first guard");
-    done_rx.recv().expect("waiter completed");
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("waiter completed within smoke-test budget");
     handle.join().expect("waiter thread joined");
     assert!(
         locks
