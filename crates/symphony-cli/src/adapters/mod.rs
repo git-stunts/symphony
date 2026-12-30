@@ -20,5 +20,5 @@ pub use git::{
     GitAdapter, GitEnvOverrides, JsonRefEntry, ObjectFormat, RefEntry, RemoteCasUpdate,
     WorktreeAddSpec, WorktreeCheckout, WorktreeInfo, WorktreeRemoveMode,
 };
-pub use locks::{LockAdapter, LockConfig, LockGuard, LockRequest};
+pub use locks::{LockAdapter, LockConfig, LockGuard, LockRequest, LockWait};
 pub use taskalisk::{TaskaliskAdapter, TaskaliskPlanOutput, TaskaliskPlanRequest};

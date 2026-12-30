@@ -96,6 +96,18 @@ impl ClockAdapter {
     /// Returns the current timestamp formatted as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
     #[must_use]
     pub fn now_iso(&self) -> String {
+        symphony_core::ports::ClockPort::now_iso_utc(self)
+    }
+
+    /// Returns the Git date associated with the wall-clock override, if any.
+    #[must_use]
+    pub fn commit_date(&self) -> String {
+        symphony_core::ports::ClockPort::commit_date(self)
+    }
+}
+
+impl symphony_core::ports::ClockPort for ClockAdapter {
+    fn now_iso_utc(&self) -> String {
         match &self.override_value {
             Some(ClockOverride::EpochSeconds(secs)) => format_unix_utc(*secs),
             Some(ClockOverride::VerbatimIso(iso)) => iso.clone(),
@@ -107,8 +119,7 @@ impl ClockAdapter {
     ///
     /// Matches `common.sh`: numeric `SYMPHONY_NOW` formats as `<epoch> +0000`,
     /// ISO-8601 overrides pass through verbatim, and live time formats as UTC ISO-8601.
-    #[must_use]
-    pub fn commit_date(&self) -> String {
+    fn commit_date(&self) -> String {
         match &self.override_value {
             Some(ClockOverride::EpochSeconds(secs)) => format!("{secs} +0000"),
             Some(ClockOverride::VerbatimIso(iso)) => iso.clone(),
