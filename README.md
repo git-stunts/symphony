@@ -61,6 +61,8 @@ If you do not use `sync-agents`, copy [`skills/symphony/SKILL.md`](skills/sympho
 
 ## Architecture
 
+The [concert projection RFC](docs/concert-projections.md) proposes a read-only experiment in reconstructing the evidence behind a scheduling decision.
+
 `git-symphony` separates execution, release, and graph control across three independent planes backed by Git refs under `refs/symphony/*`, as shown in Figure 1.
 
 ```mermaid
