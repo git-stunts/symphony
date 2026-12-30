@@ -47,7 +47,12 @@ rust-test-container:
 test-repeat:
 	python3 scripts/docker-run.py bash -ec 'for i in 1 2 3; do printf "=== Repeat %d/3 ===\n" "$$i"; make test-container; done'
 
-install: install-bin install-skill
+install: install-bin
+	@if command -v sync-agents >/dev/null 2>&1; then \
+		$(MAKE) install-skill; \
+	else \
+		echo "warning: sync-agents not found on PATH; skipping skill install (copy skills/symphony to your agent skills directory manually)" >&2; \
+	fi
 
 install-bin:
 	cargo build --release --offline --locked --bin git-symphony
