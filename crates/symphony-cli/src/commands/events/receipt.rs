@@ -5,6 +5,10 @@ fn oid(value: &Value) -> Option<()> {
     Oid::parse(value.as_str()?).ok().map(|_| ())
 }
 
+fn fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
 pub(super) fn valid(prior: &Value) -> Option<()> {
     let sequence = prior.get("sequence")?.as_u64()?;
     let pending = prior.get("pending")?.as_bool()?;
@@ -41,6 +45,16 @@ pub(super) fn valid(prior: &Value) -> Option<()> {
     prior.get("observed_at")?.as_str()?;
     prior.get("epoch")?.as_u64()?;
     prior.get("duplicate")?.as_bool()?;
+    if let Some(id) = prior.get("remote_id") {
+        fingerprint(id.as_str()?).then_some(())?;
+    }
+    if let Some(ids) = prior.get("merged_ids") {
+        for (key, seen) in ids.as_object()? {
+            if !fingerprint(key) || !seen.as_bool()? {
+                return None;
+            }
+        }
+    }
     for event in events {
         let mut fields = event.as_object()?.clone();
         let id = fields.remove("id")?;

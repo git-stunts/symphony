@@ -117,8 +117,9 @@ test_corrupt() {
   local ref blob tree oid original field current
   ref=refs/symphony-events/v1/c1/east
   original=$(feed)
-  for field in version sequence events 'events[0].id' cursor coverage; do
-    blob=$(jq "del(.receipt, .$field)" <<<"$original" | git hash-object -w --stdin)
+  for field in 'del(.version)' 'del(.sequence)' 'del(.events)' 'del(.events[0].id)' 'del(.cursor)' 'del(.coverage)' \
+      '.remote_id="bad"' '.merged_ids=[]' '.merged_ids={"bad":true}' '.merged_ids={("a"*64):false}'; do
+    blob=$(jq "del(.receipt) | $field" <<<"$original" | git hash-object -w --stdin)
     tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
     oid=$(git commit-tree "$tree" -m 'malformed receipt')
     git update-ref "$ref" "$oid"

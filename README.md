@@ -195,7 +195,8 @@ Combining `resume` and `reclaim` restores a concert cleanly after context compac
 ### Resume a conductor event feed
 
 Run `git symphony events` from a concert with an execution repository.
-Use a distinct consumer name per conductor incarnation. Read the entire
+Reuse the same consumer name after a restart to resume delivery. Choose a
+distinct name for each independent subscription. Read the entire
 batch, durably record its receipt with your local decision inputs, and
 acknowledge only after processing. A conductor that crashes before acknowledgement
 receives the same receipt again. Treat every event as a wakeup hint and recheck
