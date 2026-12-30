@@ -1,6 +1,6 @@
 //! Replay first-parent concert transitions, preserving the Git source position.
 use super::{Batch, GitAdapter, Object, Result, Value};
-use symphony_core::model::{ConcertState, IssueId, Oid};
+use symphony_core::model::{ConcertState, IssueId, IssueSelector, Oid};
 
 pub(super) fn collect(
     git: &GitAdapter,
@@ -43,15 +43,21 @@ pub(super) fn collect(
         let mut base = Object::from([("source".into(), oid.clone().into())]);
         match words.next() {
             Some(kind @ ("merged" | "park" | "reclaim")) => {
-                let raw = words.next().ok_or("missing task")?;
-                let issue = if raw.bytes().all(|b| b.is_ascii_digit()) {
-                    // Legacy claims could record a bare number. Bind it at the
-                    // transition, never against a later repository selection.
-                    let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
-                    let repo = snapshot.execution_repo.ok_or("missing legacy repository")?;
-                    IssueId::parse(&format!("{}#{raw}", repo.as_str()))?
-                } else {
-                    IssueId::parse(raw)?
+                let raw = words.next().unwrap_or_default();
+                let issue = match IssueSelector::parse(raw) {
+                    Ok(IssueSelector::Qualified(issue)) => Some(issue),
+                    Ok(IssueSelector::Numeric { number, .. }) if number > 0 => {
+                        let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
+                        snapshot
+                            .execution_repo
+                            .map(|r| IssueId::from_parts(r, number))
+                    }
+                    _ => None,
+                };
+                let Some(issue) = issue else {
+                    batch.health = "gap";
+                    emit(&mut batch, &base, "history_gap");
+                    continue;
                 };
                 base.insert("issue".into(), issue.as_str().into());
                 if kind == "park" && !words.any(|word| word == "claimed=true") {

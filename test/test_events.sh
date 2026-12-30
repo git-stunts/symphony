@@ -101,8 +101,8 @@ fi
 code=0
 case $OUTCOME in failed) code=1;; disconnected) code=9;; esac
 echo '{"event":"run","run":"one","seq":0}'
-printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"attach","run":"one","seq":2,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "waiting"
-printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"event","run":"one","seq":3,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "waiting"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"attach","run":"one","seq":2,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${ATTACH_HEAD:-$HEAD_SHA}" "waiting"
+printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"event","run":"one","seq":3,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${EVENT_HEAD:-$HEAD_SHA}" "waiting"
 printf '{"event":"result","_schema":{"id":"gh-wait.snapshot","version":"1.1.0"},"trigger":"stop","run":"one","seq":4,"pr":"%s","head":"%s","actual":"%s","outcome":"%s","private":"sentinel"}\n' "$2" "$4" "${WAKE_HEAD:-$HEAD_SHA}" "$OUTCOME"
 [[ ${FAULT:-} != truncated ]] || exit 0
 printf '{"event":"end","run":"%s","seq":5,"status":%s}\n' "${RUN_ID:-one}" "${END_CODE:-$code}"
@@ -128,7 +128,7 @@ test_envelope() {
   jq -e '.health == "healthy" and .events[0].result == "failed"' <<<"$batch"
   ack "$batch"
   OUTCOME=passed
-  for fault in EXIT_CODE=130 FAULT=truncated RUN_ID=two END_CODE=130 WAKE_HEAD=2222222222222222222222222222222222222222; do
+  for fault in EVENT_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa EXIT_CODE=130 FAULT=truncated RUN_ID=two END_CODE=130 WAKE_HEAD=2222222222222222222222222222222222222222; do
     export "${fault?}"
     batch=$(remote)
     jq -e '.health == "gap" and (.events | all(.kind != "check_result"))' <<<"$batch"
@@ -239,6 +239,16 @@ test_legacy_reclaim() {
   git update-ref refs/symphony/claims/1 "$claim"
   "$SYMPHONY_BIN" reclaim --concert c1 --issue example/demo#1 --reason interrupted --json >/dev/null
   feed | jq -e '.events|any(.kind=="capacity_released" and .issue=="example/demo#1")'
+  local ref=refs/symphony/concerts/c1/state old next selector
+  old=$(git rev-parse "$ref")
+  for selector in 1 '#1' unknown; do
+    next=$(git commit-tree "$old^{tree}" -p "$old" -m "symphony(c1): reclaim $selector epoch=3")
+    git update-ref "$ref" "$next" "$old"
+    old=$next
+  done
+  "$SYMPHONY_BIN" events --concert c1 --consumer west --json |
+    jq -e '.coverage.state=="gap" and (.events|any(.kind=="history_gap")) and
+      ([.events[]|select(.kind=="capacity_released" and .issue=="example/demo#1")]|length==3)'
 }
 
 test_superseded() {

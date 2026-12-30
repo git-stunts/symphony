@@ -200,7 +200,10 @@ fn terminal(code: i32, raw: &str, request: &Subscription, url: &str) -> Option<V
         }
     }
     for row in prior {
-        if row.get("outcome")?.as_str()? != "waiting" || row.get("trigger")?.as_str()? == "stop" {
+        if row.get("outcome")?.as_str()? != "waiting"
+            || !matches!(row.get("trigger")?.as_str()?, "attach" | "event")
+            || parse_head(row.get("actual")?.as_str()?)? != request.head
+        {
             return None;
         }
     }

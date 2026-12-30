@@ -2943,7 +2943,7 @@ fn locked_reclaim(
     rt.git
         .ref_delete_cas(&active_claim.reference, &active_claim.oid)?;
     let state_msg = format!(
-        "symphony({}): reclaim {issue_id} epoch={}",
+        "symphony({}): reclaim {canonical} epoch={}",
         opts.concert_id, transition.state.epoch
     );
     rt.git.ref_write_json_cas(
