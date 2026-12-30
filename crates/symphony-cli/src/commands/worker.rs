@@ -2375,16 +2375,17 @@ fn execute_or_recover_merge(
                 state.active_train.branch
             )));
         }
-        if already_merged
-            && let Some(recovered) = find_unique_recovered_merge(
+        if already_merged {
+            let recovered = find_unique_recovered_merge(
                 &rt.git,
                 state,
                 train_wt,
                 intent,
                 task_tip_sha,
                 before_train_sha,
-            )?
-        {
+            )?.ok_or_else(|| CmdError::domain(format!(
+                "merge-to-train: cannot identify a unique merge for {canonical} from pending intent {p_oid}. Preserve both tips (task {task_tip_sha}, train {before_train_sha}) and the intent, then escalate for reconciliation."
+            )))?;
             return Ok((recovered, Some(p_oid.clone())));
         }
     }
