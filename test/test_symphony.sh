@@ -1223,14 +1223,19 @@ exec "$REAL_GIT" "$@"
 GIT
     chmod +x "$tmp/git-fault/git"
     refs_before=$(git for-each-ref refs/heads refs/symphony)
-    for fault in parents subject head list; do
+    for fault in parents subject head list ambiguous; do
       rc=0
       diagnostic=$(PATH="$tmp/git-fault:$PATH" REAL_GIT="$git_bin" FAULT="$fault" OTHER="$alternate" RANGE="$before_sha..$landed_sha" \
         "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
       refs_after=$(git for-each-ref refs/heads refs/symphony)
-      assert_eq 1 "$rc" "fail closed on $fault read failure"
-      assert_contains "$diagnostic" "injected $fault failure" "preserve Git diagnostic"
-      assert_eq "$refs_before" "$refs_after" "preserve pending intent and claims on $fault failure"
+      assert_eq 1 "$rc" "fail closed on $fault recovery"
+      if [[ $fault == ambiguous ]]; then
+        assert_contains "$diagnostic" "Preserve both tips" "avoid further commits"
+        assert_contains "$diagnostic" "escalate for reconciliation" "ambiguous recovery guidance"
+      else
+        assert_contains "$diagnostic" "injected $fault failure" "preserve Git diagnostic"
+      fi
+      assert_eq "$refs_before" "$refs_after" "preserve pending intent and claims on $fault recovery"
     done
     assert_train_checkout_refused "$train_wt" train/rec1/a merge-to-train --concert rec1 --issue 1 --branch "$b1" --json
 
