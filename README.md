@@ -260,6 +260,8 @@ If the slot still looks busy, record a bounded reconciliation retry before
 acknowledging. Do not wait for another event to announce deletion. Check
 ownership again on retry and surface a stuck release if it persists.
 Unclaimed parks and older parks without claim evidence emit `state_changed`.
+An unqualified issue number in a historical transition produces a
+`history_gap`. The number alone cannot identify its repository.
 The feed covers committed state history. A crash after claim deletion but
 before the reclaim commit can leave no event. Reconcile live claims on
 restart and before assuming a slot is free. Train and review

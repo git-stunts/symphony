@@ -267,7 +267,7 @@ test_repository() {
   "$SYMPHONY_BIN" events --concert c1 --consumer west --ack "$token" --json >/dev/null
   local original restored
   original=$(jq -r .cursor <<<"$received")
-  oid=$(git commit-tree "$tree" -p "$original" -m 'symphony(c1): reclaim 1 epoch=2')
+  oid=$(git commit-tree "$tree" -p "$original" -m 'symphony(c1): reclaim example/demo#1 epoch=2')
   restored=$(git commit-tree "$original^{tree}" -p "$oid" -m restored)
   git update-ref "$ref" "$restored"
   if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
@@ -315,7 +315,38 @@ test_legacy_reclaim() {
   done
   "$SYMPHONY_BIN" events --concert c1 --consumer west --json |
     jq -e '.coverage.state=="gap" and (.events|any(.kind=="history_gap")) and
-      ([.events[]|select(.kind=="capacity_released" and .issue=="example/demo#1")]|length==3)'
+      ([.events[]|select(.kind=="history_gap")]|length==3) and
+      ([.events[]|select(.kind=="capacity_released" and .issue=="example/demo#1")]|length==1)'
+}
+
+test_duplicate_binding() {
+  setup_concert
+  local batch token blob tree next ref=refs/symphony/concerts/c1/state
+  batch=$(feed)
+  token=$(jq -er .receipt <<<"$batch")
+  blob=$(git show "$ref:payload.json" | jq -c . |
+    sed 's|^{|{"execution_repo":"example/other",|' | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  next=$(git commit-tree "$tree" -p "$ref" -m ambiguous)
+  git update-ref "$ref" "$next"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --ack "$token" --json; then return 1; fi
+  git rev-parse refs/symphony-events/v1/c1/east | grep -Fx "$token"
+}
+
+test_zero_merge() {
+  setup_concert
+  local ref=refs/symphony/concerts/c1/state claim worktree branch blob tree next
+  claim=$("$SYMPHONY_BIN" claim-next --concert c1 --holder w1 --json)
+  worktree=$(jq -r .worktree <<<"$claim")
+  branch=$(jq -r .branch <<<"$claim")
+  commit_file_in_wt "$worktree" a "new" "worker"
+  "$SYMPHONY_BIN" merge-to-train --concert c1 --issue 1 --branch "$branch" --json >/dev/null
+  blob=$(git show "$ref:payload.json" | jq '.train_issues.a[-1].merge_sha=("0"*40)' | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  next=$(git commit-tree "$tree" -p "$ref" -m 'symphony(c1): merged example/demo#1 to train/c1/a epoch=4')
+  git update-ref "$ref" "$next"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json; then return 1; fi
+  if git show-ref --verify --quiet refs/symphony-events/v1/c1/east; then return 1; fi
 }
 
 test_superseded() {
@@ -373,7 +404,7 @@ test_state_during_wait() {
   batch=$(remote)
   ack "$batch"
   tip=$(git rev-parse "$ref")
-  MOVE_TO=$(git commit-tree "$tip^{tree}" -p "$tip" -m 'symphony(c1): reclaim 1 epoch=2')
+  MOVE_TO=$(git commit-tree "$tip^{tree}" -p "$tip" -m 'symphony(c1): reclaim example/demo#1 epoch=2')
   export MOVE_TO
   batch=$(remote)
   jq -e --arg tip "$MOVE_TO" '.pending and .cursor==$tip and
@@ -413,6 +444,8 @@ test_remote() {
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_shallow
 run_test test_legacy_reclaim
+run_test test_duplicate_binding
+run_test test_zero_merge
 run_test test_superseded
 run_test test_null_heads
 run_test test_consumer_ref

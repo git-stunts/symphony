@@ -58,7 +58,7 @@ fn binding(git: &GitAdapter, opts: &Options, record: &Object) -> Result<String> 
     let Some(tip) = git.ref_oid(&opts.concert.state_ref())? else {
         return Ok(git.zero_oid().to_owned());
     };
-    let state = ConcertState::from_json_str(&git.read_json_payload(&tip)?)?;
+    let state = history::read_state(git, &tip)?;
     let repo = state.execution_repo.as_ref().map(RepoSlug::as_str);
     let expected = record.get("repository").and_then(Value::as_str);
     if state.concert_id != opts.concert || repo != expected {
@@ -159,7 +159,7 @@ fn source(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<(Stri
     let tip = git
         .ref_oid(&reference)?
         .ok_or("concert state unavailable")?;
-    let state = ConcertState::from_json_str(&git.read_json_payload(&tip)?)?;
+    let state = history::read_state(git, &tip)?;
     if state.concert_id != opts.concert {
         return Err("state identity mismatch".into());
     }

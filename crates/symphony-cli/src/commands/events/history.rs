@@ -1,6 +1,18 @@
 //! Replay first-parent concert transitions, preserving the Git source position.
 use super::{Batch, GitAdapter, Object, Result, Value};
-use symphony_core::model::{ConcertState, IssueId, IssueSelector, Oid};
+use symphony_core::model::{ConcertState, IssueId, Oid};
+
+pub(super) fn read_state(git: &GitAdapter, tip: &str) -> Result<ConcertState> {
+    let payload = super::parse_json(&git.read_json_payload(tip)?)?;
+    Ok(ConcertState::from_json(&payload)?)
+}
+
+fn local_head(git: &GitAdapter, head: &Oid) -> Result<Value> {
+    if head.is_zero() || head.as_str().len() != git.zero_oid().len() {
+        return Err("invalid local event head".into());
+    }
+    Ok(head.as_str().into())
+}
 
 pub(super) fn collect(
     git: &GitAdapter,
@@ -37,7 +49,7 @@ pub(super) fn collect(
     }
     let mut bound = previous.is_some() && batch.health == "healthy";
     for oid in chain.iter().rev() {
-        let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
+        let snapshot = read_state(git, oid)?;
         bound |= snapshot.execution_repo.is_some();
         if snapshot.concert_id != state.concert_id
             || (bound && snapshot.execution_repo != state.execution_repo)
@@ -55,15 +67,8 @@ pub(super) fn collect(
         match words.next() {
             Some(kind @ ("merged" | "park" | "reclaim")) => {
                 let raw = words.next().unwrap_or_default();
-                let issue = match IssueSelector::parse(raw) {
-                    Ok(IssueSelector::Qualified(issue)) => Some(issue),
-                    Ok(IssueSelector::Numeric { number, .. }) if number > 0 => snapshot
-                        .execution_repo
-                        .clone()
-                        .map(|r| IssueId::from_parts(r, number)),
-                    _ => None,
-                };
-                let Some(issue) = issue else {
+                // Bare legacy claim numbers do not prove the original repository.
+                let Ok(issue) = IssueId::parse(raw) else {
                     batch.health = "gap";
                     emit(&mut batch, &base, "history_gap");
                     continue;
@@ -83,7 +88,7 @@ pub(super) fn collect(
                         .filter(|r| r.issue == issue.as_str() || r.issue == raw)
                         .and_then(|r| r.merge_sha.as_deref())
                         .ok_or("missing merge SHA")?;
-                    base.insert("head".into(), Oid::parse(head)?.as_str().into());
+                    base.insert("head".into(), local_head(git, &Oid::parse(head)?)?);
                     emit(&mut batch, &base, "worker_completed");
                     emit(&mut batch, &base, "train_changed");
                 }
@@ -95,7 +100,7 @@ pub(super) fn collect(
                     .and_then(|slug| snapshot.train_reviews.get(slug))
                     .and_then(|reviews| reviews.last())
                     .ok_or("missing train review")?;
-                base.insert("head".into(), review.sha.as_str().into());
+                base.insert("head".into(), local_head(git, &review.sha)?);
                 emit(&mut batch, &base, "review_changed");
             }
             Some("flip" | "mark-landed" | "eject" | "init") => {
