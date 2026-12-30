@@ -19,6 +19,11 @@ pub(super) fn collect(
         let parents = git.commit_parents(&next, None)?;
         match parents.as_slice() {
             [parent] => next.clone_from(parent),
+            [] if git.has_stored_parent(&next)? => {
+                return Err(
+                    "shallow concert history, fetch missing parents before retrying".into(),
+                );
+            }
             [] if previous.is_none() => break,
             _ => {
                 batch.health = "gap";

@@ -28,6 +28,24 @@ ack() {
   feed --ack "$token" >/dev/null
 }
 
+test_shallow() {
+  setup_concert
+  local state origin first root_oid
+  state=refs/symphony/concerts/c1/state
+  origin="file://$root/repo"
+  root_oid=$(git rev-parse "$state")
+  "$SYMPHONY_BIN" claim-next --concert c1 --holder w1 --json >/dev/null
+  setup_repo "$root/shallow"
+  cd -- "$root/shallow"
+  git fetch --depth=1 "$origin" "$state:$state"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
+  grep -F 'shallow' "$root/error"
+  if git show-ref --verify --quiet refs/symphony-events/v1/c1/east; then return 1; fi
+  git fetch --unshallow "$origin" "$state:$state"
+  first=$(feed)
+  jq -e --arg root "$root_oid" '.coverage.state == "contiguous" and .sequence == 1 and .events[0].source == $root and (.events|length) >= 2' <<<"$first"
+}
+
 test_local() {
   setup_concert
   local first claim batch replay previous worktree branch
@@ -226,6 +244,7 @@ test_remote() {
 }
 
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
+run_test test_shallow
 run_test test_local
 run_test test_remote
 run_test test_pending_cursor

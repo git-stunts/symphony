@@ -226,7 +226,10 @@ sequence, observed timestamp, state cursor, epoch and last processed receipt.
 The pending commit ID is the receipt. Receipts remain in the local Git history
 at `refs/symphony-events/v1/<concert>/<consumer>`, outside concert sync and
 cleanup. Old concerts require no migration. Enabling the feed leaves the
-operational refs, claims and release gates unchanged.
+operational refs, claims and release gates unchanged. If a shallow boundary
+hides a parent before the feed reaches its cursor or the true root, delivery
+stops without advancing the consumer. Fetch the missing concert history and
+retry with the same consumer name.
 
 Events carry stable content IDs. Local IDs include the state commit. A
 `worker_completed` observation represents boarding, and `capacity_released`
