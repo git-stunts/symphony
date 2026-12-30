@@ -1,8 +1,8 @@
 SHELL := /usr/bin/env bash
 PREFIX ?= $(HOME)/.local
 TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
-ALL_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh test/test_claim_issue_selector.sh
-ENTRY_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh test/test_claim_issue_selector.sh
+ALL_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/lib/harness.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh test/test_claim_issue_selector.sh test/test_events.sh
+ENTRY_SCRIPTS := scripts/require-docker.sh scripts/docker-entry.sh test/test_symphony.sh test/test_multi_concert.sh test/test_ejection_holds.sh test/test_repo_scope_and_claims.sh test/test_resource_admission.sh test/test_record_review.sh test/test_train_limits.sh test/test_check_gate.sh test/test_mark_landed_review_gate.sh test/test_wave_boundary.sh test/test_claim_issue_selector.sh test/test_events.sh
 
 .PHONY: lint lint-container rust-lint-container test test-container rust-test-container test-docker test-repeat install install-bin install-skill uninstall
 
@@ -30,6 +30,7 @@ test-container:
 	ln -sf git-symphony "$(TARGET_DIR)/debug/symphony"
 	$(MAKE) rust-test-container
 	bash test/test_symphony.sh
+	bash test/test_events.sh
 	bash test/test_multi_concert.sh
 	bash test/test_ejection_holds.sh
 	bash test/test_repo_scope_and_claims.sh

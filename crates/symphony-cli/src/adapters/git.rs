@@ -499,13 +499,17 @@ impl GitAdapter {
         if !self.ref_exists(reference)? {
             return Ok(None);
         }
+        self.payload_at(reference).map(Some)
+    }
+
+    pub(crate) fn payload_at(&self, reference: &str) -> Result<String, GitError> {
         let spec = format!("{reference}:payload.json");
         let out = self.run_checked(&self.repo_dir, &["show", &spec])?;
         let text = String::from_utf8(out.stdout).map_err(|err| GitError::InvalidOutput {
             context: format!("ref_read_json({reference})"),
             detail: err.to_string(),
         })?;
-        Ok(Some(text))
+        Ok(text)
     }
 
     /// Reads `<reference>:payload.json` or fails with [`GitError::RefNotFound`].

@@ -192,13 +192,66 @@ _Listing 6. Illustrative recovery of an orphaned claim. The preserved task branc
 
 Combining `resume` and `reclaim` restores a concert cleanly after context compaction or worker crashes without losing committed work.
 
+### Resume a conductor event feed
+
+Run `git symphony events` from a concert with an execution repository.
+Use a distinct consumer name per conductor incarnation. Read the entire
+batch, durably record its receipt with your local decision inputs, and
+acknowledge only after processing. A conductor that crashes before acknowledgement
+receives the same receipt again. Treat every event as a wakeup hint and recheck
+current claims, capacity, train head and release evidence before acting.
+
+```bash
+git symphony events --concert c1 --consumer east --json
+git symphony events --concert c1 --consumer east --ack "$RECEIPT" --json
+git symphony events --concert c1 --consumer east --pr 7 --head "$HEAD_SHA" --timeout 30 --json
+```
+
+_Illustrative sequence. Set RECEIPT to the first output's receipt after
+processing, and HEAD_SHA to PR 7's full 40-digit commit ID. Add `--by LOGIN`
+for a review instead of checks. Local reads need only Git. Remote reads
+require the standalone gh-wait executable and authenticated gh._
+
+Each pull reads committed concert state history since the last acknowledged
+cursor. The optional GitHub step waits once for 1–600 seconds on the pinned
+head, then reconciles the PR head and merge state with one snapshot. Allow
+five seconds for subscription teardown and fifteen seconds for the snapshot.
+A pending receipt is returned before any new wait. An acknowledgement
+requires its exact object ID. Competing writes use Git compare-and-swap.
+If another process advances the consumer ref, read the pending batch again.
+
+The version 1 JSON envelope names the repository, concert, consumer, delivery
+sequence, observed timestamp, state cursor, epoch and last processed receipt.
+The pending commit ID is the receipt. Receipts remain in the local Git history
+at `refs/symphony-events/v1/<concert>/<consumer>`, outside concert sync and
+cleanup. Old concerts require no migration. Enabling the feed leaves the
+operational refs, claims and release gates unchanged.
+
+Events carry stable content IDs. Local IDs include the state commit. A
+`worker_completed` observation represents boarding, and `capacity_released`
+reports a merge, park or reclaim transition that calls for release.
+Inspect the live claim before assuming a slot is free. Train and review
+observations include the relevant source commit. GitHub IDs identify a
+normalized result for one PR and head, not every underlying webhook.
+Consecutive identical successful observations set `duplicate` and produce
+no additional remote event. A review wake means a review was submitted.
+It cannot establish approval.
+
+`health: gap` indicates interrupted or unavailable observation, an invalid
+wake or a break in the state chain. Reconcile the current state before
+acknowledging. A disconnected wait may still have a confirmed `pr_merged`
+event. `health: superseded` means start again with a newly verified head.
+A healthy snapshot cannot prove that all intermediate provider changes
+were delivered. Retain receipt IDs, including gaps, for later audit.
+
 ## Commands
 
-Every `git symphony` subcommand maps to one role; mutating commands operate atomically under `git-locks`, as summarized in Table 5.
+Every `git symphony` subcommand maps to one role; operational mutations run under `git-locks`, as summarized in Table 5.
 
 | Command | Role | Purpose and flags |
 | --- | --- | --- |
 | `init` | Setup | Initialize concert refs and initial train (`--concert`, `--roadmap` or `--dag-file` with `--plan-file`, `--repo`, `--sem-capacity`, `--allow-unadmitted-dag`, `--worktrees`, `--base`, `--train`, `--max-in-flight-trains`, `--adopt-train`, `--boarded`, `--verify-cmd`, `--remote`, `--train-max-issues`, `--train-max-files`, `--train-max-lines`, `--require-review`, `--no-review-gate`, `--json`). |
+| `events` | Conductor | Receive or acknowledge events (`--concert`, `--consumer`, optional `--ack` or `--pr`, `--head`, `--timeout`, `--by`). |
 | `status` | All | Inspect concert state, execution scope, active/in-flight/landed trains, `train_limits`, `review_policy`, `train_reviews`, claims, ejection holds, withheld ready tasks, discoveries, and admissible frontier (`--concert`, `--json`). |
 | `frontier` | All | Compute the ranked admissible rolling frontier honoring transitive prerequisites, ejection holds, dispatch holds, and active resource reservations (`--concert`, `--json`). |
 | `resume` | All | Reconcile missing train worktrees, audit orphaned and ejection-held claims, and display the admissible frontier (`--concert`, `--worktrees`, `--json`). |

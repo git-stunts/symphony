@@ -6,7 +6,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use symphony_cli::commands::{concert, conductor, worker};
+use symphony_cli::commands::{concert, conductor, events, worker};
 use symphony_core::metadata::{PROGRAM_NAME, version_banner};
 
 const EXIT_USAGE: u8 = 2;
@@ -20,6 +20,7 @@ Usage:
 Concert commands:
   init               Initialize a concert (--train-max-issues/files/lines, --require-review, --no-review-gate)
   status             Show concert state, claims, holds, parked tasks, discoveries, and frontier
+  events             Read or acknowledge the durable concert event feed
   frontier           Compute the current admissible rolling frontier across active concerts
   resume             Reconcile train worktrees, audit orphaned/held claims, and show resume frontier
   refresh-dag        Atomically swap refs/symphony/concerts/<id>/dag and bump epoch
@@ -78,6 +79,7 @@ where
         "init" | "status" | "frontier" | "resume" | "refresh-dag" | "sync" | "cleanup" => {
             concert::run_command(cmd.as_str(), &rest, stdout, stderr)
         }
+        "events" => events::run(&rest, stdout, stderr),
         "claim-next" => ExitCode::from(worker::cmd_claim_next(&rest, stdout, stderr)),
         "merge-to-train" => ExitCode::from(worker::cmd_merge_to_train(&rest, stdout, stderr)),
         "park" => ExitCode::from(worker::cmd_park(&rest, stdout, stderr)),
