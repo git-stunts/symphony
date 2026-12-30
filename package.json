@@ -12,16 +12,16 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/git-stunts/symphony.git"
+    "url": "git+https://github.com/taskalisk/symphony.git"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "bugs": {
-    "url": "https://github.com/git-stunts/symphony/issues"
+    "url": "https://github.com/taskalisk/symphony/issues"
   },
-  "homepage": "https://github.com/git-stunts/symphony#readme",
+  "homepage": "https://github.com/taskalisk/symphony#readme",
   "private": "true",
   "devDependencies": {
     "@git-stunts/docker-guard": "^0.1.0"
