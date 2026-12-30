@@ -1152,8 +1152,38 @@ GIT
     assert_eq "$refs_before" "$refs_after" "invalid intent preserves all refs"
     git update-ref "$pending_ref" "$commit" "$stale"
 
+    # Mismatched evidence must also survive when the task has not merged.
+    local field
+    for field in concert_id train train_branch issue branch task_tip_sha before_train_sha merge_msg schema_version; do
+      blob=$(jq --arg key "$field" '.[$key] = (if $key == "schema_version" then 2 else "other" end)' <<<"$intent_json" | git hash-object -w --stdin)
+      tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+      stale=$(git commit-tree "$tree" -m "mismatched $field")
+      git update-ref "$pending_ref" "$stale" "$commit"
+      refs_before=$(git for-each-ref refs/heads refs/symphony)
+      rc=0
+      diagnostic=$("$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
+      assert_eq 1 "$rc" "refuse mismatched $field"
+      assert_contains "$diagnostic" "pending merge" "identify mismatched $field"
+      refs_after=$(git for-each-ref refs/heads refs/symphony)
+      assert_eq "$refs_before" "$refs_after" "preserve mismatched $field"
+      git update-ref "$pending_ref" "$commit" "$stale"
+    done
+
     git -C "$train_wt" merge --no-ff --no-edit -m "$msg" "$b1" >/dev/null
     landed_sha=$(git -C "$train_wt" rev-parse HEAD)
+    # A new task commit after the crash must not overwrite evidence of the
+    # first merge. Keep the tree identical so cleanliness cannot mask the bug.
+    local advanced
+    advanced=$(git commit-tree "${tip_sha}^{tree}" -p "$tip_sha" -m "later worker commit")
+    git update-ref "refs/heads/$b1" "$advanced" "$tip_sha"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    rc=0
+    diagnostic=$("$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
+    assert_eq 1 "$rc" "refuse changed task tip after interrupted boarding"
+    assert_contains "$diagnostic" "pending merge" "identify the unresolved intent"
+    refs_after=$(git for-each-ref refs/heads refs/symphony)
+    assert_eq "$refs_before" "$refs_after" "changed task preserves first merge and intent"
+    git update-ref "refs/heads/$b1" "$tip_sha" "$advanced"
     rc=0
     blob=$(jq '.train_branch="another-train"' <<<"$intent_json" | git hash-object -w --stdin)
     tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)

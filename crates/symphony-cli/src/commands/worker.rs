@@ -2355,19 +2355,24 @@ fn execute_or_recover_merge(
         .git
         .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?;
 
-    if let Some((p_oid, intent)) = &pending
-        && intent.matches_retry(
+    if let Some((p_oid, intent)) = &pending {
+        // A completed boarding removes its intent. A surviving intent may
+        // describe a merge that landed before the ledger was persisted.
+        if !intent.matches_retry(
             state.concert_id.as_str(),
             train_slug,
             canonical.as_str(),
             branch,
             task_tip_sha,
-        )
-    {
-        if intent.train_branch != state.active_train.branch {
+        ) || intent.schema_version != 1
+            || intent.train_branch != state.active_train.branch
+            || intent.merge_msg != merge_msg
+            || Oid::parse(&intent.before_train_sha).is_err()
+            || (!already_merged && intent.before_train_sha != before_train_sha)
+        {
             return Err(CmdError::domain(format!(
-                "merge-to-train: pending merge targets {} instead of {}",
-                intent.train_branch, state.active_train.branch
+                "merge-to-train: pending merge {p_oid} does not match this retry of {canonical} on {}. Reconcile the pending intent before boarding.",
+                state.active_train.branch
             )));
         }
         if already_merged
