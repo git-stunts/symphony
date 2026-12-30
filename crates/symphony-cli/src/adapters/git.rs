@@ -471,20 +471,27 @@ impl GitAdapter {
     ///
     /// # Errors
     ///
-    /// Returns [`GitError`] if spawning `git` fails or stdout is invalid UTF-8.
+    /// Returns [`GitError`] on Git failure or a successful lookup without a usable OID.
     pub fn ref_oid(&self, reference: &str) -> Result<Option<String>, GitError> {
-        let out = self.run_raw(
-            &self.repo_dir,
-            &["rev-parse", "--verify", "--quiet", reference],
-            None,
-            &[],
-        )?;
-        if !out.status.success() {
-            return Ok(None);
+        let args = ["rev-parse", "--verify", "--quiet", reference];
+        let out = self.run_raw(&self.repo_dir, &args, None, &[])?;
+        match out.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(None),
+            status => {
+                return Err(GitError::CommandFailed {
+                    args: args.into_iter().map(String::from).collect(),
+                    status,
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
         }
         let oid = decode_utf8_trimmed(&out.stdout, "ref_oid")?;
         if oid.is_empty() {
-            Ok(None)
+            Err(GitError::InvalidOutput {
+                context: format!("ref_oid({reference})"),
+                detail: String::from("empty object ID"),
+            })
         } else {
             Ok(Some(oid))
         }
