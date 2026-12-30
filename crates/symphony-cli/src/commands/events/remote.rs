@@ -4,8 +4,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{Batch, Object, Value, options::Subscription, parse_json};
-use symphony_core::model::{Oid, RepoSlug};
+use super::options::{Subscription, parse_head};
+use super::{Batch, Object, Value, parse_json};
+use symphony_core::model::RepoSlug;
 
 const CAP: u64 = 1024 * 1024;
 
@@ -98,8 +99,7 @@ fn reconcile(
     let actual = snapshot
         .and_then(|v| v.get("headRefOid"))
         .and_then(Value::as_str)
-        .filter(|s| s.len() == 40)
-        .and_then(|s| Oid::parse(s).ok());
+        .and_then(parse_head);
     let state = snapshot
         .and_then(|v| v.get("state"))
         .and_then(Value::as_str);
@@ -138,11 +138,14 @@ fn reconcile(
     // The head may have moved away and back between the two observations.
     // Keep the wake's actual head separate from the merge snapshot.
     if outcome == Some("superseded")
-        && let Some(other) = wake.and_then(|w| w.get("actual"))
+        && let Some(other) = wake
+            .and_then(|w| w.get("actual"))
+            .and_then(Value::as_str)
+            .and_then(parse_head)
     {
         let mut prior = fields.clone();
         prior.remove("pr_state");
-        prior.insert("actual".into(), other.clone());
+        prior.insert("actual".into(), other.as_str().into());
         observed = batch("superseded", prior, "superseded", "head_changed");
     }
     if state == Some("MERGED") {
@@ -219,11 +222,8 @@ fn terminal(code: i32, raw: &str, request: &Subscription, url: &str) -> Option<V
     if matches!(expected, 0 | 1 | 6) && stop.get("actual")?.as_str()? != request.head.as_str() {
         return None;
     }
-    if expected == 5 {
-        let actual = stop.get("actual")?.as_str()?;
-        if actual.len() != 40 || Oid::parse(actual).ok()? == request.head {
-            return None;
-        }
+    if expected == 5 && parse_head(stop.get("actual")?.as_str()?)? == request.head {
+        return None;
     }
     (code == expected).then(|| stop.clone())
 }

@@ -21,6 +21,11 @@ pub(super) struct Subscription {
     pub reviewer: Option<String>,
 }
 
+pub(super) fn parse_head(raw: &str) -> Option<Oid> {
+    let oid = Oid::parse(raw).ok()?;
+    (raw.len() == 40 && !oid.is_zero()).then_some(oid)
+}
+
 impl Options {
     pub(super) fn parse(args: &[String]) -> Result<Self> {
         let mut flags = BTreeMap::new();
@@ -36,15 +41,20 @@ impl Options {
         }
         let concert = ConcertId::parse(flags.remove("--concert").ok_or(HELP)?)?;
         let consumer = ConcertId::parse(flags.remove("--consumer").ok_or(HELP)?)?;
+        for name in [concert.as_str(), consumer.as_str()] {
+            // Git reserves the literal byte suffix on ref components.
+            if name.contains("..") || name.ends_with('.') || name.as_bytes().ends_with(b".lock") {
+                return Err("invalid Git ref component in concert or consumer".into());
+            }
+        }
         let ack = flags.remove("--ack").map(Oid::parse).transpose()?;
         let subscription = if let Some(number) = flags.remove("--pr") {
             let pr = number.parse::<u64>()?;
-            let head = Oid::parse(flags.remove("--head").ok_or(HELP)?)?;
+            let head = parse_head(flags.remove("--head").ok_or(HELP)?).ok_or(HELP)?;
             let timeout = flags.remove("--timeout").ok_or(HELP)?.parse::<u64>()?;
             let reviewer = flags.remove("--by").map(str::to_owned);
             if ack.is_some()
                 || pr == 0
-                || head.as_str().len() != 40
                 || !(1..=600).contains(&timeout)
                 || reviewer.as_ref().is_some_and(|name| {
                     name.is_empty()

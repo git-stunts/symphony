@@ -73,7 +73,7 @@ test_local() {
   replay=$(feed)
   [[ $replay == "$batch" ]]
   ack "$batch"
-  feed | jq -e '.events == []'
+  feed | jq -e '.pending == false and .events == [] and (has("receipt")|not)'
   # The receiver log remains addressable even after source ref cleanup.
   git update-ref -d refs/symphony/concerts/c1/state
   local retained
@@ -248,11 +248,33 @@ test_superseded() {
     (.events|any(.kind=="pr_merged")) and (.events|all(.kind!="superseded"))'
 }
 
+test_consumer_ref() {
+  setup_concert
+  local name status
+  for name in east.lock east..west east.; do
+    status=0
+    "$SYMPHONY_BIN" events --concert c1 --consumer "$name" --json || status=$?
+    [[ $status == 2 ]]
+  done
+}
+
+test_null_heads() {
+  setup_remote
+  local zero=0000000000000000000000000000000000000000 batch status=0
+  "$SYMPHONY_BIN" events --concert c1 --consumer east --pr 7 --head "$zero" --timeout 3 --json || status=$?
+  [[ $status == 2 ]]
+  batch=$(ACTUAL_SHA=$zero remote)
+  jq -e '.health=="gap" and (.events|any(.kind=="source_gap"))' <<<"$batch"
+  ack "$batch"
+  export OUTCOME=superseded END_CODE=5 EXIT_CODE=5 WAKE_HEAD=$zero
+  remote | jq -e '.health=="gap" and (.events|all(.kind!="superseded"))'
+}
+
 test_returned_head() {
   setup_remote
   export OUTCOME=superseded END_CODE=5 EXIT_CODE=5 STATE=MERGED
-  export WAKE_HEAD=2222222222222222222222222222222222222222
-  remote | jq -e --arg wake "$WAKE_HEAD" --arg head "$HEAD_SHA" '
+  export WAKE_HEAD=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  remote | jq -e --arg wake "${WAKE_HEAD,,}" --arg head "$HEAD_SHA" '
     .health=="superseded" and (.events|any(.kind=="superseded" and .actual==$wake)) and
     (.events|any(.kind=="pr_merged" and .actual==$head))'
 }
@@ -288,6 +310,8 @@ if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_shallow
 run_test test_legacy_reclaim
 run_test test_superseded
+run_test test_null_heads
+run_test test_consumer_ref
 run_test test_returned_head
 run_test test_local
 run_test test_gap_on_new_head

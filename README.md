@@ -210,8 +210,11 @@ git symphony events --concert c1 --consumer east --ack "$RECEIPT" --json
 git symphony events --concert c1 --consumer east --pr 7 --head "$HEAD_SHA" --timeout 30 --json
 ```
 
-_Illustrative sequence. Set RECEIPT to the first output's receipt after
-processing, and HEAD_SHA to PR 7's full 40-digit commit ID. Add `--by LOGIN`
+_Illustrative sequence. Run the acknowledgement line only for a response
+with `pending: true`. After processing, set RECEIPT to that response's
+`receipt`, even if `duplicate` is true. A caught-up response with
+`pending: false` has no receipt. Set HEAD_SHA to PR 7's full nonzero
+40-digit commit ID. Add `--by LOGIN`
 for a review instead of checks. Local reads need only Git. Remote reads
 require the standalone gh-wait executable and authenticated gh._
 
