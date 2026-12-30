@@ -2353,7 +2353,7 @@ fn execute_or_recover_merge(
             .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?
         {
             if let Some(recovered) =
-                find_unique_recovered_merge(&rt.git, state, train_wt, &intent, task_tip_sha)
+                find_unique_recovered_merge(&rt.git, state, train_wt, &intent, task_tip_sha)?
             {
                 return Ok((recovered, Some(p_oid)));
             }
@@ -2436,21 +2436,15 @@ fn find_unique_recovered_merge(
     train_wt: &Path,
     intent: &PendingMergeIntent,
     task_tip_sha: &str,
-) -> Option<String> {
+) -> Result<Option<String>, GitError> {
     let range = format!("{}..HEAD", intent.before_train_sha);
-    let candidates = git
-        .rev_list_merges(&range, Some(train_wt))
-        .unwrap_or_default();
+    let candidates = git.rev_list_merges(&range, Some(train_wt))?;
     let train_slug = state.active_train.slug.as_str();
     let mut matches = Vec::new();
 
     for cand in candidates {
-        let parents = git
-            .commit_parents(&cand, Some(train_wt))
-            .unwrap_or_default();
-        let subject = git
-            .commit_subject(&cand, Some(train_wt))
-            .unwrap_or_default();
+        let parents = git.commit_parents(&cand, Some(train_wt))?;
+        let subject = git.commit_subject(&cand, Some(train_wt))?;
         let exact_parents = parents.len() == 2
             && parents.first().map(String::as_str) == Some(intent.before_train_sha.as_str())
             && parents.get(1).map(String::as_str) == Some(task_tip_sha);
@@ -2467,11 +2461,11 @@ fn find_unique_recovered_merge(
         }
     }
 
-    if matches.len() == 1 {
+    Ok(if matches.len() == 1 {
         matches.into_iter().next()
     } else {
         None
-    }
+    })
 }
 
 fn build_noop_merge_error(

@@ -1115,6 +1115,43 @@ test_issue4_and_5_interrupted_boarding_recovery_and_verified_adopted_eject() {
     refs_after=$(git for-each-ref refs/heads refs/symphony)
     assert_eq "$refs_before" "$refs_after" "preserve mismatched intent and claims"
     git update-ref "$pending_ref" "$commit" "$stale"
+    # Simulate a second candidate whose metadata Git cannot read. An unreadable
+    # candidate cannot establish that the landed merge is unique.
+    local git_bin fault diagnostic alternate
+    git_bin=$(command -v git)
+    alternate=$(git commit-tree "${landed_sha}^{tree}" -p "$before_sha" -p "$tip_sha" -m "$msg" -m "second candidate")
+    mkdir "$tmp/git-fault"
+    cat >"$tmp/git-fault/git" <<'GIT'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  "symbolic-ref --quiet --no-recurse HEAD") operation=head ;;
+  "rev-list --merges "*)
+    operation=list
+    if [[ $FAULT != list ]]; then
+      printf '%s\n' "$OTHER"
+    fi ;;
+  "rev-list --parents -n 1 $OTHER") operation=parents ;;
+  "show -s --format=%s $OTHER") operation=subject ;;
+  *) operation=pass ;;
+esac
+if [[ $operation == "$FAULT" ]]; then
+  echo "injected $FAULT failure" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "$@"
+GIT
+    chmod +x "$tmp/git-fault/git"
+    refs_before=$(git for-each-ref refs/heads refs/symphony)
+    for fault in parents subject head list; do
+      rc=0
+      diagnostic=$(PATH="$tmp/git-fault:$PATH" REAL_GIT="$git_bin" FAULT="$fault" OTHER="$alternate" \
+        "$SYMPHONY_BIN" merge-to-train --concert rec1 --issue 1 --branch "$b1" --json 2>&1) || rc=$?
+      refs_after=$(git for-each-ref refs/heads refs/symphony)
+      assert_eq 1 "$rc" "fail closed on $fault read failure"
+      assert_contains "$diagnostic" "injected $fault failure" "preserve Git diagnostic"
+      assert_eq "$refs_before" "$refs_after" "preserve pending intent and claims on $fault failure"
+    done
     assert_train_checkout_refused "$train_wt" train/rec1/a merge-to-train --concert rec1 --issue 1 --branch "$b1" --json
 
     # Retry merge-to-train recovers the exact verified merge commit without creating a second merge!

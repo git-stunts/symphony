@@ -726,12 +726,16 @@ impl GitAdapter {
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         // A symbolic alias can resolve to the right tip while HEAD names a
         // different branch. Check the direct target and final destination.
-        let direct = self.run_raw(
-            worktree,
-            &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
-            None,
-            &[],
-        )?;
+        let args = ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"];
+        let direct = self.run_raw(worktree, &args, None, &[])?;
+        // Only status 1 means detached HEAD. Preserve fatal Git diagnostics.
+        if !direct.status.success() && direct.status.code() != Some(1) {
+            return Err(GitError::CommandFailed {
+                args: args.into_iter().map(String::from).collect(),
+                status: direct.status.code(),
+                stderr: String::from_utf8_lossy(&direct.stderr).into_owned(),
+            });
+        }
         if !direct.status.success()
             || direct.stdout.strip_suffix(b"\n") != Some(reference.as_bytes())
             || self
