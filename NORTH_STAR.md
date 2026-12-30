@@ -45,8 +45,11 @@ authority to execute commands or merge changes.
 
 The [current command reference](README.md#commands) describes the supported CLI.
 Live roadmap planning invokes Taskalisk. Saved DAG and plan files let an
-operator work without running Taskalisk, but still use its formats. Today a
-train rejects tasks that depend on one another. A new concert defaults to one
+operator work without running Taskalisk, but still use its formats.
+`merge-to-train` checks the dependency boundary when boarding a task.
+`init --adopt-train --boarded` records the supplied membership without
+checking dependencies between those members. Inspect that layout before
+adoption. A new concert defaults to one
 train in flight. Ejection records downstream holds. Clearing a hold alone
 does not replay the affected changes.
 
@@ -130,7 +133,11 @@ share a repository. Each must still see prerequisites outside its own scope.
 | Train | One atomic landing must precede another. | Grouping tasks preserves a feasible landing order. |
 | Wait-for | An action currently needs a resource, decision or observation. | The recorded conditions still explain the wait, including alternative ways to proceed. |
 
-In this illustrative example, A and B share one train. C and D share another.
+Two concerts run concurrently in the same repository. East coordinates
+the schema change A and B on one train. West coordinates its consumers
+C and D on another. West keeps B in its plan as an external prerequisite.
+An East worker, X, also holds the shared database lock for a separate
+validation task that can continue after B lands.
 
 ```text
 Plan       A ──▶ B ──▶ C     B produces the schema that C consumes.
@@ -141,9 +148,10 @@ Trains     [ A B ] ──▶ [ C D ]          One outstanding landing dependency
 Runtime    C ──▶ database lock ──▶ X     X currently holds the lock.
 ```
 
-Suppose B has landed and both consumers have the new schema. C waits for X,
-but D can run. When X releases the lock, Symphony should reconsider C against
-current conditions. X could release the lock before finishing its own task.
+Once East lands A and B together, West verifies the schema on its own
+base. C needs the database, so West runs D while X continues validation.
+When X releases the lock, West rechecks C's inputs and tries to acquire
+the lock. X could release the lock before finishing its own task.
 Making X a permanent prerequisite of C would hide that opportunity.
 
 A **reservation** assigns future work to a concert. A **claim** assigns current
