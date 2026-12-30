@@ -286,6 +286,25 @@ _Listing 9. Runnable Docker-guarded verification targets. `make lint` runs `bash
 
 Running `make test-container` directly on the host fails closed with `HOST EXECUTION PROHIBITED` (exit `2`), confirming the container guard stays active.
 
+### Clocks and lock retries
+
+`ClockAdapter` implements `ClockPort` for timestamps and Git commit dates.
+`SYMPHONY_NOW` still accepts Unix seconds or an ISO timestamp. A numeric
+override produces a Git date of `<seconds> +0000`. An ISO override retains its offset and fractional seconds and passes
+through unchanged in both timestamp and Git date methods.
+
+For `LockAdapter::acquire`, `SYMPHONY_LOCK_WAIT` sets a monotonic budget in seconds.
+Even zero allows one immediate claim. After contention, the adapter waits
+up to 50 ms or the remaining budget, whichever is shorter. It checks the
+deadline again on wake. The budget limits retries. An already running
+`git-locks` command can finish after the deadline. The separate `run_with_lock` path
+delegates waiting to `git-locks with --wait`.
+
+Library callers can pass a `LockWait` scheduler to `LockAdapter::acquire_with`.
+An early wake permits a retry while time remains. Returning an interrupted
+I/O error cancels the wait. The CLI uses the system monotonic clock.
+Run `make test` to check the manual scheduler and real lock adapter together.
+
 ## License
 
 `git-symphony` is licensed under [Apache 2.0](LICENSE). Attribution notices are listed in [NOTICE](NOTICE).

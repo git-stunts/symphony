@@ -82,6 +82,15 @@ impl Error for UsageOrEnvError {}
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GitError {
+    /// Worktree is not attached to the requested local ref at its expected tip.
+    UnexpectedCheckout {
+        /// Worktree selected for mutation.
+        worktree: PathBuf,
+        /// Fully qualified local branch ref.
+        reference: String,
+        /// Expected tip in the concert repository.
+        tip: String,
+    },
     /// Usage, environment, or missing `git` binary error (exit 2).
     UsageOrEnv(UsageOrEnvError),
     /// Atomic local compare-and-swap update failed because the ref moved or already existed.
@@ -155,7 +164,8 @@ impl GitError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::UsageOrEnv(err) => err.exit_code(),
-            Self::CasConflict { .. }
+            Self::UnexpectedCheckout { .. }
+            | Self::CasConflict { .. }
             | Self::RemoteCasConflict { .. }
             | Self::RefNotFound { .. }
             | Self::MergeConflict { .. }
@@ -171,6 +181,15 @@ impl fmt::Display for GitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UsageOrEnv(err) => write!(f, "{err}"),
+            Self::UnexpectedCheckout {
+                worktree,
+                reference,
+                tip,
+            } => write!(
+                f,
+                "expected worktree {} to be attached to {reference} at {tip} in this repository",
+                worktree.display()
+            ),
             Self::CasConflict {
                 reference,
                 expected_oid,
@@ -234,7 +253,8 @@ impl Error for GitError {
         match self {
             Self::UsageOrEnv(err) => Some(err),
             Self::Io { source, .. } => Some(source),
-            Self::CasConflict { .. }
+            Self::UnexpectedCheckout { .. }
+            | Self::CasConflict { .. }
             | Self::RemoteCasConflict { .. }
             | Self::RefNotFound { .. }
             | Self::MergeConflict { .. }

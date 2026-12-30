@@ -1399,17 +1399,14 @@ fn execute_eject(rt: &RuntimeEnv, parsed: &EjectArgs) -> Result<EjectOutcome, Cm
         &parsed.issue_selector,
     )?;
 
-    let train_info = find_active_or_inflight_train(&state, slug).ok_or_else(|| {
-        CmdError::domain(format!(
-            "eject: worktree for train '{slug}' not found (run resume first)"
-        ))
-    })?;
+    let train_info = find_active_or_inflight_train(&state, slug)
+        .filter(|train| Path::new(&train.worktree).is_dir())
+        .ok_or_else(|| {
+            CmdError::domain(format!(
+                "eject: worktree for train '{slug}' not found (run resume first)"
+            ))
+        })?;
     let train_wt = Path::new(&train_info.worktree);
-    if train_info.worktree.is_empty() || !train_wt.is_dir() {
-        return Err(CmdError::domain(format!(
-            "eject: worktree for train '{slug}' not found (run resume first)"
-        )));
-    }
     if !rt.git.is_worktree_clean(train_wt)? {
         return Err(CmdError::domain(format!(
             "eject: train worktree {} is not clean",
@@ -1417,12 +1414,15 @@ fn execute_eject(rt: &RuntimeEnv, parsed: &EjectArgs) -> Result<EjectOutcome, Cm
         )));
     }
 
+    let train_ref = format!("refs/heads/{}", train_info.branch);
+    let train_tip = rt.git.resolve_commit(&train_ref, None)?;
     let full_merge_oid =
-        verify_merge_commit_on_train(&rt.git, train_wt, &train_info.branch, &parsed.merge_sha)?;
+        verify_merge_commit_on_train(&rt.git, train_wt, &train_ref, &train_tip, &parsed.merge_sha)?;
 
     let validation_state =
         resolve_boarding_shas_for_eject(&rt.git, train_wt, &state, slug, &canonical_issue)?;
     validate_eject_boarding(&validation_state, slug, &canonical_issue, &full_merge_oid)?;
+    rt.git.verify_checkout(train_wt, &train_ref, &train_tip)?;
 
     let revert_sha_str = rt
         .git
@@ -1495,6 +1495,7 @@ fn verify_merge_commit_on_train(
     git: &GitAdapter,
     train_wt: &Path,
     train_branch: &str,
+    train_tip: &str,
     raw_merge_sha: &str,
 ) -> Result<Oid, CmdError> {
     let Ok(full_sha) = git.resolve_commit(raw_merge_sha, Some(train_wt)) else {
@@ -1508,7 +1509,7 @@ fn verify_merge_commit_on_train(
             "eject: {raw_merge_sha} is not a merge commit (missing second parent for -m 1)"
         )));
     }
-    if !git.is_ancestor(&full_sha, "HEAD", Some(train_wt))? {
+    if !git.is_ancestor(&full_sha, train_tip, Some(train_wt))? {
         return Err(CmdError::domain(format!(
             "eject: {raw_merge_sha} is not an ancestor of train {train_branch}"
         )));
