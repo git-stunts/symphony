@@ -2346,10 +2346,16 @@ fn execute_or_recover_merge(
     merge_msg: &str,
 ) -> Result<(String, Option<String>), CmdError> {
     let pending = read_pending_merge(&rt.git, pending_ref)?;
-    let mut pending_oid = pending.as_ref().map(|(oid, _)| oid.clone());
+    // Replace an unlanded intent with one CAS. A failed write must leave the
+    // previous intent recoverable. Concurrent Git clients bypassing the
+    // concert locks are unsupported.
+    let pending_oid = pending.as_ref().map(|(oid, _)| oid.as_str());
     let train_slug = state.active_train.slug.as_str();
+    let already_merged = rt
+        .git
+        .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?;
 
-    if let Some((p_oid, intent)) = pending
+    if let Some((p_oid, intent)) = &pending
         && intent.matches_retry(
             state.concert_id.as_str(),
             train_slug,
@@ -2364,25 +2370,21 @@ fn execute_or_recover_merge(
                 intent.train_branch, state.active_train.branch
             )));
         }
-        if rt
-            .git
-            .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?
+        if already_merged
+            && let Some(recovered) = find_unique_recovered_merge(
+                &rt.git,
+                state,
+                train_wt,
+                intent,
+                task_tip_sha,
+                before_train_sha,
+            )?
         {
-            if let Some(recovered) =
-                find_unique_recovered_merge(&rt.git, state, train_wt, &intent, task_tip_sha)?
-            {
-                return Ok((recovered, Some(p_oid)));
-            }
-        } else {
-            let _ = rt.git.ref_delete_cas(pending_ref, &p_oid);
-            pending_oid = None;
+            return Ok((recovered, Some(p_oid.clone())));
         }
     }
 
-    if rt
-        .git
-        .is_ancestor(task_tip_sha, before_train_sha, Some(train_wt))?
-    {
+    if already_merged {
         return Err(build_noop_merge_error(
             canonical,
             branch,
@@ -2412,7 +2414,7 @@ fn execute_or_recover_merge(
     let new_pending_oid = rt.git.ref_write_json_cas(
         pending_ref,
         &intent.to_json().to_pretty_string(),
-        pending_oid.as_deref(),
+        pending_oid,
         &intent_msg,
     )?;
 
@@ -2452,8 +2454,9 @@ fn find_unique_recovered_merge(
     train_wt: &Path,
     intent: &PendingMergeIntent,
     task_tip_sha: &str,
+    before_train_sha: &str,
 ) -> Result<Option<String>, GitError> {
-    let range = format!("{}..HEAD", intent.before_train_sha);
+    let range = format!("{}..{before_train_sha}", intent.before_train_sha);
     let candidates = git.rev_list_merges(&range, Some(train_wt))?;
     let train_slug = state.active_train.slug.as_str();
     let mut matches = Vec::new();
