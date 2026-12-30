@@ -247,9 +247,11 @@ pub trait LockPort {
     ) -> Result<Result<T, E>, PortError>;
 }
 
-/// Port for deterministic UTC timestamps (honoring `SYMPHONY_NOW` in adapters).
+/// Port for wall timestamps honoring `SYMPHONY_NOW` in adapters.
 pub trait ClockPort {
-    /// Returns the current UTC timestamp in ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// Returns UTC for live and Unix-epoch clocks. An explicit ISO override
+    /// passes through verbatim, including its offset and fractional seconds.
+    /// Callers must not assume a trailing `Z` for overrides.
     fn now_iso_utc(&self) -> String;
 
     /// Returns the Git commit date string (`<epoch> +0000` or ISO-8601).

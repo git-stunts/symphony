@@ -93,7 +93,7 @@ impl ClockAdapter {
         })
     }
 
-    /// Returns the current timestamp formatted as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// Returns UTC for system and epoch clocks, or the exact ISO override.
     #[must_use]
     pub fn now_iso(&self) -> String {
         symphony_core::ports::ClockPort::now_iso_utc(self)

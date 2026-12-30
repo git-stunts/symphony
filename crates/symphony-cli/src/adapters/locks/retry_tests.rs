@@ -1,7 +1,9 @@
 //! A scripted wake controls elapsed time independently of the UTC clock.
 #![allow(clippy::expect_used, reason = "fixed UTC test fixtures must parse")]
 
+use std::cell::Cell;
 use std::io;
+use std::rc::Rc;
 use std::time::Duration;
 
 use symphony_core::ports::ClockPort;
@@ -10,8 +12,8 @@ use super::{LockError, LockWait, retry_claim};
 use crate::adapters::ClockAdapter;
 
 struct ManualWait {
-    elapsed: Duration,
-    wake_at: Option<Duration>,
+    elapsed: Rc<Cell<Duration>>,
+    wakes: std::vec::IntoIter<Duration>,
     waits: Vec<Duration>,
     wall: ClockAdapter,
 }
@@ -19,8 +21,8 @@ struct ManualWait {
 impl ManualWait {
     fn new(wake_at: Option<Duration>) -> Self {
         Self {
-            elapsed: Duration::ZERO,
-            wake_at,
+            elapsed: Rc::default(),
+            wakes: Vec::from_iter(wake_at).into_iter(),
             waits: Vec::new(),
             wall: ClockAdapter::from_override("60").expect("fixed UTC"),
         }
@@ -29,14 +31,15 @@ impl ManualWait {
 
 impl LockWait for ManualWait {
     fn now(&self) -> Duration {
-        self.elapsed
+        self.elapsed.get()
     }
 
     fn wait(&mut self, duration: Duration) -> io::Result<()> {
-        assert!(self.waits.is_empty(), "unexpected second wait");
+        assert!(self.waits.len() < 3, "unexpected retry loop");
         self.waits.push(duration);
         self.wall = ClockAdapter::from_override("0").expect("rewind UTC");
-        self.elapsed = self.wake_at.ok_or(io::ErrorKind::Interrupted)?;
+        self.elapsed
+            .set(self.wakes.next().ok_or(io::ErrorKind::Interrupted)?);
         Ok(())
     }
 }
@@ -107,4 +110,24 @@ fn zero_wait_keeps_one_immediate_attempt() {
     assert!(matches!(result, Err(LockError::Refused { .. })));
     assert_eq!(calls, 1);
     assert_eq!(clock.waits, Vec::<Duration>::new());
+}
+
+#[test]
+fn successive_refusals_charge_command_time_to_the_same_budget() {
+    let mut clock = ManualWait::new(None);
+    clock.wakes = vec![Duration::from_millis(60), Duration::from_millis(100)].into_iter();
+    let elapsed = Rc::clone(&clock.elapsed);
+    let mut calls = 0;
+    let result = retry_claim(&mut clock, Duration::from_millis(100), || {
+        calls += 1;
+        elapsed.set(elapsed.get() + Duration::from_millis(10));
+        Err::<(), _>(refusal())
+    });
+    assert!(matches!(result, Err(LockError::Refused { .. })));
+    assert_eq!(calls, 2);
+    // Each claim consumed 10 ms, so after the first 50 ms sleep 30 ms remain.
+    assert_eq!(
+        clock.waits,
+        [Duration::from_millis(50), Duration::from_millis(30)]
+    );
 }

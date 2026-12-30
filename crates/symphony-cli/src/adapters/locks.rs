@@ -536,6 +536,8 @@ pub trait LockWait {
     fn now(&self) -> Duration;
 
     /// Wait up to the requested interval, allowing early wakeups.
+    /// Repeated waits must eventually advance monotonic time or return an
+    /// error. An individual wake may occur in the same clock tick.
     ///
     /// # Errors
     ///
