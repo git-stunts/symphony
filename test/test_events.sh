@@ -74,6 +74,14 @@ test_local() {
   [[ $replay == "$batch" ]]
   ack "$batch"
   feed | jq -e '.pending == false and .events == [] and (has("receipt")|not)'
+  local ref=refs/symphony/concerts/c1/state blob tree next
+  blob=$(git show "$ref:payload.json" |
+    jq '.train_issues.a += [(.train_issues.a[-1] | .merge_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]' |
+    git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  next=$(git commit-tree "$tree" -p "$ref" -m 'symphony(c1): merged example/demo#1 to train/c1/a epoch=4')
+  git update-ref "$ref" "$next"
+  feed | jq -e '(.events|length)==3 and (.events|all(.head=="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))'
   # The receiver log remains addressable even after source ref cleanup.
   git update-ref -d refs/symphony/concerts/c1/state
   local retained
@@ -121,6 +129,12 @@ VIEW
   local received
   received=$(feed)
   ack "$received"
+}
+
+test_ambiguous_snapshot() {
+  setup_remote
+  STATE='OPEN","state":"MERGED'
+  remote | jq -e '.health=="gap" and (.events|all(.kind!="pr_merged"))'
 }
 
 test_envelope() {
@@ -412,6 +426,7 @@ run_test test_pending_cursor
 run_test test_acknowledged_cursor
 run_test test_corrupt
 run_test test_envelope
+run_test test_ambiguous_snapshot
 run_test test_identity
 run_test test_repository
 run_test test_first_binding

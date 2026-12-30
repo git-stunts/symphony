@@ -8,7 +8,9 @@ use std::error::Error;
 use std::io::Write;
 use std::process::ExitCode;
 
-use symphony_core::json::{JsonObject as Object, JsonValue as Value, parse_json};
+use symphony_core::json::{
+    JsonObject as Object, JsonValue as Value, parse_unique_json as parse_json,
+};
 use symphony_core::model::{ConcertState, Oid, RepoSlug};
 use symphony_core::sha256::sha256_hex;
 

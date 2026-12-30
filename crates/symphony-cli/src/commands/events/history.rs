@@ -78,9 +78,9 @@ pub(super) fn collect(
                 if kind == "merged" {
                     let head = snapshot
                         .train_issues
-                        .values()
-                        .flatten()
-                        .find(|r| r.issue == issue.as_str() || r.issue == raw)
+                        .get(snapshot.active_train.slug.as_str())
+                        .and_then(|records| records.last())
+                        .filter(|r| r.issue == issue.as_str() || r.issue == raw)
                         .and_then(|r| r.merge_sha.as_deref())
                         .ok_or("missing merge SHA")?;
                     base.insert("head".into(), Oid::parse(head)?.as_str().into());

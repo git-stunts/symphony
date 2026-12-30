@@ -255,6 +255,10 @@ and consumer ref together. Retry a concurrent update with the same consumer.
 
 A `worker_completed` observation represents boarding, and `capacity_released`
 reports a merge, claimed park or reclaim transition that calls for release.
+For merges and claimed parks the state commit can precede claim deletion.
+If the slot still looks busy, record a bounded reconciliation retry before
+acknowledging. Do not wait for another event to announce deletion. Check
+ownership again on retry and surface a stuck release if it persists.
 Unclaimed parks and older parks without claim evidence emit `state_changed`.
 The feed covers committed state history. A crash after claim deletion but
 before the reclaim commit can leave no event. Reconcile live claims on

@@ -250,7 +250,20 @@ impl<T: Into<Self>> From<Option<T>> for JsonValue {
 /// Returns [`UsageError::InvalidJson`] when the input is malformed, exceeds
 /// [`MAX_JSON_DEPTH`], or contains trailing non-whitespace tokens.
 pub fn parse_json(input: &str) -> Result<JsonValue, UsageError> {
-    let mut parser = Parser::new(input);
+    parse_document(input, false)
+}
+
+/// Parse an evidence document without silently overwriting a prior field.
+///
+/// # Errors
+///
+/// Returns a JSON error for duplicate decoded keys or invalid JSON.
+pub fn parse_unique_json(input: &str) -> Result<JsonValue, UsageError> {
+    parse_document(input, true)
+}
+
+fn parse_document(input: &str, reject_duplicates: bool) -> Result<JsonValue, UsageError> {
+    let mut parser = Parser::new(input, reject_duplicates);
     let value = parser.parse_value(0)?;
     parser.skip_whitespace();
     if let Some(byte) = parser.peek() {
@@ -477,14 +490,16 @@ fn write_escaped_string(s: &str, out: &mut String) {
 }
 
 struct Parser<'a> {
+    reject_duplicates: bool,
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
-    const fn new(src: &'a str) -> Self {
+    const fn new(src: &'a str, reject_duplicates: bool) -> Self {
         Self {
+            reject_duplicates,
             src,
             bytes: src.as_bytes(),
             pos: 0,
@@ -597,7 +612,9 @@ impl<'a> Parser<'a> {
                 return Err(self.err("expected ':' after object key"));
             }
             let value = self.parse_value(next_depth)?;
-            map.insert(key, value);
+            if map.insert(key, value).is_some() && self.reject_duplicates {
+                return Err(self.err("duplicate object key"));
+            }
             self.skip_whitespace();
             match self.next_byte() {
                 Some(b',') => {}
