@@ -57,7 +57,7 @@ Install the companion skill at [`skills/symphony/SKILL.md`](skills/symphony/SKIL
 
 _Table 2. Make install targets defined in [`Makefile`](Makefile). Both `install-bin` and `install-skill` copy artifacts out of the checkout so development and installed versions stay separate._
 
-If you do not use `sync-agents`, copy [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) into your agent skills directory manually rather than symlinking to this repository checkout.
+If you do not use `sync-agents`, copy [`skills/symphony/SKILL.md`](skills/symphony/SKILL.md) into your agent skills directory manually rather than symlinking to this repository checkout. If an earlier install created a symlink to the checkout, remove that symlink before copying so `cp` does not fail on identical source and destination files.
 
 ## Architecture
 
