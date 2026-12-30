@@ -1,5 +1,5 @@
 {
-  "name": "@git-stunts/symphony",
+  "name": "@taskalisk/symphony",
   "version": "1.0.0",
   "description": "--- title: git-symphony summary: Reference and quick-start guide for running git-locks-guarded rolling-frontier merge trains over Taskalisk issue-dag/2 DAGs. type: reference created: 2026-12-28T00:00:00-08:00 updated: 2026-12-28T07:40:00-08:00 visibility: public authors:   - James Ross   - Antigravity ---",
   "main": "index.js",
