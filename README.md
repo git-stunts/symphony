@@ -16,12 +16,12 @@ authors:
 
 ## Prerequisites
 
-Install the tools in Table 1 before building or running `git-symphony` on a repository. Missing required runtime tools fail closed with exit status `2`.
+Install the tools in Table 1 before building or running `git-symphony` on a repository. Missing required runtime tools fail closed with exit status `2`. Optional event sources report gaps as described below.
 
 | Tool | Requirement | Notes |
 | --- | --- | --- |
 | Git | `>= 2.31` | Used for worktree management, ancestry checks, and atomic `git update-ref` compare-and-swap (CAS) mutations. |
-| [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` | Serializes mutating operations via `GIT_LOCKS_STORE=self`; `git-symphony` fails closed with exit `2` if absent. |
+| [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` for lock-protected mutations | Serializes these operations via `GIT_LOCKS_STORE=self`. Local `events` needs only Git and updates consumer receipts with Git CAS. |
 | `taskalisk` | Required for `--roadmap` | Compiles live GitHub issues into `dag.json`; optional when passing `--dag-file` with `--plan-file`. |
 | `gh` (GitHub CLI) | Required for `check-gate --pr` | Queries live PR CI status, review threads, and review decisions via `gh api graphql`; optional when passing `--pr-gate-json <file>` or running local-only gates. |
 | Rust toolchain | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml) | Required at build time for `make install` and `make install-bin` (`cargo build --release --offline --locked --bin git-symphony`). |
@@ -194,13 +194,120 @@ _Listing 6. Illustrative recovery of an orphaned claim. The preserved task branc
 
 Combining `resume` and `reclaim` restores a concert cleanly after context compaction or worker crashes without losing committed work.
 
+### Resume a conductor event feed
+
+Run `git symphony events` from a concert with an execution repository.
+Reuse the same consumer name after a restart to resume delivery. Choose a
+distinct name for each independent subscription. Read the entire
+batch, durably record its receipt with your local decision inputs, and
+acknowledge only after processing. A conductor that crashes before acknowledgement
+receives the same receipt again. Treat every event as a wakeup hint and recheck
+current claims, capacity, train head and release evidence before acting.
+
+```bash
+git symphony events --concert c1 --consumer east --json
+git symphony events --concert c1 --consumer east --ack "$RECEIPT" --json
+git symphony events --concert c1 --consumer east --pr 7 --head "$HEAD_SHA" --timeout 30 --json
+```
+
+_Illustrative sequence. Run the acknowledgement line only for a response
+with `pending: true`. After processing, set RECEIPT to that response's
+`receipt`, even if `duplicate` is true. A caught-up response with
+`pending: false` has no receipt. Set HEAD_SHA to PR 7's full nonzero
+40-digit commit ID. Add `--by LOGIN`
+for a review instead of checks. Local reads need only Git. Remote reads
+use the standalone gh-wait executable and authenticated gh._
+
+For `events --pr`, these are optional observation sources. Missing
+executables or unavailable observations can produce a pending receipt
+with `health: gap` and exit status 0. Check the batch health even when
+delivery succeeds. Verify both tools on PATH and GitHub authentication
+before retrying.
+
+Each pull reads committed concert state history since the last acknowledged
+cursor. The optional GitHub step waits once for 1–600 seconds on the pinned
+head, then reconciles the PR head and merge state with one snapshot. Allow
+five seconds for subscription teardown and fifteen seconds for the snapshot.
+The local cursor is sampled after that wait. The two sources describe
+separate observations. Neither establishes the order of events across them.
+A pending receipt is returned before any new wait. An acknowledgement
+requires its exact object ID. Competing writes use Git compare-and-swap.
+If another process advances the consumer ref, read the pending batch again.
+
+The version 1 JSON envelope names the repository, concert, consumer, delivery
+sequence, observed timestamp, state cursor, epoch and last processed receipt.
+The pending commit ID is the receipt. Receipts remain in the local Git history
+at `refs/symphony-events/v1/<concert>/<consumer>`, outside concert sync and
+cleanup. Old concerts require no migration. Enabling the feed leaves the
+operational refs, claims and release gates unchanged. If a shallow boundary
+hides a parent before the feed reaches its cursor or the true root, delivery
+stops without advancing the consumer. Fetch the missing concert history and
+retry with the same consumer name.
+
+Events carry stable content IDs. Local IDs include the state commit.
+If a concert started without an execution repository, events preceding
+the first binding retain `repository: null`. The batch identifies the
+repository observed at delivery. A different live binding blocks replay
+and acknowledgement. Use a new consumer for the new repository. If cleanup
+removed the state ref, the original pending batch remains available for
+replay and acknowledgement. Receipt writes verify the observed state ref
+and consumer ref together. Retry a concurrent update with the same consumer.
+
+A `worker_completed` observation represents boarding, and `capacity_released`
+reports a merge, claimed park or reclaim transition that calls for release.
+For merges and claimed parks the state commit can precede claim deletion.
+If the slot still looks busy, record a bounded reconciliation retry before
+acknowledging. Do not wait for another event to announce deletion. Check
+ownership again on retry and surface a stuck release if it persists.
+Unclaimed parks and older parks without claim evidence emit `state_changed`.
+An unqualified issue number or an issue outside the bound execution
+repository produces a `history_gap`. Neither establishes a local release.
+The feed covers committed state history. A crash after claim deletion but
+before the reclaim commit can leave no event. Reconcile live claims on
+restart and before assuming a slot is free. Train and review
+observations include the relevant source commit. GitHub IDs identify a
+normalized result for one PR and head, not every underlying webhook.
+Consecutive identical successful observations set `duplicate` and produce
+no additional remote event. The observation time still advances. A merge
+is reported once per PR and head across subscriptions for the same consumer.
+Independent consumers can deduplicate merges by stable event ID. A gap in concert
+history resets duplicate detection. Choose a new consumer if the concert
+now targets a different repository. Damaged receipt fields or event IDs
+prevent replay and acknowledgement. Both pending and acknowledged records
+carry an integrity checksum over the entire compact JSON payload except the
+checksum itself. To verify a pending CLI response, remove both `receipt`
+(the commit ID added after persistence) and `integrity`. Compute SHA-256
+over the remaining compact JSON in sorted key order without a trailing
+newline and compare the hex digest with `integrity`.
+This detects accidental changes, including a misplaced
+cursor. It assumes trusted local writers. Anyone who can rewrite the ref can
+recompute the checksum or restore an older record.
+
+The feed checks the gh-wait 1.1.0 snapshot stream, run identity, pinned
+revision, terminal record and process status. An interrupted or truncated
+stream reports a gap even when the PR snapshot also reports a new head.
+If the head moves away and returns before the snapshot, the supersession
+records the intervening head. A confirmed merge of the pinned head still
+appears separately. A supersession without a distinct valid head reports
+a gap.
+A review wake means a review was submitted.
+It cannot establish approval.
+
+`health: gap` indicates interrupted or unavailable observation, an invalid
+wake or a break in the state chain. Reconcile the current state before
+acknowledging. A disconnected wait may still have a confirmed `pr_merged`
+event. `health: superseded` means start again with a newly verified head.
+A healthy snapshot cannot prove that all intermediate provider changes
+were delivered. Retain receipt IDs, including gaps, for later audit.
+
 ## Commands
 
-Every `git symphony` subcommand maps to one role; mutating commands operate atomically under `git-locks`, as summarized in Table 5.
+Every `git symphony` subcommand maps to one role; operational mutations run under `git-locks`, as summarized in Table 5.
 
 | Command | Role | Purpose and flags |
 | --- | --- | --- |
 | `init` | Setup | Initialize concert refs and initial train (`--concert`, `--roadmap` or `--dag-file` with `--plan-file`, `--repo`, `--sem-capacity`, `--allow-unadmitted-dag`, `--worktrees`, `--base`, `--train`, `--max-in-flight-trains`, `--adopt-train`, `--boarded`, `--verify-cmd`, `--remote`, `--train-max-issues`, `--train-max-files`, `--train-max-lines`, `--require-review`, `--no-review-gate`, `--json`). |
+| `events` | Conductor | Receive or acknowledge events (`--concert`, `--consumer`, optional `--ack` or `--pr`, `--head`, `--timeout`, `--by`). |
 | `status` | All | Inspect concert state, execution scope, active/in-flight/landed trains, `train_limits`, `review_policy`, `train_reviews`, claims, ejection holds, withheld ready tasks, discoveries, and admissible frontier (`--concert`, `--json`). |
 | `frontier` | All | Compute the ranked admissible rolling frontier honoring transitive prerequisites, ejection holds, dispatch holds, and active resource reservations (`--concert`, `--json`). |
 | `resume` | All | Reconcile missing train worktrees, audit orphaned and ejection-held claims, and display the admissible frontier (`--concert`, `--worktrees`, `--json`). |
