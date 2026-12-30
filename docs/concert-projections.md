@@ -26,6 +26,11 @@ authorities. Begin with a read-only comparison against Symphony’s Git history.
 Adopt WARP only if that comparison demonstrates a material advantage over
 a simpler journal.
 
+The first decision is whether to spend four hours on A once #36 and #93
+are complete. Production storage and experiments B through G remain separate
+decisions. The seven experiments total 35 hours before prerequisites and
+the separate replacement-conductor check.
+
 ## What the pilot established
 
 In three disposable Git repositories, a reviewer saw a boarded task and
@@ -57,70 +62,95 @@ version of 20.0.0. Use the source revision for this experiment.
 
 ## The projection contract
 
-A concert is a continuing responsibility for a set of delivery obligations.
+A concert has a persistent identity and a versioned scope of delivery obligations.
 A **view** is one immutable reading of that responsibility. Each decision pins
 a new view. Ending a concert releases its live resources and leaves its
 retained evidence available to authorized readers.
 
-The following is a proposed model, not a public WARP API.
+### Two cuts and one decision
+
+**The conductor’s visibility cut is primary.** A mirror can lag, import concurrent histories or rebuild a week later. Its patch order describes ingestion. Treating that order as the conductor’s knowledge would change the answer after a rebuild.
+
+1. At the decision boundary, freeze a consistent inbox snapshot V and the plan, scope, policy, evaluator, authority observations, clock readings and candidate revisions used with it. Record durable source event IDs, per-source epochs and cursors, known gaps and coverage attestations. Capture direct reads as observations too. A source cursor alone cannot prove receipt.
+2. Record U, the exact inputs consumed, including negative query results with coverage, predicates, rejected alternatives, tie-breaks and chosen action. Persist the decision record with its authoritative source transition or a recoverable source intent. If the link cannot be made, report a gap. Never require a successful WARP write on this path.
+3. Later, the shadow adapter resolves the required source IDs to WARP evidence at a fixed coordinate W. Store a separate mapping receipt binding V, W, source manifest, reader version and bounded witnesses. Multiple W may witness the same V. Preserve the original decision bytes.
+4. Require every used input to be visible and every required predecessor to be supported. Extra events readable at W stay outside V. A missing event at W produces an incomplete reconstruction. Do not silently substitute the current graph.
+
+### Projection rule
+
+Let H be immutable source events. Define x ≺ y from witnessed source predecessor links, explicit read dependencies and verified send/receive links, closed transitively. Distinguish this relation from Git parentage, WARP writer sequencing and task prerequisites. A received report about an external event need not imply receipt of all the provider’s private history. Declare the source boundary and any opaque external roots.
+
+For decision d, let V be the predecessor-closed set of locally recorded observations under that declared boundary, and U ⊆ V the consumed subset. Given authorized scope S, select roots from the pinned plan and decision, expand to required external prerequisites, resources, delivery records, reviewers and authority observations, then follow evidence dependencies within V. Call that support K. Return only the permitted output fields. Retain support references for inspection under their own access rules.
 
 ```text
-Visible(F) = causal closure of the admitted observations at writer tips F
-Facts      = select(Visible(F), scope, boundary evidence, read authority)
-View       = project(Facts, plan revision, policy revision, evaluator version)
-Decision   = evaluate(View, recorded external inputs, proposed action)
+K = predecessorClosure(requiredRoots(S, plan, question, V)) within V
+historical view = reduce(version, K, policy, recorded context)
+decision replay = evaluate(original evaluator, U, recorded context)
+audit = compare(replay, required predicates, coverage, actual effect)
 ```
 
-A frontier F names the graph and substrate version, a manifest of expected
-writers and their observed tips, and references to evidence needed to
-reconstruct those tips. Record an unseen writer distinctly from a verified
-empty chain. Preserve the exact retained coordinates or other replay material
-required by the reader. An object ID alone does not keep an object reachable.
+A missing root, omitted parent, cycle, contradictory identity, inaccessible required record or exhausted budget prevents a complete answer for that question. A fully observed absence requires a complete source enumeration at the specified revision. Distinguish an explicitly empty constraint list from a missing list. Never drop an external prerequisite because its task is outside S.
 
-1. Validate the manifest, source identities, versions and read permissions.
-   Pin immutable inputs before reading. Record missing writers and gaps.
-2. Follow causal predecessors across writers. A selected event with a missing
-   predecessor leaves the affected view incomplete. Never fill the gap from
-   the current tips. A consistent cut need not include every external event.
-3. Restrict execution to the concert’s scope. Keep required boundary evidence,
-   including external dependencies, conflicting claims and shared capacity.
-   When access rules hide evidence, expose an unresolved obligation without
-   leaking the hidden data.
-4. Derive the graphs below. Evaluate the requested action under a pinned
-   policy, recording the evidence consumed, rejected alternatives and reasons.
-   Replays receive recorded time, resource samples and provider responses.
-5. For a live effect, recheck the actual owner, claim generation, policy,
-   target revision and resource availability at the authority boundary.
-   On change, acquire a new view and decide again. Replay has no effect ports.
+Compare cuts by inclusion of validated event sets within the same identity domain. Incomparable cuts are concurrent views. A total display order is harmless if it never resolves a semantic conflict. An earlier timestamp, larger tick or lexically later SHA cannot prove causation. A larger cut can invalidate eligibility even though recorded history only grows.
 
-Equivalent inputs must produce equivalent facts, decisions and reasons
-regardless of fetch order. Concurrent incompatible statements retain their
-identities until an authorized resolution names them. Wall-clock order and
-last-writer wins cannot settle an exclusive claim.
+### Worked trace
 
-### Which facts belong in history?
+| Step | Durable evidence | Consequence |
+|---|---|---|
+| 1 | Plan P7 says B supplies C and D. Candidate K binds base m1, train t1 and integration result k1. | East holds a grant for B. West selects C and D with B external. |
+| 2 | East receives approval a. Reviewer independently publishes rejection r. | East sees a. An auditor may already see r. |
+| 3 | East records decision d with V={plan, candidate, a, grant}, U={candidate, a, grant} and policy requiring fresh verification. | Replay can reproduce a deficient choice. Audit flags the unsatisfied check if coverage is complete. |
+| 4 | Landing succeeds. East later receives r. A mirror ingests r before it ingests d. | Rebuilding d still excludes r. Retrospective assessment includes r. |
+| 5 | West verifies B on its own base. X holds C’s lock. | Subject to West’s remaining policy, D may run. Recheck C on release without adding X as a prerequisite. |
 
-| Identity | Relationships and evidence |
-| --- | --- |
-| Concert and task | Scope revision, qualified task ID, plan revision, prerequisites and acceptance criteria |
-| Worker and claim | Worker identity, granting authority, claim generation, task, expiry and release |
-| Resource | Demand, capacity sample, units, holders, provenance and validity interval |
-| Train and candidate | Membership revision, task deltas, base, train head, integrated tree and target ref |
-| Review and verification | Producer, revision under review, policy, verdict, coverage and evidence locator |
-| Operation | Stable intent ID, separate attempt IDs, affected obligations, authority receipt and observed effects |
+If the historical inbox is incomplete, classify justification as indeterminate. If complete and a required check is demonstrably absent, classify it as unsatisfied. Neither grants permission.
 
-The proposed observation envelope records a schema version, stable source
-event ID, writer identity, subject, assertion, causal parents, evidence
-reference and scope of disclosure. The source ID survives retransmission.
-A repeated ID with the same content is a duplicate. Different content under
-that ID is a conflict to preserve and investigate. Keep independent reviews
-as separate events. A retry of the same operation gets a new attempt ID.
+### Proposed history contract
 
-A decision receipt additionally names the frontier, plan, policy, evaluator,
-inputs actually used, required gates, unresolved facts and the resolution
-needed for each gap. Record a policy’s freshness requirement explicitly. For
-example, if a provider must confirm all reviews for the current candidate,
-a locally empty rejection set cannot satisfy that rule.
+Use a disposable sidecar repository per sharing domain, with one isolated writer identity per producer incarnation. A new incarnation gets a fresh writer ID. Never silently splice divergent tips for one identity. Concerts share evidence through qualified references. A shared graph is a logical namespace and can span replicated stores. Keep access domains separate where repository readers must not see the same content.
+
+| Record | Required fields and semantics |
+|---|---|
+| Source event | Schema version, source namespace, stream epoch, stable #36 event ID, kind, producer identity, subject revision, payload digest, typed predecessor IDs, source position and payload reference. Identical deliveries coalesce. Same identity with different bytes quarantines both variants. |
+| Observation | Source event ID, receiving conductor incarnation, inbox position, observed revision, receipt and coverage. Occurrence, delivery and evaluation times are separate optional measurements with clock provenance. |
+| Work obligation | Repository-qualified task, plan provider and revision, acceptance criteria revision, dependencies, restrictions, resource demands and completion evidence. Preserve superseded versions. |
+| Candidate | Repository, target ref, base OID, train head, ordered membership and revisions, merge strategy, integrated tree and candidate commit where available. Include Git object format. A changed base requires new applicability checks. |
+| Decision | Stable decision ID, concert incarnation, V manifest, U list, policy and evaluator artifacts, plan and scope digests, grants observed, recorded time inputs, alternatives, chosen action, refusal reasons and wake conditions. Record required predicates even when unevaluated. |
+| Attempt | Logical operation ID, attempt ID, expected prior refs, claim identity and generation, intended effect, external idempotency key when available, provider response and observed outcome. A retry keeps the logical identity. |
+| Projection receipt | Question and version, disclosure scope, source manifest digest, W descriptor, required support IDs, reader build, witnesses, explicit gaps, coverage and normalized output digest. |
+
+Use stable, domain-qualified IDs for nodes. Model relationships as immutable facts with provenance, for example `received` → `review`, `used` → `observation`, `supersedes` → `prior revision` and `effect-of` → `attempt`. Store assertions separately when writers disagree. Derive “current” from verified source revisions and explicit supersession. A WARP property winner cannot choose a reviewer verdict or a live owner. Preserve refused intents separately from accepted transitions.
+
+For the fixture contract, encode UTF-8 JSON with unique keys, integer quantities, ordered sequences and byte-sorted sets. Pin one canonical encoder with cross-language golden bytes before comparing digests. Preserve original byte digests independently of normalized comparison. Unknown required versions, ambiguous task aliases and unexplained stream resets produce typed gaps.
+
+### Adapter boundary
+
+Start with an offline harness outside the Rust CLI. Feed the real #36 export to the journal and a pinned TypeScript Git-WARP process using the same sanitized trace. Give the process read-only inputs and write access only to its disposable store. The following names describe proposed messages.
+
+| Request | Response |
+|---|---|
+| `ingest(events, sourceManifest)` | Per-ID accepted, duplicate, conflicting or unresolved result and contiguous durable cursor |
+| `capture(decisionId, V)` | Mapping receipt or missing source identities |
+| `project(receipt, question, budget)` | Typed facts, support and coverage, or a bounded refusal |
+| `compare(left, right)` | Added, removed, conflicting and unknown facts with provenance |
+
+The mapping index is rebuildable from immutable source identities. Advance a writer’s cursor only after durable acceptance of the contiguous prefix. On interruption, resume from the last confirmed prefix and deduplicate. If the source commit succeeded before export, reconcile from durable records. If claim deletion or cleanup erased the only evidence, report the gap. A present snapshot cannot recover an unrecorded refusal or prove which evidence a past process read.
+
+Pin a single formal coordinate for all reads in a projection. Seed point reads from the manifest and follow only bounded support. Record node, edge, byte and time budgets. Preserve any refused, cancelled, failed or budget-exhausted result. Do not substitute an unrestricted scan or silently retry at the latest tips. Prove clean-process reopening and read identity equivalence with public APIs. If unavailable, report a portability failure, separately measure reconstruction from the journal and keep the original W descriptor for audit. Reprojection at a different W can recover semantic parity without proving identical storage provenance.
+
+### Decision evidence
+
+[The event feed](https://github.com/taskalisk/symphony/issues/36) records
+receipt, identities, coverage and gaps. The [conductor](https://github.com/taskalisk/symphony/issues/38)
+binds its consumed inputs to the decision. Keep that source record together
+with the transition or a recoverable intent. Store a later mapping to W
+separately. Mirror failure cannot stop a live transition.
+
+For example, a reviewer may have recorded a rejection before a successful
+merge. Establish that order from a common ordered audit stream or report
+unknown order. Report delivery, actual use, policy compliance and effect
+independently. A successful merge can violate policy. A visible rejection
+can coexist with a satisfied freshness check.
 
 ### Three graphs, three checks
 
@@ -137,6 +167,10 @@ one holder alone cannot establish deadlock. Recompute waits after every
 relevant change. A resource wait never becomes a permanent task prerequisite
 without separate evidence and approval.
 
+### Retention and disclosure
+
+Before cleanup, export a manifest of retained obligations, policy bytes, input records, source objects and required WARP support. Prove restoration in a fresh clone using explicit ref and object transfer. Ordinary clone and Symphony sync do not guarantee transfer of a separate history store. Pin referenced objects through the declared audit horizon and test pruning in a disposable copy. Closing a concert must never delete another concert’s evidence. A denied or expired dependency yields a scoped gap. Keep raw reviews, logs, credentials and machine paths outside the shared graph by default. Redact before replication. Even opaque identifiers and edge counts can disclose relationships.
+
 ## Separate knowledge from authority
 
 The proposed flow below shows where a historical decision stops and a live
@@ -145,7 +179,7 @@ that controls the resource can grant the effect.
 
 ```text
 Plan provider ── validated plan ───┐
-Writer chains ── pinned facts ────┼─► Symphony ─► proposed action
+Conductor inbox ── pinned V ──────┼─► Symphony ─► proposed action
 Provider observations ────────────┘       │              │
                                           │              ▼
                                   decision receipt   authority check
@@ -247,7 +281,6 @@ justification, independently check the recorded obligations against the
 evidence available at that frontier. If the policy itself is missing, report
 that limitation instead of substituting today’s policy.
 
-
 ## Experiments and Taskalisk dependencies
 
 Each row depends on the evidence produced by its direct predecessors.
@@ -270,6 +303,87 @@ journal answers the same audit questions within the agreed cost budget,
 keep the journal. Record that budget before benchmarking. A successful
 series warrants a separate adoption decision with a migration and rollback
 plan. The pilot below exercises parts of A, C and F only.
+
+### Acceptance criteria for the source contracts
+
+| Task | Additional check |
+| --- | --- |
+| #36 · Event feed | Restart between durable receipt and acknowledgement. Reconstruct V after cleanup with stable receiver identity, stream epoch, direct reads, coverage and explicit gaps. Delivery order in a mirror cannot change V. |
+| #38 · Conductor | Persist U and a reference to V with the transition or recoverable intent. Include policy, evaluator, required checks and recorded clock inputs. Reject inputs outside V and expose broken links as gaps. |
+| #75 · Comparison | Use synthetic decision inputs over the real #36 export until #38 exists. Label those inputs. Stop and report missing source evidence instead of manufacturing receipt history. |
+| #91 · Audit | Report rejection visibility and fresh approval use separately even when the final verdict agrees. Hold V and U fixed while permuting W ingestion. |
+
+### Common controls
+
+Freeze both commits from the implementation baseline, actual #36 contract version, adapter revisions, Git object format, fixture seed, machine, clock and runtime versions. Run three arms on identical inputs in disposable repositories. First use existing Git snapshots and retained ref history. Then add a minimal append-only journal with explicit predecessors, inbox cuts and input IDs. Finally project those same events into WARP. Give both history arms the same causal metadata. Attribute any improvement from extra instrumentation to the instrumentation.
+
+Compare against a hand-authored truth table independent of the three readers. Normalize only documented incidental differences such as temporary paths. Record durable field differences after each transition, missing support, false grants, unsafe refusals, duplicated effects, bytes before and after packing, cold recovery time, warm query time, bytes read and adapter effort. Report sample counts and raw measurements. For A, run one small trace and repeat cold recovery three times if budget permits. Defer scaling claims until larger seeded runs. Report incomplete measurements honestly.
+
+### A · Mirror without influence
+
+Allocate 30 minutes to freeze #36 inputs and expected answers, 60 to snapshot and journal replay, 90 to WARP ingestion and bounded reading, 45 to crash and duplicate injection, and 15 to findings. Two clones observe a free task. One wins authoritative admission, the other receives a refusal. Crash after the winning write before export. Disconnect, resume, duplicate the winning event and then eject. Compare mirror-off and mirror-on effects, including rejected attempts and each concert’s observed plan, revision, grant generation and review. Require identical authoritative outcomes and one grant. Stop if the actual contract lacks sufficient evidence. Keep #63 out of A.
+
+### B · Projection parity and lifetime
+
+Run East and West over overlapping scopes. At each source boundary compare normalized membership, claims, holds, discoveries and review subjects. Compare derived views using identical observations and clocks. Test an out-of-scope prerequisite, a train contraction cycle and an alternative resource holder. End East, prune disposable unpinned data, restore into a clean clone and open North. Require retained support or an explicit gap, no inherited grant and no loss of West’s history. Repeat after an unrelated writer advances.
+
+### C · Independent writers
+
+Publish test results, discoveries, review observations and capacity concurrently from four clones. Vary synchronization order, duplicate deliveries and drop one parent. Require equivalent normalized answers for equal source cuts, preserved incomparable events, gap reporting and no train or ownership changes. Include a same-ID/different-payload collision and a writer restart. A reconstructed ingestion chain must not imply source causation.
+
+### D · Partition and reunion
+
+Partition worker W1 at generation 7. Let the authority reassign to W2 at generation 8. W1 commits and tests locally within its allowed scope. Deliver its result both before and after the new grant reaches the mirror. Require rejection at authoritative publication in both orders, preserved local commits and an independent reuse verdict for the test result. Repeat with the authority unreachable and with a generation change between check and publish.
+
+### E · Interrupted effects
+
+Crash after intent, authority, revert, discovery and hold writes. Exercise both orders of the last two, stale CAS, changed worktree branch and lost provider acknowledgement. Restart offline, then reconnect and retry twice. Compare real ref histories, ticket identities and complete descendant sets with the expected operation. Require indeterminate during uncertainty, continued independent dispatch and exactly one logical effect after recovery. A duplicated revert or lost hold stops evaluation.
+
+### F · Historical justification
+
+Run the delayed-review incident with complete, incomplete and conflicting evidence. Move the rejection across the conductor’s visibility boundary without changing its provider timestamp. Reorder mirror ingestion. Replay original predicates and consumed inputs, then independently assess mandatory coverage. Require an unchanged historical answer when only later facts change, a changed retrospective answer, and an indeterminate result for an irrecoverable cut. Include a control with a valid fresh approval. Compare journal and WARP support paths side by side.
+
+### G · Counterfactual scheduling
+
+Use #63 only after F. Reproduce the recorded schedule first. Compare immediate departure against waiting for a fuller train with identical observations, capacity, deterministic ties and budget. Identify the first different action. Truncate the trace there and require an identical prefix result. Mark later costs measured, modeled or unknown. Assert zero writes to source refs, authority and observation stores and zero external actions.
+
+### Findings and decision rule
+
+For each run retain a sanitized trace, expected answers, actual answers by arm, exact reproduction command, revisions, fault point, timing samples, bytes, missing support, discrepancies and a recommendation. Record a specific question WARP answers better and the measured cost of doing so. A faster history reader with missing evidence fails.
+
+- **Stop** if convergence can grant authority, the mirror changes live behavior, recovery depends on a best-effort dual write, future evidence leaks, or the simpler journal answers the same questions with less operational burden.
+- **Continue one bounded spike** when a specific unresolved question has a discriminating next test. Record what result would reverse the recommendation.
+- **Propose an optional adapter** only after reproducible added value, clean restoration, safe isolation and acceptable measured costs. Agree on production budgets before a rollout decision. Replacing operational storage requires a separate RFC.
+
+Rollback is to stop the isolated exporter, retain the evidence packet and remove disposable stores. No live migration or ref repair is part of the experiment.
+
+## GATOS and the replacement-conductor test
+
+*Git As The Operating Surface™* suggests one practical acceptance test. Shut down every conductor, discard all caches and start a fresh process with access only to documented retained history and configured authorities. Ask it to name the outstanding obligations, show what each predecessor actually knew, identify which outcomes remain uncertain and explain the next safe step.
+
+Run once without the authority service. It should still explain the past and preserve unfinished work. Restore the service and grant only part of the original scope. It should resume exactly the eligible subset. If restoring history alone restores permission, the design fails.
+
+**Open decisions for the first findings report.** Can #36 preserve per-conductor receipt identity across cleanup so #38 can reference it? Can the pinned WARP public API reopen the exact bounded question after transfer? Which operator question remains expensive or unreliable in the journal arm? These answers determine whether the adapter earns its place.
+
+[Replacement-conductor test #95](https://github.com/taskalisk/symphony/issues/95)
+depends on [experiment F](https://github.com/taskalisk/symphony/issues/91)
+which depends on E for interrupted operations. Run it against the journal
+and any WARP adapter still under consideration.
+A clean recovery must account for each obligation exactly once. Retain the
+offline explanation, the restored grant set and the attempted action IDs
+so a reviewer can check the eligible subset independently.
+
+## Run the semantic oracle
+
+Run `python3 -I -B docs/concert_oracle.py` from the repository root.
+This adaptation of the supplied nine-case oracle checks a fixed candidate
+and one rule requiring consumption of a fresh approval and no visible
+rejection. It reports visibility and freshness separately. It assumes a
+declared coverage flag and known event contents. It cannot establish real
+source coverage, reopen a WARP coordinate or test the Symphony scheduler.
+The pilot below transfers Git refs. Opening the same formal coordinate
+through a public API in a clean process remains unproven.
+
 
 ## Reproduce the pilot
 
