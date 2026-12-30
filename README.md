@@ -256,6 +256,10 @@ recompute the checksum or restore an older record.
 The feed checks the gh-wait 1.1.0 snapshot stream, run identity, pinned
 revision, terminal record and process status. An interrupted or truncated
 stream reports a gap even when the PR snapshot also reports a new head.
+If the head moves away and returns before the snapshot, the supersession
+records the intervening head. A confirmed merge of the pinned head still
+appears separately. A supersession without a distinct valid head reports
+a gap.
 A review wake means a review was submitted.
 It cannot establish approval.
 

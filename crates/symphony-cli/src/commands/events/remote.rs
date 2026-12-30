@@ -108,9 +108,9 @@ fn reconcile(
     } else {
         return batch("gap", fields, "source_gap", "snapshot_unavailable");
     }
-    let superseded = if let Some(actual) = actual {
+    let changed_head = if let Some(actual) = actual {
         fields.insert("actual".into(), actual.as_str().into());
-        actual != request.head || outcome == Some("superseded")
+        actual != request.head
     } else {
         return batch("gap", fields, "source_gap", "snapshot_unavailable");
     };
@@ -127,13 +127,23 @@ fn reconcile(
         }
         _ => batch("gap", fields.clone(), "source_gap", "unverified_wake"),
     };
-    if superseded {
+    if changed_head {
         let mut changed = batch("superseded", fields, "superseded", "head_changed");
         if observed.health == "gap" && outcome != Some("superseded") {
             changed.health = "gap";
             changed.events.extend(observed.events);
         }
         return changed;
+    }
+    // The head may have moved away and back between the two observations.
+    // Keep the wake's actual head separate from the merge snapshot.
+    if outcome == Some("superseded")
+        && let Some(other) = wake.and_then(|w| w.get("actual"))
+    {
+        let mut prior = fields.clone();
+        prior.remove("pr_state");
+        prior.insert("actual".into(), other.clone());
+        observed = batch("superseded", prior, "superseded", "head_changed");
     }
     if state == Some("MERGED") {
         fields.remove("reviewer");
@@ -208,6 +218,12 @@ fn terminal(code: i32, raw: &str, request: &Subscription, url: &str) -> Option<V
     };
     if matches!(expected, 0 | 1 | 6) && stop.get("actual")?.as_str()? != request.head.as_str() {
         return None;
+    }
+    if expected == 5 {
+        let actual = stop.get("actual")?.as_str()?;
+        if actual.len() != 40 || Oid::parse(actual).ok()? == request.head {
+            return None;
+        }
     }
     (code == expected).then(|| stop.clone())
 }

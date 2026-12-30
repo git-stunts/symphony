@@ -230,6 +230,33 @@ test_gap_on_new_head() {
     (.events|any(.kind == "source_gap")) and (.events|all(.kind != "check_result"))' <<<"$batch"
 }
 
+test_legacy_reclaim() {
+  setup_concert
+  local blob tree claim
+  blob=$(printf '%s\n' '{"concert_id":"c1","issue":"1","issue_num":1}' | git hash-object -w --stdin)
+  tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
+  claim=$(git commit-tree "$tree" -m "legacy claim")
+  git update-ref refs/symphony/claims/1 "$claim"
+  "$SYMPHONY_BIN" reclaim --concert c1 --issue example/demo#1 --reason interrupted --json >/dev/null
+  feed | jq -e '.events|any(.kind=="capacity_released" and .issue=="example/demo#1")'
+}
+
+test_superseded() {
+  setup_remote
+  export OUTCOME=superseded END_CODE=5 EXIT_CODE=5 STATE=MERGED
+  remote | jq -e '.health=="gap" and (.events|any(.kind=="source_gap")) and
+    (.events|any(.kind=="pr_merged")) and (.events|all(.kind!="superseded"))'
+}
+
+test_returned_head() {
+  setup_remote
+  export OUTCOME=superseded END_CODE=5 EXIT_CODE=5 STATE=MERGED
+  export WAKE_HEAD=2222222222222222222222222222222222222222
+  remote | jq -e --arg wake "$WAKE_HEAD" --arg head "$HEAD_SHA" '
+    .health=="superseded" and (.events|any(.kind=="superseded" and .actual==$wake)) and
+    (.events|any(.kind=="pr_merged" and .actual==$head))'
+}
+
 test_remote() {
   setup_remote
   local batch replay
@@ -259,6 +286,9 @@ test_remote() {
 
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_shallow
+run_test test_legacy_reclaim
+run_test test_superseded
+run_test test_returned_head
 run_test test_local
 run_test test_gap_on_new_head
 run_test test_remote

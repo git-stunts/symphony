@@ -43,7 +43,16 @@ pub(super) fn collect(
         let mut base = Object::from([("source".into(), oid.clone().into())]);
         match words.next() {
             Some(kind @ ("merged" | "park" | "reclaim")) => {
-                let issue = IssueId::parse(words.next().ok_or("missing task")?)?;
+                let raw = words.next().ok_or("missing task")?;
+                let issue = if raw.bytes().all(|b| b.is_ascii_digit()) {
+                    // Legacy claims could record a bare number. Bind it at the
+                    // transition, never against a later repository selection.
+                    let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
+                    let repo = snapshot.execution_repo.ok_or("missing legacy repository")?;
+                    IssueId::parse(&format!("{}#{raw}", repo.as_str()))?
+                } else {
+                    IssueId::parse(raw)?
+                };
                 base.insert("issue".into(), issue.as_str().into());
                 if kind == "merged" {
                     let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
@@ -51,7 +60,7 @@ pub(super) fn collect(
                         .train_issues
                         .values()
                         .flatten()
-                        .find(|r| r.issue == issue.as_str())
+                        .find(|r| r.issue == issue.as_str() || r.issue == raw)
                         .and_then(|r| r.merge_sha.as_deref())
                         .ok_or("missing merge SHA")?;
                     base.insert("head".into(), Oid::parse(head)?.as_str().into());
