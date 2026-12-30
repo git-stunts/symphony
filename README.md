@@ -3,7 +3,7 @@ title: git-symphony
 summary: Reference and quick-start guide for running git-locks-guarded rolling-frontier merge trains over Taskalisk issue-dag/2 DAGs.
 type: reference
 created: 2026-12-28T00:00:00-08:00
-updated: 2026-12-29T23:10:00-08:00
+updated: 2026-12-30
 visibility: public
 authors:
   - James Ross
@@ -11,6 +11,8 @@ authors:
 ---
 
 # git-symphony
+
+Read [Symphony’s north star](NORTH_STAR.md) for the design principles behind scheduling, recovery and safe delivery.
 
 `git-symphony` orchestrates rolling-frontier merge trains over Taskalisk `issue-dag/2` DAGs using commit-backed Git refs guarded by [`git-locks`](https://github.com/git-stunts/locks). Multiple parallel workers claim unlocked frontier tasks, board verified branches onto a wave-bounded train with hard size caps, and require commit-SHA-bound review attestations and ancestry checks before landing trains onto `main`.
 
