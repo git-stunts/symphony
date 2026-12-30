@@ -9,7 +9,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use symphony_core::json::{JsonObject as Object, JsonValue as Value, parse_json};
-use symphony_core::model::{ConcertState, Oid};
+use symphony_core::model::{ConcertState, Oid, RepoSlug};
 use symphony_core::sha256::sha256_hex;
 
 use self::options::Options;
@@ -50,7 +50,23 @@ fn setup(args: &[String]) -> Result<(Options, GitAdapter, ClockAdapter)> {
     Ok((opts, git, clock))
 }
 
+// A receipt survives cleanup, but a reused concert name cannot silently
+// transfer its pending batch to another repository.
+fn binding(git: &GitAdapter, opts: &Options, record: &Object) -> Result<String> {
+    let Some(tip) = git.ref_oid(&opts.concert.state_ref())? else {
+        return Ok(git.zero_oid().to_owned());
+    };
+    let state = ConcertState::from_json_str(&git.read_json_payload(&tip)?)?;
+    let repo = state.execution_repo.as_ref().map(RepoSlug::as_str);
+    let expected = record.get("repository").and_then(Value::as_str);
+    if state.concert_id != opts.concert || repo != expected {
+        return Err("repository changed, select a new consumer".into());
+    }
+    Ok(tip)
+}
+
 fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Value> {
+    let state_ref = opts.concert.state_ref();
     let reference = format!("refs/symphony-events/v1/{}/{}", opts.concert, opts.consumer);
     let old = git.ref_oid(&reference)?;
     let mut record = Object::from([
@@ -77,20 +93,23 @@ fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Val
             if !pending || ack.as_str() != oid {
                 return Err("stale or unknown receipt".into());
             }
+            let expected = binding(git, opts, &record)?;
             record.insert("pending".into(), false.into());
             record.insert("last_processed".into(), oid.clone().into());
             record.insert("events".into(), Value::Array(Vec::new()));
             receipt::seal(&mut record);
             let response = Value::Object(record);
-            git.ref_write_json_cas(
+            git.ref_write_json_cas_with_verify(
                 &reference,
                 &response.to_compact_string(),
                 Some(oid),
                 "acknowledge concert events",
+                &[(&state_ref, &expected)],
             )?;
             return Ok(response);
         }
         if pending {
+            binding(git, opts, &record)?;
             record.insert("receipt".into(), oid.clone().into());
             return Ok(Value::Object(record));
         }
@@ -112,11 +131,13 @@ fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Val
             .ok_or("invalid sequence")?;
         record.insert("sequence".into(), sequence.into());
         receipt::seal(&mut record);
-        let receipt = git.ref_write_json_cas(
+        let expected = binding(git, opts, &record)?;
+        let receipt = git.ref_write_json_cas_with_verify(
             &reference,
             &Value::Object(record.clone()).to_compact_string(),
             old.as_deref(),
             "receive concert events",
+            &[(&state_ref, &expected)],
         )?;
         record.insert("receipt".into(), receipt.into());
     }

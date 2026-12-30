@@ -245,8 +245,11 @@ retry with the same consumer name.
 Events carry stable content IDs. Local IDs include the state commit.
 If a concert started without an execution repository, events preceding
 the first binding retain `repository: null`. The batch identifies the
-currently bound repository. A change between known repositories stops
-delivery before acknowledgement.
+repository observed at delivery. A different live binding blocks replay
+and acknowledgement. Use a new consumer for the new repository. If cleanup
+removed the state ref, the original pending batch remains available for
+replay and acknowledgement. Receipt writes verify the observed state ref
+and consumer ref together. Retry a concurrent update with the same consumer.
 
 A `worker_completed` observation represents boarding, and `capacity_released`
 reports a merge, claimed park or reclaim transition that calls for release.

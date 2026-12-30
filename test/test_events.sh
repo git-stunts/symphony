@@ -227,6 +227,9 @@ test_repository() {
   ref=refs/symphony/concerts/c1/state
   local received
   received=$(remote)
+  local pending token
+  pending=$("$SYMPHONY_BIN" events --concert c1 --consumer west --json)
+  token=$(jq -er .receipt <<<"$pending")
   ack "$received"
   blob=$(git show "$ref:payload.json" | jq '.execution_repo = "example/other"' | git hash-object -w --stdin)
   tree=$(printf '100644 blob %s\tpayload.json\n' "$blob" | git mktree)
@@ -234,6 +237,17 @@ test_repository() {
   git update-ref "$ref" "$oid"
   if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
   grep -F 'repository changed' "$root/error"
+  local replay=0 acknowledge=0
+  "$SYMPHONY_BIN" events --concert c1 --consumer west --json >/dev/null || replay=$?
+  "$SYMPHONY_BIN" events --concert c1 --consumer west --ack "$token" --json >/dev/null || acknowledge=$?
+  [[ $replay == 1 && $acknowledge == 1 ]]
+  local current
+  current=$(git rev-parse refs/symphony-events/v1/c1/west)
+  [[ $current == "$token" ]]
+  git update-ref -d "$ref" "$oid"
+  current=$("$SYMPHONY_BIN" events --concert c1 --consumer west --json)
+  [[ $current == "$pending" ]]
+  "$SYMPHONY_BIN" events --concert c1 --consumer west --ack "$token" --json >/dev/null
   local original restored
   original=$(jq -r .cursor <<<"$received")
   oid=$(git commit-tree "$tree" -p "$original" -m 'symphony(c1): reclaim 1 epoch=2')
