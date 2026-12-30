@@ -26,14 +26,15 @@ pub fn run(args: &[String], mut out: impl Write, mut err: impl Write) -> ExitCod
             ExitCode::FAILURE
         };
     }
-    let opts = match Options::parse(args) {
-        Ok(opts) => opts,
+    let (opts, git, clock) = match setup(args) {
+        Ok(context) => context,
         Err(e) => {
             let _ = writeln!(err, "events: {e}");
             return ExitCode::from(2);
         }
     };
-    match deliver(&opts).and_then(|value| Ok(writeln!(out, "{}", value.to_compact_string())?)) {
+    let result = deliver(&opts, &git, &clock);
+    match result.and_then(|value| Ok(writeln!(out, "{}", value.to_compact_string())?)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(err, "events: {e}");
@@ -42,9 +43,14 @@ pub fn run(args: &[String], mut out: impl Write, mut err: impl Write) -> ExitCod
     }
 }
 
-fn deliver(opts: &Options) -> Result<Value> {
+fn setup(args: &[String]) -> Result<(Options, GitAdapter, ClockAdapter)> {
+    let opts = Options::parse(args)?;
     let clock = ClockAdapter::from_env()?;
     let git = GitAdapter::discover(std::env::current_dir()?, clock.clone())?;
+    Ok((opts, git, clock))
+}
+
+fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Value> {
     let reference = format!("refs/symphony-events/v1/{}/{}", opts.concert, opts.consumer);
     let old = git.ref_oid(&reference)?;
     let mut record = Object::from([
@@ -93,7 +99,7 @@ fn deliver(opts: &Options) -> Result<Value> {
     }
 
     record.remove("integrity");
-    let events = observe(&git, opts, &mut record)?;
+    let events = observe(git, opts, &mut record)?;
     record.insert("observed_at".into(), clock.now_iso().into());
     let pending = !events.is_empty();
     record.insert("pending".into(), pending.into());

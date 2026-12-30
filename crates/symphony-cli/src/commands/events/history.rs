@@ -36,6 +36,12 @@ pub(super) fn collect(
         }
     }
     for oid in chain.iter().rev() {
+        let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
+        if snapshot.concert_id != state.concert_id
+            || snapshot.execution_repo != state.execution_repo
+        {
+            return Err("history identity mismatch".into());
+        }
         let subject = git.commit_subject(oid, None)?;
         let prefix = format!("symphony({}): ", state.concert_id);
         let action = subject.strip_prefix(&prefix).unwrap_or_default();
@@ -46,12 +52,10 @@ pub(super) fn collect(
                 let raw = words.next().unwrap_or_default();
                 let issue = match IssueSelector::parse(raw) {
                     Ok(IssueSelector::Qualified(issue)) => Some(issue),
-                    Ok(IssueSelector::Numeric { number, .. }) if number > 0 => {
-                        let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
-                        snapshot
-                            .execution_repo
-                            .map(|r| IssueId::from_parts(r, number))
-                    }
+                    Ok(IssueSelector::Numeric { number, .. }) if number > 0 => snapshot
+                        .execution_repo
+                        .clone()
+                        .map(|r| IssueId::from_parts(r, number)),
                     _ => None,
                 };
                 let Some(issue) = issue else {
@@ -67,7 +71,6 @@ pub(super) fn collect(
                     continue;
                 }
                 if kind == "merged" {
-                    let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
                     let head = snapshot
                         .train_issues
                         .values()
@@ -82,7 +85,6 @@ pub(super) fn collect(
                 emit(&mut batch, &base, "capacity_released");
             }
             Some("record-review") => {
-                let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
                 let review = words
                     .next()
                     .and_then(|slug| snapshot.train_reviews.get(slug))

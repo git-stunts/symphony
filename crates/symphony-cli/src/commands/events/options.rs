@@ -43,9 +43,12 @@ impl Options {
         let consumer = ConcertId::parse(flags.remove("--consumer").ok_or(HELP)?)?;
         for name in [concert.as_str(), consumer.as_str()] {
             // Git reserves the literal byte suffix on ref components.
-            if name.contains("..") || name.ends_with('.') || name.as_bytes().ends_with(b".lock") {
+            if name.contains("..") || name.as_bytes().ends_with(b".lock") {
                 return Err("invalid Git ref component in concert or consumer".into());
             }
+        }
+        if consumer.as_str().ends_with('.') {
+            return Err("consumer ends the Git ref and cannot end with a period".into());
         }
         let ack = flags.remove("--ack").map(Oid::parse).transpose()?;
         let subscription = if let Some(number) = flags.remove("--pr") {

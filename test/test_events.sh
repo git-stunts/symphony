@@ -15,7 +15,7 @@ setup_concert() {
   write_plan_fixture "$root/plan"
   cd -- "$root/repo"
   export SYMPHONY_NOW=1700000000
-  "$SYMPHONY_BIN" init --concert c1 --dag-file "$root/dag" --plan-file "$root/plan" --worktrees "$root/wt" --json >/dev/null
+  "$SYMPHONY_BIN" init --concert "${1:-c1}" --dag-file "$root/dag" --plan-file "$root/plan" --worktrees "$root/wt" --json >/dev/null
 }
 
 feed() {
@@ -192,6 +192,22 @@ test_identity() {
   ack "$fresh"
 }
 
+test_environment() {
+  setup_concert
+  local status=0
+  PATH=$root "$SYMPHONY_BIN" events --concert c1 --consumer east --json || status=$?
+  [[ $status == 2 ]]
+  cd "$root"
+  status=0
+  "$SYMPHONY_BIN" events --concert c1 --consumer east --json || status=$?
+  [[ $status == 2 ]]
+}
+
+test_interior_dot() {
+  setup_concert c1.
+  "$SYMPHONY_BIN" events --concert c1. --consumer east --json | jq -e '.pending'
+}
+
 test_repository() {
   setup_remote
   local ref tree oid blob
@@ -205,6 +221,13 @@ test_repository() {
   git update-ref "$ref" "$oid"
   if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
   grep -F 'repository changed' "$root/error"
+  local original restored
+  original=$(jq -r .cursor <<<"$received")
+  oid=$(git commit-tree "$tree" -p "$original" -m 'symphony(c1): reclaim 1 epoch=2')
+  restored=$(git commit-tree "$original^{tree}" -p "$oid" -m restored)
+  git update-ref "$ref" "$restored"
+  if "$SYMPHONY_BIN" events --concert c1 --consumer east --json 2>"$root/error"; then return 1; fi
+  grep -F 'history identity mismatch' "$root/error"
 }
 
 test_merged() {
@@ -344,5 +367,7 @@ run_test test_corrupt
 run_test test_envelope
 run_test test_identity
 run_test test_repository
+run_test test_environment
+run_test test_interior_dot
 run_test test_merged
 finish_suite test_events.sh
