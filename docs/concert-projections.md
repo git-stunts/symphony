@@ -612,7 +612,7 @@ const cases = [
   ['ka', 'kaf', true, null],
   ['kaf', 'kaf', false, null],
 ];
-function audit(events) {
+function audit(events, ignoreVisibility = false) {
   const decisions = new Map();
   const seen = new Map();
   for (const [id, payload] of events) {
@@ -624,7 +624,9 @@ function audit(events) {
     if (!complete || [...used].some(id => !visible.includes(id))) return null;
     const values = [...visible].map(id => seen.get(id));
     if (values.some(v => !v || v[1] !== candidate)) return null;
-    const rejected = values.some(([kind]) => kind === 'rejection');
+    // Negative control deliberately treats the entire mirror as visible.
+    const reviews = ignoreVisibility ? [...seen.values()] : values;
+    const rejected = reviews.some(([kind]) => kind === 'rejection');
     return [rejected, used.includes('a') && used.includes('f')];
   });
 }
@@ -650,7 +652,11 @@ for (const [i, order] of ['karf', 'kafr', 'kar'].entries()) {
   });
   for (const source of [fromGit, fromWarp]) {
     assert.deepEqual(source, records);
+    const control = audit(source, true);
+    assert.deepEqual(control[0], [true, false]);
     const result = audit(source);
+    assert.deepEqual(result[0], [false, false]);
+    console.log(order, 'ka rejection: control', control[0][0], 'bounded', result[0][0]);
     assert.deepEqual(result, order.includes('f') ? expected : [[false, false], null, null, null, null, null, null]);
     console.log(order, source === fromGit ? 'journal' : 'warp', JSON.stringify(result));
   }
