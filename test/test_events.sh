@@ -248,6 +248,17 @@ test_superseded() {
     (.events|any(.kind=="pr_merged")) and (.events|all(.kind!="superseded"))'
 }
 
+test_park_capacity() {
+  setup_concert
+  local batch
+  "$SYMPHONY_BIN" claim-next --concert c1 --issue 1 --holder w1 --json >/dev/null
+  "$SYMPHONY_BIN" park --concert c1 --issue 1 --kind blocked --reason wait >/dev/null
+  "$SYMPHONY_BIN" park --concert c1 --issue 2 --kind blocked --reason wait >/dev/null
+  batch=$(feed)
+  jq -e '([.events[]|select(.kind=="capacity_released")|.issue]==["example/demo#1"]) and
+    (.events|any(.issue=="example/demo#2" and .kind=="state_changed"))' <<<"$batch"
+}
+
 test_consumer_ref() {
   setup_concert
   local name status
@@ -312,6 +323,7 @@ run_test test_legacy_reclaim
 run_test test_superseded
 run_test test_null_heads
 run_test test_consumer_ref
+run_test test_park_capacity
 run_test test_returned_head
 run_test test_local
 run_test test_gap_on_new_head

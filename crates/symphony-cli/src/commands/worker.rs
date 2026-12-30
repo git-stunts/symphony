@@ -2750,8 +2750,10 @@ fn locked_park(
     )?;
 
     let state_msg = format!(
-        "symphony({}): park {canonical} epoch={}",
-        opts.concert_id, transition.state.epoch
+        "symphony({}): park {canonical} epoch={} claimed={}",
+        opts.concert_id,
+        transition.state.epoch,
+        active_claim.is_some()
     );
     rt.git.ref_write_json_cas(
         &loaded.state_ref,

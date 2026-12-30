@@ -16,7 +16,7 @@ authors:
 
 ## Prerequisites
 
-Install the tools in Table 1 before building or running `git-symphony` on a repository. Missing required runtime tools fail closed with exit status `2`.
+Install the tools in Table 1 before building or running `git-symphony` on a repository. Missing required runtime tools fail closed with exit status `2`. Optional event sources report gaps as described below.
 
 | Tool | Requirement | Notes |
 | --- | --- | --- |
@@ -216,7 +216,13 @@ with `pending: true`. After processing, set RECEIPT to that response's
 `pending: false` has no receipt. Set HEAD_SHA to PR 7's full nonzero
 40-digit commit ID. Add `--by LOGIN`
 for a review instead of checks. Local reads need only Git. Remote reads
-require the standalone gh-wait executable and authenticated gh._
+use the standalone gh-wait executable and authenticated gh._
+
+For `events --pr`, these are optional observation sources. Missing
+executables or unavailable observations can produce a pending receipt
+with `health: gap` and exit status 0. Check the batch health even when
+delivery succeeds. Verify both tools on PATH and GitHub authentication
+before retrying.
 
 Each pull reads committed concert state history since the last acknowledged
 cursor. The optional GitHub step waits once for 1–600 seconds on the pinned
@@ -238,8 +244,11 @@ retry with the same consumer name.
 
 Events carry stable content IDs. Local IDs include the state commit. A
 `worker_completed` observation represents boarding, and `capacity_released`
-reports a merge, park or reclaim transition that calls for release.
-Inspect the live claim before assuming a slot is free. Train and review
+reports a merge, claimed park or reclaim transition that calls for release.
+Unclaimed parks and older parks without claim evidence emit `state_changed`.
+The feed covers committed state history. A crash after claim deletion but
+before the reclaim commit can leave no event. Reconcile live claims on
+restart and before assuming a slot is free. Train and review
 observations include the relevant source commit. GitHub IDs identify a
 normalized result for one PR and head, not every underlying webhook.
 Consecutive identical successful observations set `duplicate` and produce

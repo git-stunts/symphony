@@ -54,6 +54,12 @@ pub(super) fn collect(
                     IssueId::parse(raw)?
                 };
                 base.insert("issue".into(), issue.as_str().into());
+                if kind == "park" && !words.any(|word| word == "claimed=true") {
+                    // Older subjects omit claim status. Wake the consumer
+                    // without inferring a release from parking alone.
+                    emit(&mut batch, &base, "state_changed");
+                    continue;
+                }
                 if kind == "merged" {
                     let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
                     let head = snapshot
