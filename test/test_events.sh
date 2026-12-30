@@ -208,6 +208,19 @@ test_interior_dot() {
   "$SYMPHONY_BIN" events --concert c1. --consumer east --json | jq -e '.pending'
 }
 
+test_first_binding() {
+  setup_concert
+  printf '%s\n' '{"nodes":[],"edges":{"declared":[]}}' >"$root/empty"
+  "$SYMPHONY_BIN" init --concert unbound --dag-file "$root/empty" --allow-unadmitted-dag --worktrees "$root/other" --json >/dev/null
+  "$SYMPHONY_BIN" refresh-dag --concert unbound --dag-file "$root/empty" --allow-unadmitted-dag --repo example/demo --json >/dev/null
+  local batch receipt
+  batch=$("$SYMPHONY_BIN" events --concert unbound --consumer east --json)
+  jq -e '.events[0].repository==null and .events[0].kind=="train_changed" and
+      .events[-1].repository=="example/demo" and .coverage.state=="contiguous"' <<<"$batch"
+  receipt=$(jq -er .receipt <<<"$batch")
+  "$SYMPHONY_BIN" events --concert unbound --consumer east --ack "$receipt" --json >/dev/null
+}
+
 test_repository() {
   setup_remote
   local ref tree oid blob
@@ -367,6 +380,7 @@ run_test test_corrupt
 run_test test_envelope
 run_test test_identity
 run_test test_repository
+run_test test_first_binding
 run_test test_environment
 run_test test_interior_dot
 run_test test_merged

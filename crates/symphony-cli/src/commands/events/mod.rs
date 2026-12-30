@@ -187,7 +187,9 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
     record.insert("health".into(), batch.health.into());
     for e in &mut batch.events {
         if let Value::Object(fields) = e {
-            fields.insert("repository".into(), repo.as_str().into());
+            fields
+                .entry("repository".into())
+                .or_insert_with(|| repo.as_str().into());
             fields.insert("concert".into(), opts.concert.as_str().into());
             let id = receipt::digest(fields);
             fields.insert("id".into(), id.into());

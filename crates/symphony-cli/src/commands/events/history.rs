@@ -35,10 +35,12 @@ pub(super) fn collect(
             }
         }
     }
+    let mut bound = previous.is_some() && batch.health == "healthy";
     for oid in chain.iter().rev() {
         let snapshot = ConcertState::from_json_str(&git.read_json_payload(oid)?)?;
+        bound |= snapshot.execution_repo.is_some();
         if snapshot.concert_id != state.concert_id
-            || snapshot.execution_repo != state.execution_repo
+            || (bound && snapshot.execution_repo != state.execution_repo)
         {
             return Err("history identity mismatch".into());
         }
@@ -47,6 +49,9 @@ pub(super) fn collect(
         let action = subject.strip_prefix(&prefix).unwrap_or_default();
         let mut words = action.split_whitespace();
         let mut base = Object::from([("source".into(), oid.clone().into())]);
+        if !bound {
+            base.insert("repository".into(), Value::Null);
+        }
         match words.next() {
             Some(kind @ ("merged" | "park" | "reclaim")) => {
                 let raw = words.next().unwrap_or_default();

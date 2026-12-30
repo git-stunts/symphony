@@ -242,8 +242,13 @@ hides a parent before the feed reaches its cursor or the true root, delivery
 stops without advancing the consumer. Fetch the missing concert history and
 retry with the same consumer name.
 
-Events carry stable content IDs. Local IDs include the state commit. A
-`worker_completed` observation represents boarding, and `capacity_released`
+Events carry stable content IDs. Local IDs include the state commit.
+If a concert started without an execution repository, events preceding
+the first binding retain `repository: null`. The batch identifies the
+currently bound repository. A change between known repositories stops
+delivery before acknowledgement.
+
+A `worker_completed` observation represents boarding, and `capacity_released`
 reports a merge, claimed park or reclaim transition that calls for release.
 Unclaimed parks and older parks without claim evidence emit `state_changed`.
 The feed covers committed state history. A crash after claim deletion but

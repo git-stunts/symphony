@@ -68,7 +68,9 @@ pub(super) fn valid(prior: &Value) -> Option<()> {
     for event in events {
         let mut fields = event.as_object()?.clone();
         let id = fields.remove("id")?;
-        if event.get("repository") != prior.get("repository")
+        let unbound = event.get("repository") == Some(&Value::Null)
+            && event.get("source").and_then(oid).is_some();
+        if (!unbound && event.get("repository") != prior.get("repository"))
             || event.get("concert") != prior.get("concert")
             || event.get("kind")?.as_str()?.is_empty()
             || id.as_str()? != digest(&fields)
