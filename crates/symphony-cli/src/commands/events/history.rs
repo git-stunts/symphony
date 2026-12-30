@@ -19,6 +19,7 @@ pub(super) fn collect(
     state: &ConcertState,
     tip: &str,
     previous: Option<&Oid>,
+    initial_tip: &str,
 ) -> Result<Batch> {
     let mut batch = Batch {
         health: "healthy",
@@ -29,18 +30,19 @@ pub(super) fn collect(
     while previous.map(Oid::as_str) != Some(&next) {
         chain.push(next.clone());
         let parents = git.commit_parents(&next, None)?;
+        if !git.parents_match(&next, &parents)? {
+            return Err(
+                "shallow or grafted concert history, restore parents before retrying".into(),
+            );
+        }
         match parents.as_slice() {
             [parent] => next.clone_from(parent),
-            [] if git.has_stored_parent(&next)? => {
-                return Err(
-                    "shallow concert history, fetch missing parents before retrying".into(),
-                );
-            }
             [] if previous.is_none() => break,
             _ => {
                 batch.health = "gap";
                 batch.events.push(Value::Object(Object::from([
                     ("kind".into(), "history_gap".into()),
+                    ("reason".into(), "broken_lineage".into()),
                     ("source".into(), tip.into()),
                 ])));
                 break;
@@ -48,6 +50,16 @@ pub(super) fn collect(
         }
     }
     let mut bound = previous.is_some() && batch.health == "healthy";
+    if previous.map(Oid::as_str) != Some(initial_tip) && !chain.iter().any(|oid| oid == initial_tip)
+    {
+        batch.health = "gap";
+        batch.events.push(Value::Object(Object::from([
+            ("kind".into(), "history_gap".into()),
+            ("reason".into(), "state_replaced_during_wait".into()),
+            ("expected".into(), initial_tip.into()),
+            ("source".into(), tip.into()),
+        ])));
+    }
     for oid in chain.iter().rev() {
         let snapshot = read_state(git, oid)?;
         bound |= snapshot.execution_repo.is_some();
@@ -70,6 +82,7 @@ pub(super) fn collect(
                 // Bare legacy claim numbers do not prove the original repository.
                 let Ok(issue) = IssueId::parse(raw) else {
                     batch.health = "gap";
+                    base.insert("reason".into(), "unqualified_issue".into());
                     emit(&mut batch, &base, "history_gap");
                     continue;
                 };

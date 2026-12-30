@@ -21,7 +21,7 @@ Install the tools in Table 1 before building or running `git-symphony` on a repo
 | Tool | Requirement | Notes |
 | --- | --- | --- |
 | Git | `>= 2.31` | Used for worktree management, ancestry checks, and atomic `git update-ref` compare-and-swap (CAS) mutations. |
-| [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` | Serializes mutating operations via `GIT_LOCKS_STORE=self`; `git-symphony` fails closed with exit `2` if absent. |
+| [`git-locks`](https://github.com/git-stunts/locks) | Required on `PATH` for lock-protected mutations | Serializes these operations via `GIT_LOCKS_STORE=self`. Local `events` needs only Git and updates consumer receipts with Git CAS. |
 | `taskalisk` | Required for `--roadmap` | Compiles live GitHub issues into `dag.json`; optional when passing `--dag-file` with `--plan-file`. |
 | `gh` (GitHub CLI) | Required for `check-gate --pr` | Queries live PR CI status, review threads, and review decisions via `gh api graphql`; optional when passing `--pr-gate-json <file>` or running local-only gates. |
 | Rust toolchain | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml) | Required at build time for `make install` and `make install-bin` (`cargo build --release --offline --locked --bin git-symphony`). |

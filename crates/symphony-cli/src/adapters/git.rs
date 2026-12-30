@@ -244,6 +244,7 @@ fn resolve_inherited_git_path(var: &str, original_cwd: &Path) -> Option<OsString
 /// Git CLI process adapter.
 #[derive(Debug, Clone)]
 pub struct GitAdapter {
+    original_objects: bool,
     repo_dir: PathBuf,
     git_bin: OsString,
     path_env: Option<OsString>,
@@ -277,6 +278,7 @@ impl GitAdapter {
         let git_bin = git_bin.into();
 
         let probe = Self {
+            original_objects: false,
             repo_dir: repo_dir.clone(),
             git_bin,
             path_env,
@@ -786,21 +788,32 @@ impl GitAdapter {
         Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
     }
 
-    /// Check the original commit headers, even when rev-list hides shallow parents.
+    /// Pin event payloads, subjects and receipts to their actual object IDs.
+    pub(crate) fn use_original_objects(&mut self) {
+        self.original_objects = true;
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.git_bin);
+        if self.original_objects {
+            cmd.arg("--no-replace-objects");
+        }
+        cmd
+    }
+
+    /// Check the original commit headers, even when rev-list hides or grafts parents.
     ///
     /// # Errors
     ///
     /// Returns a Git error if the commit cannot be read.
-    pub(crate) fn has_stored_parent(&self, commit: &str) -> Result<bool, GitError> {
-        let raw = self.run_checked(
-            &self.repo_dir,
-            &["--no-replace-objects", "cat-file", "commit", commit],
-        )?;
+    pub(crate) fn parents_match(&self, commit: &str, parents: &[String]) -> Result<bool, GitError> {
+        let raw = self.run_checked(&self.repo_dir, &["cat-file", "commit", commit])?;
         Ok(raw
             .stdout
             .split(|b| *b == b'\n')
             .take_while(|line| !line.is_empty())
-            .any(|line| line.starts_with(b"parent ")))
+            .filter_map(|line| line.strip_prefix(b"parent "))
+            .eq(parents.iter().map(String::as_bytes)))
     }
 
     /// Returns the subject line (`%s`) of `commit`.
@@ -1654,7 +1667,7 @@ impl GitAdapter {
     }
 
     fn run_checked_os(&self, dir: &Path, args: &[OsString]) -> Result<Output, GitError> {
-        let mut cmd = Command::new(&self.git_bin);
+        let mut cmd = self.command();
         cmd.current_dir(dir)
             .args(args)
             .stdin(Stdio::null())
@@ -1689,7 +1702,7 @@ impl GitAdapter {
         stdin_bytes: Option<&[u8]>,
         extra_env: &[(&str, &str)],
     ) -> Result<Output, GitError> {
-        let mut cmd = Command::new(&self.git_bin);
+        let mut cmd = self.command();
         cmd.current_dir(dir)
             .args(args)
             .stdout(Stdio::piped())

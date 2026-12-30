@@ -48,7 +48,8 @@ pub fn run(args: &[String], mut out: impl Write, mut err: impl Write) -> ExitCod
 fn setup(args: &[String]) -> Result<(Options, GitAdapter, ClockAdapter)> {
     let opts = Options::parse(args)?;
     let clock = ClockAdapter::from_env()?;
-    let git = GitAdapter::discover(std::env::current_dir()?, clock.clone())?;
+    let mut git = GitAdapter::discover(std::env::current_dir()?, clock.clone())?;
+    git.use_original_objects();
     Ok((opts, git, clock))
 }
 
@@ -179,6 +180,7 @@ fn source(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<(Stri
 
 fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<Value>> {
     let (mut tip, mut state) = source(git, opts, record)?;
+    let initial_tip = tip.clone();
     let wake = if let Some(request) = &opts.subscription {
         let repo = state.execution_repo.as_ref().ok_or("missing repository")?;
         let observed = remote::wait(repo, request);
@@ -195,7 +197,7 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
         .and_then(Value::as_str)
         .map(Oid::parse)
         .transpose()?;
-    let mut batch = history::collect(git, &state, &tip, previous.as_ref())?;
+    let mut batch = history::collect(git, &state, &tip, previous.as_ref(), &initial_tip)?;
     if batch.health == "gap" {
         record.remove("remote_id");
         record.remove("merged_ids");

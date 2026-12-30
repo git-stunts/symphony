@@ -398,6 +398,36 @@ test_returned_head() {
     (.events|any(.kind=="pr_merged" and .actual==$head))'
 }
 
+test_replaced_commit() {
+  setup_concert
+  local ref=refs/symphony/concerts/c1/state first middle last alternate
+  first=$(git rev-parse "$ref")
+  middle=$(git commit-tree "$first^{tree}" -p "$first" -m middle)
+  last=$(git commit-tree "$first^{tree}" -p "$middle" -m last)
+  git update-ref "$ref" "$last"
+  alternate=$(git commit-tree "$first^{tree}" -p "$first" -m 'symphony(c1): reclaim example/demo#1')
+  git replace "$last" "$alternate"
+  feed | jq -e --arg middle "$middle" '.coverage.state=="contiguous" and
+    .events[1].source==$middle and .events[2].kind=="state_changed"'
+}
+
+test_distinct_gaps() {
+  setup_remote
+  local ref=refs/symphony/concerts/c1/state replacement
+  replacement=$(git commit-tree "$ref^{tree}" -m 'symphony(c1): reclaim 1 epoch=3')
+  git update-ref "$ref" "$replacement"
+  feed | jq -e '[.events[]|select(.kind=="history_gap")|.id] | unique | length==2'
+}
+
+test_first_wait() {
+  setup_remote
+  local ref=refs/symphony/concerts/c1/state
+  MOVE_TO=$(git commit-tree "$ref^{tree}" -m replacement)
+  export MOVE_TO
+  "$SYMPHONY_BIN" events --concert c1 --consumer west --pr 7 --head "$HEAD_SHA" --timeout 3 --json |
+    jq -e '.coverage.state=="gap" and (.events|any(.kind=="history_gap"))'
+}
+
 test_state_during_wait() {
   setup_remote
   local ref=refs/symphony/concerts/c1/state tip batch
@@ -443,6 +473,9 @@ test_remote() {
 
 if [[ ${1:-} == --run ]]; then "$2"; exit; fi
 run_test test_shallow
+run_test test_replaced_commit
+run_test test_distinct_gaps
+run_test test_first_wait
 run_test test_legacy_reclaim
 run_test test_duplicate_binding
 run_test test_zero_merge
