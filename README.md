@@ -228,6 +228,8 @@ Each pull reads committed concert state history since the last acknowledged
 cursor. The optional GitHub step waits once for 1–600 seconds on the pinned
 head, then reconciles the PR head and merge state with one snapshot. Allow
 five seconds for subscription teardown and fifteen seconds for the snapshot.
+The local cursor is sampled after that wait. The two sources describe
+separate observations. Neither establishes the order of events across them.
 A pending receipt is returned before any new wait. An acknowledgement
 requires its exact object ID. Competing writes use Git compare-and-swap.
 If another process advances the consumer ref, read the pending batch again.

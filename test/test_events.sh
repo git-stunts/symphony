@@ -92,6 +92,9 @@ setup_remote() {
   export OUTCOME=passed STATE=OPEN
   cat >"$root/gh-wait" <<'WAIT'
 #!/bin/bash
+if [[ -n ${MOVE_TO:-} ]]; then
+  git update-ref refs/symphony/concerts/c1/state "$MOVE_TO" || exit 1
+fi
 [[ $2 == https://github.com/example/demo/pull/7 && $3 == --head && $4 == "$HEAD_SHA" && $5 == --timeout && $6 == 3 ]] || exit 1
 if [[ $OUTCOME == reviewed ]]; then
   [[ $# == 8 && $1 == review && $7 == --by && $8 == reviewer ]] || exit 1
@@ -350,6 +353,22 @@ test_returned_head() {
     (.events|any(.kind=="pr_merged" and .actual==$head))'
 }
 
+test_state_during_wait() {
+  setup_remote
+  local ref=refs/symphony/concerts/c1/state tip batch
+  batch=$(remote)
+  ack "$batch"
+  tip=$(git rev-parse "$ref")
+  MOVE_TO=$(git commit-tree "$tip^{tree}" -p "$tip" -m 'symphony(c1): reclaim 1 epoch=2')
+  export MOVE_TO
+  batch=$(remote)
+  jq -e --arg tip "$MOVE_TO" '.pending and .cursor==$tip and
+    (.events|any(.kind=="capacity_released" and .source==$tip))' <<<"$batch"
+  ack "$batch"
+  MOVE_TO=$(git commit-tree "$tip^{tree}" -m replacement)
+  remote | jq -e --arg tip "$MOVE_TO" '.cursor==$tip and .health=="gap"'
+}
+
 test_remote() {
   setup_remote
   local batch replay
@@ -388,6 +407,7 @@ run_test test_returned_head
 run_test test_local
 run_test test_gap_on_new_head
 run_test test_remote
+run_test test_state_during_wait
 run_test test_pending_cursor
 run_test test_acknowledged_cursor
 run_test test_corrupt

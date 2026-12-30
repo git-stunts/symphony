@@ -123,6 +123,11 @@ fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Val
     let pending = !events.is_empty();
     record.insert("pending".into(), pending.into());
     record.insert("events".into(), Value::Array(events));
+    let expected = record
+        .get("cursor")
+        .and_then(Value::as_str)
+        .ok_or("missing state cursor")?
+        .to_owned();
     if pending {
         let sequence = record
             .get("sequence")
@@ -131,7 +136,6 @@ fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Val
             .ok_or("invalid sequence")?;
         record.insert("sequence".into(), sequence.into());
         receipt::seal(&mut record);
-        let expected = binding(git, opts, &record)?;
         let receipt = git.ref_write_json_cas_with_verify(
             &reference,
             &Value::Object(record.clone()).to_compact_string(),
@@ -140,11 +144,15 @@ fn deliver(opts: &Options, git: &GitAdapter, clock: &ClockAdapter) -> Result<Val
             &[(&state_ref, &expected)],
         )?;
         record.insert("receipt".into(), receipt.into());
+    } else if git.ref_oid(&state_ref)?.as_ref() != Some(&expected)
+        || git.ref_oid(&reference)? != old
+    {
+        return Err("state or consumer changed during observation, retry".into());
     }
     Ok(Value::Object(record))
 }
 
-fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<Value>> {
+fn source(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<(String, ConcertState)> {
     let reference = opts.concert.state_ref();
     let tip = git
         .ref_oid(&reference)?
@@ -164,6 +172,22 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
         return Err("repository changed, select a new consumer".into());
     }
     record.insert("repository".into(), repo.as_str().into());
+    Ok((tip, state))
+}
+
+fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<Value>> {
+    let (mut tip, mut state) = source(git, opts, record)?;
+    let wake = if let Some(request) = &opts.subscription {
+        let repo = state.execution_repo.as_ref().ok_or("missing repository")?;
+        let observed = remote::wait(repo, request);
+        // A wait may span many local transitions. Freeze the local cut
+        // after it returns, even if the remote result is a duplicate.
+        (tip, state) = source(git, opts, record)?;
+        Some(observed)
+    } else {
+        None
+    };
+    let repo = state.execution_repo.as_ref().ok_or("missing repository")?;
     let previous = record
         .get("cursor")
         .and_then(Value::as_str)
@@ -192,8 +216,7 @@ fn observe(git: &GitAdapter, opts: &Options, record: &mut Object) -> Result<Vec<
     record.insert("cursor".into(), tip.into());
     record.insert("epoch".into(), state.epoch.into());
     record.insert("duplicate".into(), false.into());
-    if let Some(request) = &opts.subscription {
-        let observed = remote::wait(repo, request);
+    if let Some(observed) = wake {
         coverage.insert(
             "github".into(),
             Value::from(if observed.health == "healthy" {
